@@ -19,12 +19,14 @@ enum DurableReply<M: Machine> {
 
 fn apply<M: Machine>(
     machine: &mut M,
+    applied_lsn: &mut Lsn,
     lsn: Lsn,
     record: M::Record,
     reply: AppendReply<M>,
     fail: impl FnOnce(&io::Error),
 ) -> io::Result<AppliedReply> {
     machine.apply(lsn, record).inspect_err(fail)?;
+    *applied_lsn = lsn;
     Ok(match reply {
         AppendReply::Sequence(done) => AppliedReply::Sequence(done, lsn),
         AppendReply::Project(prepare) => AppliedReply::Project(prepare(machine, lsn)),
@@ -67,6 +69,7 @@ impl Checkpoint {
 pub(crate) async fn run<M: Machine>(
     mut disk: disk::Disk,
     mut machine: M,
+    recovered_lsn: Lsn,
     mut receive: mpsc::Receiver<Request<M>>,
     policy: Arc<std::sync::RwLock<Option<Arc<dyn Maintenance>>>>,
     snapshot_slots: Arc<Semaphore>,
@@ -80,7 +83,8 @@ pub(crate) async fn run<M: Machine>(
     let mut checkpoint_completion: Option<watch::Sender<bool>> = None;
     let mut pending_checkpoint: Option<watch::Sender<bool>> = None;
     let mut closed = false;
-    let mut next_lsn = disk.lsn;
+    let mut next_lsn = recovered_lsn;
+    let mut applied_lsn = recovered_lsn;
     let fail = |_: &io::Error| life.fail();
     let result=async {
         loop {
@@ -126,7 +130,14 @@ pub(crate) async fn run<M: Machine>(
                 } else if checkpoint_ready && checkpoint.is_none() && (pending_checkpoint.is_some() || disk.checkpoint_due()) {
                     let snapshot=machine.snapshot().inspect_err(fail)?;
                     let generation=disk.begin_checkpoint().await.inspect_err(fail)?;
-                    checkpoint=Some(Checkpoint::Encoding(disk.snapshot::<M>(generation,disk.lsn,snapshot,policy.read().unwrap().clone(),snapshot_slots.clone(),life.clone())));
+                    checkpoint = Some(Checkpoint::Encoding(disk.snapshot::<M>(
+                        generation,
+                        applied_lsn,
+                        snapshot,
+                        policy.read().unwrap().clone(),
+                        snapshot_slots.clone(),
+                        life.clone(),
+                    )));
                     checkpoint_completion=pending_checkpoint.take();
                 }
             }
@@ -142,7 +153,9 @@ pub(crate) async fn run<M: Machine>(
                     for pending in requests {
                         let reply = match pending.reply {
                             DurableReply::Applied(reply) => reply,
-                            DurableReply::Unapplied { record, lsn, reply } => apply(&mut machine, lsn, record, reply, fail)?,
+                            DurableReply::Unapplied { record, lsn, reply } => {
+                                apply(&mut machine, &mut applied_lsn, lsn, record, reply, fail)?
+                            }
                         };
                         drop(pending.permits);
                         reply.send();
@@ -175,10 +188,8 @@ pub(crate) async fn run<M: Machine>(
                                     reply: DurableReply::Unapplied { record, lsn, reply },
                                     permits,
                                 });
-                                disk.lsn = lsn;
                             } else {
-                                let reply = apply(&mut machine, lsn, record, reply, fail)?;
-                                disk.lsn = lsn;
+                                let reply = apply(&mut machine, &mut applied_lsn, lsn, record, reply, fail)?;
                                 if ack == Ack::Durable {
                                     durable.push(Durable { reply: DurableReply::Applied(reply), permits });
                                 } else {
@@ -207,8 +218,7 @@ pub(crate) async fn run<M: Machine>(
                         if pending.len()>=256 || bytes.len()>=256<<10 {break;}
                         match receive.try_recv() {Ok(r) if matches!(r.command,Command::Append{..})=>requests.push(r),Ok(r)=>{barrier=Some(r);break;},Err(_)=>break}
                     }
-                    let offset=disk.offset;disk.offset=disk.offset.checked_add(bytes.len() as u64).ok_or_else(||invalid("journal offset overflow")).inspect_err(fail)?;
-                    let write_io=disk.write(bytes.into(),offset);
+                    let write_io = disk.append(bytes.into()).inspect_err(fail)?;
                     write=Some(Box::pin(async move {(pending,write_io.await)}));
                 }
             }

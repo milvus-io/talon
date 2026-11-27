@@ -320,7 +320,7 @@ impl Directory {
             let paged = kind == StoreKind::Paged;
             let count = geometry.page_count() as u64;
             if paged {
-                let disk_id = geometry.disk_id.expect("recovered paged block disk ID");
+                let disk_id = geometry.disk_id().expect("recovered paged block disk ID");
                 let old = shards[disk_id.shard()]
                     .insert(disk_id, RecoveredPagedBlock { slot, pages: count });
                 if old.is_some() {
@@ -419,7 +419,7 @@ impl Directory {
     ) -> Option<&Geometry> {
         self.rows
             .geometry(self.rows.handle(id)?, kind)
-            .filter(|geometry| geometry.disk_id.is_some())
+            .filter(|geometry| geometry.is_persisted())
     }
 
     pub(super) fn publish_sidecar_page(
@@ -446,7 +446,7 @@ impl Directory {
 
     pub(super) fn sidecar(&self, id: &dyn BlockIdentity) -> Option<(&BlockKey, &Geometry)> {
         let (key, geometry, entry) = self.resident(id)?;
-        (entry.sidecar_page_size != 0 && geometry.disk_id.is_none()).then_some((key, geometry))
+        (entry.sidecar_page_size != 0 && !geometry.is_persisted()).then_some((key, geometry))
     }
 
     fn usage(&self, handle: u32, page: Option<u32>) -> Usage {
@@ -525,7 +525,7 @@ impl Directory {
             }
             (Operation::Put { page, len }, Some(bytes)) => {
                 if let Some(row) = self.rows.geometry_mut(handle, kind) {
-                    debug_assert_eq!(row.disk_id, disk_id);
+                    debug_assert_eq!(row.disk_id(), disk_id);
                     let age = self.inline_ages.as_ref().and_then(|ages| ages.get(slot));
                     row.put(*len, *page, bytes, age);
                 } else {
@@ -553,12 +553,12 @@ impl Directory {
                 if let Some(key) = &key {
                     if let Some(row) = self.rows.geometry(handle, kind) {
                         match page {
-                            None => self.page_work.detached(key, slot, None, row.disk_id),
+                            None => self.page_work.detached(key, slot, None, row.disk_id()),
                             Some(page) => {
                                 if let Some(state) = row.page_row(page, None) {
                                     if row.page_count() == 1 {
                                         // The final unlink also retires the disk directory.
-                                        self.page_work.detached(key, slot, None, row.disk_id);
+                                        self.page_work.detached(key, slot, None, row.disk_id());
                                     } else {
                                         // Runtime single-page deletion claims
                                         // the page before unlinking it.

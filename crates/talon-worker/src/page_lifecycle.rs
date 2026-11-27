@@ -277,7 +277,7 @@ pub(crate) enum PageSet<'a> {
 impl PageSet<'_> {
     fn address(&self, key: &BlockKey) -> Address {
         let disk = match self {
-            Self::Catalog(geometry, _) => geometry.disk_id,
+            Self::Catalog(geometry, _) => geometry.disk_id(),
             Self::Legacy(..) => None,
         };
         Address::of(disk, key)
@@ -336,14 +336,14 @@ enum PageIncarnation {
 impl PageIncarnation {
     fn of(rows: &PageSet<'_>) -> Self {
         match rows {
-            PageSet::Catalog(geometry, _) => Self::Catalog(geometry.disk_id),
+            PageSet::Catalog(geometry, _) => Self::Catalog(geometry.disk_id()),
             PageSet::Legacy(_, table, _) => Self::Legacy(Arc::downgrade(table)),
         }
     }
 
     fn matches(&self, rows: &PageSet<'_>) -> bool {
         match (self, rows) {
-            (Self::Catalog(disk), PageSet::Catalog(geometry, _)) => *disk == geometry.disk_id,
+            (Self::Catalog(disk), PageSet::Catalog(geometry, _)) => *disk == geometry.disk_id(),
             (Self::Legacy(old), PageSet::Legacy(_, table, _)) => old.as_ptr() == Arc::as_ptr(table),
             _ => false,
         }
@@ -862,7 +862,7 @@ impl BlockPageClaim {
     fn acquire(&mut self, slot: usize, len: usize, nonblocking: bool) -> Option<()> {
         let operations = self.work.operations(slot);
         let mut active = if nonblocking {
-            crate::runtime::uncontended(operations.try_lock())?
+            crate::lock::uncontended(operations.try_lock())?
         } else {
             operations.lock().unwrap()
         };

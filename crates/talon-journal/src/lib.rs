@@ -313,13 +313,20 @@ impl JournalService {
             Box::pin(async move {
                 let _exit = exit;
                 match disk::Disk::open(path, machine, options, recovery_threads, accounting).await {
-                    Ok((disk, machine)) => {
+                    Ok((disk, machine, recovered_lsn)) => {
                         #[cfg(test)]
                         let disk = disk.with_control(test_control);
                         let _ = ready.send(Ok(()));
-                        if let Err(error) =
-                            writer::run(disk, machine, receive, policy, snapshot_slots, writer_life)
-                                .await
+                        if let Err(error) = writer::run(
+                            disk,
+                            machine,
+                            recovered_lsn,
+                            receive,
+                            policy,
+                            snapshot_slots,
+                            writer_life,
+                        )
+                        .await
                         {
                             tracing::error!(%error, "journal stream stopped; restart required");
                         }

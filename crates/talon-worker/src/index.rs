@@ -397,7 +397,7 @@ impl CheckpointLock {
     ) -> Result<T, CheckpointContended> {
         match self {
             Self::Wait => Ok(wait().unwrap()),
-            Self::Try => crate::runtime::uncontended(try_lock()).ok_or(CheckpointContended),
+            Self::Try => crate::lock::uncontended(try_lock()).ok_or(CheckpointContended),
         }
     }
 }
@@ -1534,7 +1534,7 @@ impl BlockIndex {
             return Some(BlockSummary {
                 len: geometry.len(),
                 shape,
-                disk_id: geometry.disk_id,
+                disk_id: geometry.disk_id(),
             });
         }
         self.read_entry_with_policy(id, |entry, clock, legacy| {
@@ -1573,7 +1573,7 @@ impl BlockIndex {
             geometry
                 .policy_state(UnitKind::Whole)?
                 .touch(entries.clock(slot));
-            return Some(geometry.disk_id);
+            return Some(geometry.disk_id());
         }
         self.read_entry_with_policy(id, |entry, clock, legacy| {
             let IndexedUnits::Whole(slot) = &entry.units else {

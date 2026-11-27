@@ -1,7 +1,7 @@
 //! Event-driven reclamation of cache blocks outside current placement.
 use super::{MembershipSnapshot, OwnershipLimits, WorkerRuntime};
 use crate::eviction::StaleBlockCandidate;
-use crate::small_store::{OwnershipCursor, OwnershipLimit, SmallGcCandidate};
+use crate::small_store::{OwnershipLimit, PublishedCursor, SmallGcCandidate};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -50,7 +50,7 @@ enum OwnershipScan {
 struct SmallPass {
     first_epoch: u64,
     limit: OwnershipLimit,
-    cursor: OwnershipCursor,
+    cursor: PublishedCursor,
     scan_done: bool,
     pending: VecDeque<SmallGcCandidate>,
     retry_cursor: Option<u64>,
@@ -62,7 +62,7 @@ impl SmallPass {
         Self {
             first_epoch,
             limit,
-            cursor: OwnershipCursor::default(),
+            cursor: PublishedCursor::default(),
             scan_done: false,
             pending: VecDeque::new(),
             retry_cursor: None,
@@ -1072,7 +1072,7 @@ mod tests {
             .unwrap();
         drop(small.take_superseded_retries(limit));
         let (_, mut candidates) =
-            small.ownership_candidates(&mut OwnershipCursor::default(), 0, limit, 64, |_| false);
+            small.ownership_candidates(&mut PublishedCursor::default(), 0, limit, 64, |_| false);
         let mut candidate = candidates.pop().unwrap();
         let revision = candidate.observe_ownership(limit.epoch).unwrap();
         let state = worker.page_lifecycle.block(&id);
@@ -1113,7 +1113,7 @@ mod tests {
             .unwrap();
         drop(small.take_superseded_retries(limit));
         let (_, mut candidates) =
-            small.ownership_candidates(&mut OwnershipCursor::default(), 0, limit, 64, |_| false);
+            small.ownership_candidates(&mut PublishedCursor::default(), 0, limit, 64, |_| false);
         let mut candidate = candidates.pop().unwrap();
         let revision = candidate.observe_ownership(limit.epoch).unwrap();
         let state = worker.page_lifecycle.block(&id);
@@ -1215,7 +1215,7 @@ mod tests {
                     .unwrap();
                 drop(small.take_superseded_retries(limit));
                 let (_, mut selected) = small.ownership_candidates(
-                    &mut OwnershipCursor::default(),
+                    &mut PublishedCursor::default(),
                     0,
                     limit,
                     64,
@@ -1599,7 +1599,7 @@ mod tests {
             .unwrap();
         let old = view.scan_limits[&worker.cache_identity].small.unwrap();
         let (_, candidates) =
-            small.ownership_candidates(&mut OwnershipCursor::default(), 0, old, 64, |_| false);
+            small.ownership_candidates(&mut PublishedCursor::default(), 0, old, 64, |_| false);
         let mut old_candidate = candidates
             .into_iter()
             .find(|candidate| candidate.unit.block() == &id)

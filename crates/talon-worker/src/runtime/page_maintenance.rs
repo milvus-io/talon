@@ -2,6 +2,7 @@
 use super::*;
 use crate::block_key::BlockKey;
 use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
+use crate::lock::uncontended;
 use crate::page_access_shard::{
     self, Address, CheckpointTooLarge, JournalState, FRAME_HEADER, MAX_BYTES, RECORD_HEADER,
 };
@@ -1101,13 +1102,6 @@ pub(crate) async fn before_deadline<F: std::future::Future>(
             .await
             .ok(),
         None => Some(work.await),
-    }
-}
-
-pub(crate) fn uncontended<T>(result: std::sync::TryLockResult<T>) -> Option<T> {
-    match result {
-        Err(std::sync::TryLockError::WouldBlock) => None,
-        acquired => Some(acquired.unwrap()),
     }
 }
 
