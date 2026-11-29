@@ -604,6 +604,7 @@ impl SmallObjectStore {
     /// moves credit from eligible segments to pending unlinks, then unlink
     /// either releases that allocation or transfers it to reader-retained bytes.
     pub(crate) async fn capacity_usage(&self) -> SmallStoreCapacity {
+        let relocation = access::Relocation::for_journal(&self.journal);
         let mut usage = SmallStoreCapacity::default();
         for stream in self.streams() {
             let state = stream.state.lock().await;
@@ -617,13 +618,14 @@ impl SmallObjectStore {
                 continue;
             }
             for (&id, s) in &state.segments {
-                if Some(id) == state.standby
+                if !relocation.allows(s.records)
+                    || Some(id) == state.standby
                     || !s.in_flight.is_empty()
                     || !meets_reclaim_threshold(s)
                 {
                     continue;
                 }
-                let destination = if s.live == 0 {
+                let destination = if s.records == 0 {
                     0
                 } else {
                     s.live_data_bytes.div_ceil(self.allocation_unit) * self.allocation_unit

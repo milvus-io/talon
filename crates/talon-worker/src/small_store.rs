@@ -921,10 +921,11 @@ impl SegmentStore {
         pressure: bool,
         budget: Option<&crate::background::BackgroundBudget>,
     ) -> io::Result<bool> {
+        let relocation = access::Relocation::for_journal(&self.journal);
         let (old, entries, cost) = {
             let mut state = self.state.lock().await;
             self.healthy(&state)?;
-            let Some(old) = reclaim_candidate(&state, pressure) else {
+            let Some(old) = reclaim_candidate(&state, pressure, relocation) else {
                 return Ok(false);
             };
             let source = &state.segments[&old];
@@ -944,8 +945,7 @@ impl SegmentStore {
             }
             (old, entries, cost)
         };
-        let tracks_access =
-            !entries.is_empty() && self.journal.model.0.read().unwrap().recency.is_some();
+        let tracks_access = !entries.is_empty() && relocation == access::Relocation::Tracked;
         let access = &self.journal.access;
         let access_bytes = if tracks_access {
             access.relocation_bytes(entries.len())
@@ -1029,7 +1029,8 @@ impl SegmentStore {
             self.healthy(&state)?;
             // An empty active source may have accepted appends and sealed
             // during the unlocked phase. This pass has no copy of those rows.
-            if staged.is_none() && (state.segments[&old].live != 0 || !reclaimable(&state, old)) {
+            if staged.is_none() && (state.segments[&old].records != 0 || !reclaimable(&state, old))
+            {
                 return Ok(false);
             }
             let Some(deletes) = state
@@ -1534,16 +1535,16 @@ impl SegmentStore {
     }
 }
 
-fn reclaim_candidate(state: &State, pressure: bool) -> Option<u64> {
+fn reclaim_candidate(state: &State, pressure: bool, relocation: access::Relocation) -> Option<u64> {
     state
         .segments
         .iter()
-        .filter(|(id, _)| reclaimable(state, **id))
+        .filter(|(id, segment)| relocation.allows(segment.records) && reclaimable(state, **id))
         .max_by_key(|(id, s)| {
             (
                 // Empty files need no relocation space; under pressure prefer more
                 // garbage before paying to copy a mostly-live segment.
-                pressure && s.live == 0,
+                pressure && s.records == 0,
                 if pressure {
                     s.bytes + s.metadata - s.live
                 } else {
@@ -1559,7 +1560,7 @@ fn reclaim_candidate(state: &State, pressure: bool) -> Option<u64> {
 // record bytes (payload + index). Never rewrite a mostly-live segment merely
 // because the cache is over capacity. Empty segments require no copying.
 fn meets_reclaim_threshold(segment: &Segment) -> bool {
-    segment.live == 0 || segment.live.saturating_mul(2) < segment.bytes + segment.metadata
+    segment.records == 0 || segment.live.saturating_mul(2) < segment.bytes + segment.metadata
 }
 
 fn reclaimable(state: &State, id: u64) -> bool {
@@ -1570,7 +1571,7 @@ fn reclaimable(state: &State, id: u64) -> bool {
         && state.segments.get(&id).is_some_and(|segment| {
             segment.in_flight.is_empty()
                 && meets_reclaim_threshold(segment)
-                && (segment.live == 0 || segment.sealed)
+                && (segment.records == 0 || segment.sealed)
         })
 }
 

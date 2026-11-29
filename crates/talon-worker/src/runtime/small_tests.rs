@@ -1006,6 +1006,19 @@ async fn worker_shutdown_cancels_small_journal_snapshot_before_sealing_tail() {
     );
 }
 
+fn open_compact_worker(root: &Path, config: &WorkerConfig) -> Arc<Worker> {
+    let lock = Arc::new(crate::page_access_store::CacheRootLock::acquire(root).unwrap());
+    Arc::new(
+        Worker::open_namespaces(
+            config,
+            lock,
+            Arc::new(ExactLargeOrigin(Mutex::new(Vec::new()))),
+            WorkerMetrics::new(config.capacity_bytes),
+        )
+        .unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail() {
     use std::io::Write;
@@ -1026,18 +1039,7 @@ async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail
         background_io_max_mb_per_sec: 1,
         ..Default::default()
     };
-    let open = || {
-        let lock = Arc::new(crate::page_access_store::CacheRootLock::acquire(dir.path()).unwrap());
-        Arc::new(
-            Worker::open_namespaces(
-                &config,
-                lock,
-                Arc::new(ExactLargeOrigin(Mutex::new(Vec::new()))),
-                WorkerMetrics::new(config.capacity_bytes),
-            )
-            .unwrap(),
-        )
-    };
+    let open = || open_compact_worker(dir.path(), &config);
     let worker = open();
     let w = worker.default_runtime();
     let snapshot_key = id(w);
@@ -1185,6 +1187,102 @@ async fn small_tti_background_and_shutdown_checkpoint_without_paged_cache() {
             touched
         );
     }
+}
+
+#[tokio::test]
+async fn foreground_capacity_evicts_before_compact_access_repair() {
+    capacity_with_torn_access_log(false).await;
+}
+
+#[tokio::test]
+async fn background_capacity_evicts_before_compact_access_repair() {
+    capacity_with_torn_access_log(true).await;
+}
+
+async fn capacity_with_torn_access_log(background: bool) {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = WorkerConfig {
+        backend: Some("s3".into()),
+        block_size: 1 << 20,
+        capacity_bytes: 16 << 20,
+        l2_page_size_bytes: 0,
+        small_object_threshold_bytes: 128 << 10,
+        small_object_segment_bytes: 256 << 10,
+        page_tti_hours: 1,
+        async_eviction_high_watermark: 0.95,
+        async_eviction_low_watermark: 0.90,
+        ..Default::default()
+    };
+    let worker = open_compact_worker(dir.path(), &config);
+    let w = worker.default_runtime();
+    let small = w.small.as_ref().unwrap();
+    let blocks: Vec<_> = (0..6)
+        .map(|n| {
+            let mut block = id(w);
+            block.object.object_path = format!("victim-{n}");
+            block
+        })
+        .collect();
+    for (n, block) in blocks.iter().enumerate() {
+        // Four packed residents plus two independent whole-file victims.
+        let len = if n < 4 { 48 << 10 } else { 256 << 10 };
+        w.commit_cached_block(block, Bytes::from(vec![1; len]))
+            .await
+            .unwrap();
+    }
+    w.maintain_small(true).await.unwrap();
+    small.checkpoint_access(None, None).await.unwrap();
+    small.read(&blocks[3]).await.unwrap().unwrap();
+    small.checkpoint_access(None, None).await.unwrap();
+    for block in &blocks[..3] {
+        w.unlink_units(w.lru.block_candidates(block), 2).await;
+    }
+    let healthy_credit = small.capacity_usage().await.reclaim_credit;
+    let root = w.store.root().join("small");
+    let log = root.join("access.log");
+    drop(worker);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(&[1])
+        .unwrap();
+    let torn_log = std::fs::read(&log).unwrap();
+    let worker = open_compact_worker(dir.path(), &config);
+    let w = worker.default_runtime();
+    let small = w.small.as_ref().unwrap();
+    let _pin = w
+        .lru
+        .pin_guard(CacheUnit::Whole(blocks[3].clone()))
+        .unwrap();
+    let before = w.resident_bytes();
+    let target = (before as f64 * config.async_eviction_low_watermark) as u64;
+    let excess = before - target;
+    let journal_bytes: u64 = crate::small_store::tests::files(&root.join("metadata"))
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().blocks() * 512)
+        .sum();
+    assert!(journal_bytes < excess && excess <= healthy_credit);
+    if background {
+        let mut cycle = async_eviction::EvictionCycle::new(before, &config);
+        for _ in 0..4 {
+            cycle.tick(w).await;
+            if w.resident_bytes() <= target {
+                break;
+            }
+        }
+    } else {
+        let mut enforcing = w.as_ref().clone();
+        enforcing.capacity_bytes = target;
+        enforcing.enforce_capacity().await;
+    }
+    assert!(w.resident_bytes() <= target);
+    assert!(blocks[4..].iter().any(|key| w.index.get(key).is_none()));
+    assert!(small.contains(&blocks[3]));
+    assert_eq!(std::fs::read(log).unwrap(), torn_log);
 }
 
 #[tokio::test]

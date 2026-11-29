@@ -264,7 +264,12 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 )
             };
             let before = journal_position();
-            assert!(!store.maintain(false).await.unwrap());
+            let budget = crate::background::BackgroundBudget::new(&Default::default());
+            assert!(!store
+                .maintain_with_budget(false, Some(budget.clone()))
+                .await
+                .unwrap());
+            assert_eq!(budget.charged_bytes(), 0);
             assert_eq!(journal_position(), before);
             assert!(store.streams()[0]
                 .state
@@ -274,6 +279,17 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 .is_none());
             assert_eq!(std::fs::read(&log).unwrap(), unchanged);
             assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
+
+            // Routine maintenance ranks by age. The older, partially live
+            // source must not prevent reclaiming this younger empty segment.
+            let younger = store.lookup_entry(&id(5)).unwrap().unwrap().segment;
+            assert!(younger > source);
+            store.delete(&id(5)).await.unwrap();
+            assert!(store.maintain(false).await.unwrap());
+            let stream = &store.streams()[0];
+            assert!(!stream.state.lock().await.segments.contains_key(&younger));
+            assert_eq!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
+            assert_eq!(std::fs::read(&log).unwrap(), unchanged);
             flush(&store).await;
         }
         if scenario.ends_with("failure") {
