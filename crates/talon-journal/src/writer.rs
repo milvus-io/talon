@@ -149,8 +149,9 @@ pub(crate) async fn run<M: Machine>(
                     }
                 }
                 result=async {checkpoint.as_mut().unwrap().wait().await}, if checkpoint.is_some()=>{
+                    let completed = checkpoint.take();
                     let snapshot = result.inspect_err(fail)?;
-                    if matches!(checkpoint.take(), Some(Checkpoint::Cleaning(_))) {
+                    if matches!(completed, Some(Checkpoint::Cleaning(_))) {
                         if let Some(_snapshot) = snapshot {
                             disk.finish_cleanup().await.inspect_err(fail)?;
                             if let Some(completion) = checkpoint_completion.take() { completion.send_replace(true); }

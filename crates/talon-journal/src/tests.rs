@@ -1462,6 +1462,7 @@ impl Machine for PanicSnapshot {
 async fn encoder_panic_never_publishes_a_partial_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let s = service(dir.path());
+    let b = stream(&s, "b");
     let a = s
         .open_stream(
             "a".into(),
@@ -1480,7 +1481,13 @@ async fn encoder_panic_never_publishes_a_partial_snapshot() {
         a.checkpoint().await.unwrap_err().to_string(),
         stopped().to_string()
     );
+    assert_eq!(b.append((2, 2), Ack::Durable).await.unwrap(), 1);
+    assert_eq!(
+        b.query(|m| Ok(m.0.clone())).await.unwrap(),
+        BTreeMap::from([(2, 2)])
+    );
     drop(a);
+    drop(b);
     drop(s);
     let s = service(dir.path());
     let a = stream(&s, "a");
