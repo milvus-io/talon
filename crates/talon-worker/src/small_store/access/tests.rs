@@ -756,6 +756,10 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
     )));
     // Same pressure entry point used by foreground capacity enforcement.
     // Force a nonempty rewrite, including translated access-log rows.
+    assert_eq!(
+        store.journal.access.allocated_bytes(),
+        allocated(dir.path()).unwrap()
+    );
     let before = store.stats().unwrap().allocated_bytes;
     let reclaimed =
         tokio::time::timeout(Duration::from_secs(3), store.reclaim_with_budget(1, None))

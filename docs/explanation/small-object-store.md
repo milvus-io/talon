@@ -84,8 +84,9 @@ Recovery ignores a log from a different generation. Verified log damage
 keeps the validated ages and requires a full rewrite before another append.
 A base validation failure or a read I/O error starts fresh idle windows.
 The next full publication chooses a generation distinct from the existing log
-before replacing it. Startup and failed writes reclaim temporary access files,
-and allocation accounting includes both paths.
+before replacing it. Startup and failed writes reclaim temporary access files.
+Allocation accounting includes those files and samples every synced delta group.
+A later flush retries a failed allocation sample even if it has no dirty rows.
 
 Shutdown interrupts periodic byte and I/O waits and preserves the previous
 snapshot if a rewrite has yet to publish. After sealing payloads, shutdown

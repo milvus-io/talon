@@ -334,6 +334,13 @@ impl SmallObjectStore {
                 Ok(offset)
             })
             .await?;
+            // Account for the synced growth before the next pacing wait.
+            // A stat failure leaves accounting pending while ages stay durable.
+            drop(_io);
+            if let Err(error) = persistence.refresh_allocated(Ok(())).await {
+                tracing::warn!(%error, root = %persistence.root.display(),
+                    "refreshing small access allocation failed");
+            }
         }
         flush.check()?;
         let mut state = persistence.disk.lock().unwrap();
