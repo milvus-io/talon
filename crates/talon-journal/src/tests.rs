@@ -15,6 +15,8 @@ pub(crate) struct Control {
     pub writes: AtomicUsize,
     pub syncs: AtomicUsize,
     pub fail_sync: AtomicBool,
+    pub fail_discard: AtomicBool,
+    pub checkpoint_registered: tokio::sync::Notify,
 }
 pub(crate) async fn pause(slot: &Mutex<Option<Arc<Pause>>>) {
     let pause = slot.lock().unwrap().take();
@@ -876,6 +878,10 @@ async fn saturated_checkpoint_stop_keeps_appends_live_on_both_sides_of_handoff()
         .await
         .unwrap();
     let current = std::fs::read(root.join("CURRENT")).unwrap();
+    let mirror = root.join("journal.tmp");
+    let mirrored = std::fs::read(&mirror).unwrap();
+    assert!(!mirrored.is_empty());
+    a.inner.control.fail_discard.store(true, Ordering::Relaxed);
     a.stop_checkpoints();
     assert_eq!(
         tokio::time::timeout(wait, checkpoint)
@@ -894,12 +900,26 @@ async fn saturated_checkpoint_stop_keeps_appends_live_on_both_sides_of_handoff()
         lsn + 1
     );
     assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), current);
+    assert_eq!(std::fs::read(&mirror).unwrap(), mirrored);
+    assert!(root.join("snapshot.tmp").is_file());
+    use std::os::unix::fs::MetadataExt;
+    let allocated: u64 = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
+        .sum();
+    assert_eq!(a.allocated_bytes(), allocated);
     drop(a);
     drop(s);
     JournalService::wait_for_retiring(dir.path()).unwrap();
 
     let s = service(dir.path());
     let a = stream(&s, "a");
+    assert!(!mirror.exists());
+    assert!(!root.join("snapshot.tmp").exists());
+    assert_eq!(
+        a.query(move |m| Ok(m.0[&(lsn + 1)])).await.unwrap(),
+        lsn + 1
+    );
     let pause = Arc::new(Pause::default());
     *a.inner.control.handoff_published_pause.lock().unwrap() = Some(pause.clone());
     let handle = a.clone();
@@ -1252,6 +1272,44 @@ async fn recovered_tail_uses_initial_maintenance_for_automatic_snapshot() {
         a.query(|m| Ok(m.0.clone())).await.unwrap(),
         BTreeMap::from([(2, 2)])
     );
+}
+
+#[tokio::test]
+async fn poison_retires_an_idle_writer_with_a_registered_deferred_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    let sibling = stream(&service, "b");
+    let a = service
+        .open_stream(
+            "a".into(),
+            State::default(),
+            StreamOptions {
+                defer_checkpoints: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    let handle = a.clone();
+    let checkpoint = tokio::spawn(async move { handle.checkpoint().await });
+    let wait = Duration::from_secs(2);
+    tokio::time::timeout(wait, a.inner.control.checkpoint_registered.notified())
+        .await
+        .unwrap();
+    a.poison();
+    let error = tokio::time::timeout(wait, checkpoint)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), stopped().to_string());
+    tokio::time::timeout(wait, a.inner.send.as_ref().unwrap().closed())
+        .await
+        .unwrap();
+    // Reopen while the failed handle is still alive.
+    let reopened = stream(&service, "a");
+    assert_eq!(reopened.query(|m| Ok(m.0[&1])).await.unwrap(), 11);
+    assert_eq!(sibling.append((2, 22), Ack::Durable).await.unwrap(), 1);
 }
 
 #[tokio::test]

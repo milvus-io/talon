@@ -298,8 +298,6 @@ impl JournalService {
         }
         let (send, receive) = mpsc::channel(self.options.max_requests);
         let (ready, wait) = std::sync::mpsc::sync_channel(1);
-        let failed = Arc::new(AtomicBool::new(false));
-        let poison = failed.clone();
         let allocated = Arc::new(AtomicU64::new(0));
         let accounting = allocated.clone();
         let maintenance = Arc::new(std::sync::RwLock::new(maintenance));
@@ -319,16 +317,9 @@ impl JournalService {
                         #[cfg(test)]
                         let disk = disk.with_control(test_control);
                         let _ = ready.send(Ok(()));
-                        if let Err(error) = writer::run(
-                            disk,
-                            machine,
-                            receive,
-                            &poison,
-                            policy,
-                            snapshot_slots,
-                            writer_life,
-                        )
-                        .await
+                        if let Err(error) =
+                            writer::run(disk, machine, receive, policy, snapshot_slots, writer_life)
+                                .await
                         {
                             tracing::error!(%error, "journal stream stopped; restart required");
                         }
@@ -347,7 +338,6 @@ impl JournalService {
         Ok(Handle {
             inner: Arc::new(HandleInner {
                 send: Some(send),
-                failed,
                 allocated,
                 maintenance,
                 max_record,
@@ -367,7 +357,6 @@ impl Drop for JournalService {
 }
 struct HandleInner<M: Machine> {
     send: Option<mpsc::Sender<Request<M>>>,
-    failed: Arc<AtomicBool>,
     allocated: Arc<AtomicU64>,
     maintenance: Arc<std::sync::RwLock<Option<Arc<dyn Maintenance>>>>,
     max_record: usize,
@@ -394,7 +383,7 @@ impl<M: Machine> Clone for Handle<M> {
 }
 impl<M: Machine> Handle<M> {
     pub fn poison(&self) {
-        self.inner.failed.store(true, Ordering::Release);
+        self.inner.life.fail();
     }
     pub fn allocated_bytes(&self) -> u64 {
         self.inner.allocated.load(Ordering::Relaxed)
@@ -403,7 +392,7 @@ impl<M: Machine> Handle<M> {
         *self.inner.maintenance.write().unwrap() = Some(policy);
     }
     async fn send(&self, command: Command<M>, permits: Permits) -> io::Result<()> {
-        if self.inner.failed.load(Ordering::Acquire) {
+        if self.inner.life.failed() {
             return Err(stopped());
         }
         self.inner
@@ -511,7 +500,7 @@ impl<M: Machine> Handle<M> {
         self.inner.life.stop_checkpoints();
     }
     pub async fn checkpoint(&self) -> io::Result<()> {
-        if self.inner.failed.load(Ordering::Acquire) {
+        if self.inner.life.failed() {
             return Err(stopped());
         }
         let result = self
@@ -519,7 +508,7 @@ impl<M: Machine> Handle<M> {
             .life
             .until_maintenance_end(self.request_checkpoint())
             .await;
-        if self.inner.failed.load(Ordering::Acquire) {
+        if self.inner.life.failed() {
             return Err(stopped());
         }
         if self.inner.life.checkpoints_stopped() {
@@ -532,6 +521,8 @@ impl<M: Machine> Handle<M> {
         let (done, wait) = oneshot::channel();
         self.send(Command::Checkpoint(done), permits).await?;
         let mut completion = wait.await.map_err(|_| stopped())?;
+        #[cfg(test)]
+        self.inner.control.checkpoint_registered.notify_one();
         loop {
             if *completion.borrow_and_update() {
                 return Ok(());

@@ -219,44 +219,44 @@ impl SmallObjectStore {
                     .map_err(io::Error::other)??;
             drop(_io);
             persistence.allocation_dirty.store(true, Ordering::Relaxed);
-            let tmp = root.join(SNAPSHOT_TEMP);
-            let fd = {
-                let _io = flush.grant(budget, HEADER as usize).await?;
-                let fd = disk_io::open(tmp.clone(), disk_io::Open::Replace).await?;
-                disk_io::write(
-                    fd.clone(),
-                    header(SNAPSHOT_MAGIC, state.generation).into(),
-                    0,
-                )
-                .await?;
-                fd
-            };
-            #[cfg(test)]
-            self.pause_access_flush().await;
-            let mut offset = HEADER;
-            loop {
-                let (bytes, done) = scan.next_batch(&self.journal.model, flush).await?;
-                if !bytes.is_empty() {
-                    let _io = flush.grant(budget, bytes.len()).await?;
-                    let len = bytes.len() as u64;
-                    disk_io::write(fd.clone(), bytes.into(), offset).await?;
+            let open_io = flush.grant(budget, HEADER as usize).await?;
+            let (offset, _io) =
+                publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
+                    disk_io::write(
+                        fd.clone(),
+                        header(SNAPSHOT_MAGIC, state.generation).into(),
+                        0,
+                    )
+                    .await?;
+                    drop(open_io);
+                    #[cfg(test)]
+                    self.pause_access_flush().await;
+                    let mut offset = HEADER;
+                    loop {
+                        let (bytes, done) = scan.next_batch(&self.journal.model, flush).await?;
+                        if !bytes.is_empty() {
+                            let _io = flush.grant(budget, bytes.len()).await?;
+                            let len = bytes.len() as u64;
+                            disk_io::write(fd.clone(), bytes.into(), offset).await?;
+                            offset += len;
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    let mut footer = Vec::new();
+                    format::frame(&mut footer, &[])?;
+                    let _io = flush.grant(budget, footer.len()).await?;
+                    let len = footer.len() as u64;
+                    disk_io::write(fd.clone(), footer.into(), offset).await?;
                     offset += len;
-                }
-                if done {
-                    break;
-                }
-            }
-            let mut footer = Vec::new();
-            format::frame(&mut footer, &[])?;
-            let _io = flush.grant(budget, footer.len()).await?;
-            let len = footer.len() as u64;
-            disk_io::write(fd.clone(), footer.into(), offset).await?;
-            offset += len;
-            disk_io::sync(fd).await?;
-            drop(_io);
-            // Once rename starts, finish both directory updates with this grant.
-            let _io = flush.grant(budget, HEADER as usize).await?;
-            disk_io::rename(tmp, root.join(FILE)).await?;
+                    disk_io::sync(fd).await?;
+                    drop(_io);
+                    // Once rename starts, finish both directory updates with this grant.
+                    let _io = flush.grant(budget, HEADER as usize).await?;
+                    Ok((offset, _io))
+                })
+                .await?;
             state.snapshot_bytes = offset;
             state.log_bytes = Some(0);
             // A retry syncs this rename before replacing the preceding log.
@@ -264,7 +264,7 @@ impl SmallObjectStore {
                 full: true,
                 ..state
             };
-            create_log(root, state.generation).await?;
+            create_log(root, DELTA_MAGIC, state.generation).await?;
             state.log_bytes = Some(HEADER);
             state.full = false;
             *persistence.disk.lock().unwrap() = state;
@@ -337,10 +337,7 @@ impl SmallObjectStore {
             // Account for the synced growth before the next pacing wait.
             // A stat failure leaves accounting pending while ages stay durable.
             drop(_io);
-            if let Err(error) = persistence.refresh_allocated(Ok(())).await {
-                tracing::warn!(%error, root = %persistence.root.display(),
-                    "refreshing small access allocation failed");
-            }
+            persistence.sample_after_append().await;
         }
         flush.check()?;
         let mut state = persistence.disk.lock().unwrap();
@@ -421,18 +418,6 @@ fn open_access(path: &std::path::Path) -> io::Result<Option<BufReader<std::fs::F
     }
 }
 
-async fn create_log(root: &std::path::Path, generation: u64) -> io::Result<Arc<OwnedFd>> {
-    // Commit the snapshot's directory entry before replacing its predecessor's log.
-    disk_io::sync_dir(root.to_owned()).await?;
-    let temp = root.join(LOG_TEMP);
-    let fd = disk_io::open(temp.clone(), disk_io::Open::Replace).await?;
-    disk_io::write(fd.clone(), header(DELTA_MAGIC, generation).into(), 0).await?;
-    disk_io::sync(fd.clone()).await?;
-    disk_io::rename(temp, root.join(LOG)).await?;
-    disk_io::sync_dir(root.to_owned()).await?;
-    Ok(fd)
-}
-
 async fn append_log(
     persistence: &Persistence,
     write: impl AsyncFnOnce(&Arc<OwnedFd>, u64) -> io::Result<u64>,
@@ -443,7 +428,7 @@ async fn append_log(
         .ok_or_else(|| invalid("compact access log needs a full rewrite"))?;
     persistence.allocation_dirty.store(true, Ordering::Relaxed);
     let file = if end == 0 {
-        let file = create_log(&persistence.root, state.generation).await?;
+        let file = create_log(&persistence.root, DELTA_MAGIC, state.generation).await?;
         end = HEADER;
         persistence.disk.lock().unwrap().log_bytes = Some(end);
         file
@@ -686,8 +671,8 @@ pub(in crate::small_store) async fn persist_relocation(
         Ok(offset)
     })
     .await;
-    persistence.refresh_allocated(result).await?;
-    Ok(true)
+    persistence.sample_after_append().await;
+    result.map(|()| true)
 }
 
 #[cfg(test)]

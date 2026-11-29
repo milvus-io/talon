@@ -210,6 +210,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
         "open-failure",
         "sync-failure",
         "missing-sync-failure",
+        "allocation-retry",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let key = id(3);
@@ -256,7 +257,21 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
         assert_eq!(compact_age(&store, &key), cold, "{scenario}");
         if scenario == "torn" {
             let unchanged = std::fs::read(&log).unwrap();
+            let journal_position = || {
+                (
+                    store.journal.next.load(Ordering::Relaxed),
+                    store.journal.model.0.read().unwrap().applied_lsn,
+                )
+            };
+            let before = journal_position();
             assert!(!store.maintain(false).await.unwrap());
+            assert_eq!(journal_position(), before);
+            assert!(store.streams()[0]
+                .state
+                .lock()
+                .await
+                .compaction_deletes
+                .is_none());
             assert_eq!(std::fs::read(&log).unwrap(), unchanged);
             assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
             flush(&store).await;
@@ -287,6 +302,13 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 store.delete(&other).await.unwrap();
             }
         }
+        if scenario == "allocation-retry" {
+            store
+                .journal
+                .access
+                .fail_allocated
+                .store(true, Ordering::Relaxed);
+        }
         assert!(store.maintain(false).await.unwrap(), "{scenario}");
         assert_ne!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
         assert!(!compact::read_log(dir.path()).is_empty(), "{scenario}");
@@ -301,10 +323,23 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 .is_some(),
             "{scenario}"
         );
+        if scenario == "allocation-retry" {
+            let access = &store.journal.access;
+            assert!(access.allocation_dirty.load(Ordering::Relaxed));
+            let translated = std::fs::read(&log).unwrap();
+            flush(&store).await;
+            assert_eq!(std::fs::read(&log).unwrap(), translated);
+            assert!(!access.allocation_dirty.load(Ordering::Relaxed));
+            assert_eq!(access.allocated_bytes(), allocated(dir.path()).unwrap());
+        }
         drop(store);
 
-        // No access checkpoint between durable Replace and reopen.
+        // Reopening must select the destination and its translated ages.
         let (reopened, _) = open_compact(dir.path());
+        assert_ne!(
+            reopened.lookup_entry(&key).unwrap().unwrap().segment,
+            source
+        );
         assert_eq!(compact_age(&reopened, &key), cold, "{scenario}");
         assert!(
             reopened
@@ -543,6 +578,52 @@ async fn clean_compact_delta_retries_a_failed_allocation_sample() {
     assert_eq!(access.allocated_bytes(), actual);
     assert_eq!(access.disk.lock().unwrap().generation, state.generation);
     assert_eq!(access.disk.lock().unwrap().log_bytes, state.log_bytes);
+}
+
+#[tokio::test]
+async fn stopped_delta_exits_while_the_log_writer_is_still_held() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_compact(dir.path());
+    let key = id(1);
+    store
+        .put(&key, Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+    store.maintain(true).await.unwrap();
+    flush(&store).await;
+    store.track_access(&key).unwrap();
+    let access = &store.journal.access;
+    // A previous stat failure leaves a sample pending for the flush wrapper.
+    access.allocation_dirty.store(true, Ordering::Relaxed);
+    let _writer = access.log_write.lock().await;
+    let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
+        background_io_concurrency: 1,
+        background_io_max_mb_per_sec: 0,
+        ..Default::default()
+    });
+    let (stop, stopped) = watch::channel(false);
+    let handle = store.clone();
+    let grant = budget.clone();
+    let checkpoint =
+        tokio::spawn(async move { handle.checkpoint_access(Some(grant), Some(&stopped)).await });
+    let wait = Duration::from_secs(2);
+    tokio::time::timeout(wait, async {
+        while budget.available_io() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send_replace(true);
+    let error = tokio::time::timeout(wait, checkpoint)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(access.allocation_dirty.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

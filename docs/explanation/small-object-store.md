@@ -238,12 +238,11 @@ three CPU threads (including the initializing thread), and small namespaces stay
 serial. Paged lifecycle initialization skips whole objects.
 
 Small-store startup constructs locators while validating each recoverable payload's
-length. It reserves each ring's key directory from the recovered record counts
+length. It reserves one namespace-wide key lookup from the recovered record counts
 and bulk-collects segment offset tables. Inserting recovered keys into the
-shared lookup checks cross-ring uniqueness and compares full keys on hash
-collisions. This same pass computes resident charges. Validation finishes
-before orphan payload cleanup, abandoned-segment resolution, and runtime
-publication.
+shared lookup checks cross-ring uniqueness, compares full keys on hash
+collisions, and computes per-ring resident charges. Validation finishes before
+orphan payload cleanup, abandoned-segment resolution, and runtime publication.
 
 The LRU's block membership and its idle/ownership scan queues share an immutable
 identity from an existing cache unit, instead of copying its path and version
@@ -339,14 +338,16 @@ mutations on that data stream without invalidating its previously durable prefix
 ## Snapshots and log reclamation
 
 At 64 MiB of log growth, or an explicit maintenance checkpoint, the
-stream drains preceding writes and syncs them, creates the next log generation,
-and publishes CURRENT with the old snapshot and both log generations before
-acknowledging any append in the new log. It captures metadata at that boundary.
+stream drains and syncs preceding writes, then captures metadata at that cut.
+Ordinary rotation publishes CURRENT with the old snapshot and the added WAL before
+accepting appends into the new WAL. At 64 retained WALs, appends continue in the
+current WAL and are mirrored to a staged tail. After syncing both tails, the writer
+publishes CURRENT selecting the new snapshot and its post-cut tail together.
 Segment metadata maps use copy-on-write while a separate CPU thread encodes the
 frozen state into a bounded chunk channel, without a full encoded snapshot
 buffer. One snapshot can be in progress per stream; the shared service permits
 at most two encoders/writers at once while other streams keep appending. Its asynchronous
-write and fsync overlap appends to the new log; snapshot encoding does not run on
+write and fsync overlap WAL appends. The CPU thread keeps snapshot encoding off
 the log reactor. The first mutation of a shared segment map may copy that map,
 so snapshotting still has CPU/memory cost. Small Store opens defer checkpoints
 until the recovered catalog has been activated and payloads reconciled. On
