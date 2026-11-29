@@ -24,6 +24,7 @@ use talon_journal::{Ack, Handle, JournalService, Options, StreamOptions};
 pub(super) struct TestControl {
     pub fail: std::sync::atomic::AtomicBool,
     pub fail_access_sync: std::sync::atomic::AtomicBool,
+    pub fail_delta_group: std::sync::atomic::AtomicUsize,
 }
 pub(super) struct Journal {
     root: PathBuf,

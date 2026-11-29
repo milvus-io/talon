@@ -120,7 +120,6 @@ fn runtime_with_tracking(
         1024,
         WorkerMetrics::new(capacity),
         tracking,
-        false,
     );
     (backend, worker)
 }

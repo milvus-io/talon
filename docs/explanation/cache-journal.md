@@ -78,8 +78,13 @@ handle.allocated_bytes() -> u64;
 
 `StreamOptions::defer_checkpoints` holds automatic and explicit checkpoints
 while startup appends and queries continue. `Handle::start_checkpoints()` wakes
-the writer as soon as the adapter is ready. `Handle::stop_checkpoints()` cancels
-checkpoint waits and unpublished snapshots while permitting durable appends.
+the writer as soon as the adapter is ready. `Handle::stop_checkpoints()` is
+one-way. It interrupts checkpoint waits, stops new snapshot admission, and
+cancels pacing and I/O admission for snapshots and garbage collection. Durable
+appends can continue. Once the snapshot has acquired its final I/O grant, the
+writer may finish syncing and publishing it after a waiting caller receives
+`Interrupted`. A terminal writer failure requires reopen and takes precedence
+over an explicit checkpoint stop.
 Recovery calls `Machine::finish_snapshot_restore()` after validating the
 snapshot frame count and before replaying the WAL.
 
@@ -133,12 +138,12 @@ an explicit bounded list of logs to replay. Rotation creates and syncs the next
 log, then durably publishes the old snapshot plus old and new log recovery set
 before allowing acknowledgements in the new log. One snapshot per stream can
 be in progress, with at most two snapshot encoders/writers active per service.
-Streams waiting for a snapshot slot continue accepting log appends. Its frozen state corresponds exactly to the rotation boundary.
-Encoding streams bounded chunks from a CPU thread while new appends continue.
-If interrupted, the next cut reuses the already-open WAL and can cover some
-of its records. Any covered prefix must be contiguous and reach the snapshot's
-LSN, even at EOF. After publication, automatic checkpoints count WAL growth
-from that cut until the next rotation.
+Streams waiting for a snapshot slot continue accepting log appends. Each cut
+freezes state at a WAL rotation boundary. Encoding streams bounded chunks
+from a CPU thread while new appends go into the new WAL. If a snapshot is
+interrupted, recovery replays every retained WAL against the last published
+snapshot. The next cut rotates again. The active WAL's validated length
+after reopen is the byte count used for the next automatic checkpoint.
 
 Publication syncs the new snapshot and its directory, then atomically replaces
 and directory-syncs CURRENT with the new snapshot and tail log set. Only then

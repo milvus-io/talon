@@ -69,30 +69,33 @@ rebuild when a live row lacks an age or needed clock repair.
 Namespace Small Stores write compact snapshots (`TLSA0003`) and delta logs
 (`TLSL0002`). Checksummed frames group 32-bit payload offsets and Unix-millisecond
 timestamps by segment ID. A snapshot has a footer. Recovery applies ages to
-live rows inside durable segment prefixes. Relocation syncs translated
-destination ages in the current log generation before publishing the
-replacement in the metadata journal. Dirty bitmap markers are cleared before
-sampling so a racing hit is included or remains pending for the next flush.
+live rows inside durable segment prefixes. With a published compact base,
+relocation syncs translated destination ages before publishing Replace in the
+metadata journal. Periodic deltas leave the relocating source's dirty bits
+for Replace to transfer, and serialize only each append group with relocation.
+Scanning and byte pacing run outside that serialization. Without a base,
+relocation carries the ages in memory for the first full checkpoint.
 The keyed format uses `TLSA0002` and `TLSL0001`, with read support for
 `TLSA0001` snapshots. Switching access formats refreshes advisory idle windows.
 
 Snapshot publication syncs and renames the temporary file, then directory-syncs
 the new snapshot before replacing the log with its new-generation header.
-Recovery ignores a log from a different generation. A damaged compact log
-retains its validated prefix and is truncated to that prefix before reuse.
-An invalid base snapshot starts fresh idle windows. Startup and failed writes
-reclaim temporary access files, and allocation accounting includes both paths.
+Recovery ignores a log from a different generation. Verified log damage
+keeps the validated ages and requires a full rewrite before another append.
+A base validation failure or a read I/O error starts fresh idle windows.
+The next full publication chooses a generation distinct from the existing log
+before replacing it. Startup and failed writes reclaim temporary access files,
+and allocation accounting includes both paths.
 
 Shutdown interrupts periodic byte and I/O waits and preserves the previous
 snapshot if a rewrite has yet to publish. After sealing payloads, shutdown
-attempts only incremental access flushes. Each Small Store can add up to 16 MiB
-within a one-second window shared across namespaces. An interrupted compact append
-syncs the complete frames already written under its I/O grant and advances the
-log's durable end to that prefix. A later periodic flush rebuilds the base from
-live recency. Access files carry advisory timestamps independently of payload
-recovery. Future timestamps are clamped to startup time after clock rollback.
-Downtime counts toward idle age, and a crash can lose unflushed accesses, so
-expiry remains approximate. Ordinary whole admissions preserve paged residency during active fills;
+attempts only incremental access flushes. Across namespaces, shutdown shares
+a one-second deadline for scanning and new I/O admission, with a 16 MiB cap per
+Small Store. Submitted groups finish writing and syncing under their grants.
+The same process can rebuild the base from live recency after an interrupted
+flush. Restart restores the durable prefix and can omit recent hits after a
+crash or a bounded graceful shutdown. Future timestamps are clamped to
+startup time after clock rollback. Downtime counts toward idle age. Ordinary whole admissions preserve paged residency during active fills;
 conflicting small and ordinary admissions are rejected under the block gate.
 
 Each namespace and credential scope owns its own store under its existing cache
@@ -227,19 +230,19 @@ not constant-time startup or a disk-only index.
 
 Before serving, the worker attaches access tokens to ordinary index entries and
 bulk-builds their shared LRU membership and block indexes. Packed rows contribute
-their resident charges through one shared lookup traversal that accumulates the
-totals for each append stream. Recovery restores persisted
-Small Store ages directly to those rows. Large ordinary caches use at most
+resident charges while startup builds the lookup and accumulates the totals
+for each append stream. Recovery restores persisted Small Store ages directly
+to those rows. Large ordinary caches use at most
 three CPU threads (including the initializing thread), and small namespaces stay
 serial. Paged lifecycle initialization skips whole objects.
 
 Small-store startup constructs locators while validating each recoverable payload's
 length. It reserves each ring's key directory from the recovered record counts
-and bulk-collects segment offset tables. Cross-ring uniqueness uses a temporary
-vector of fingerprints and borrowed key bytes collected during that same pass;
-sorting compares the full bytes on fingerprint collisions. No separate global
-key HashSet is built. All validation finishes before orphan payload cleanup or
-abandoned-segment resolution, and no runtime is published on failure.
+and bulk-collects segment offset tables. Inserting recovered keys into the
+shared lookup checks cross-ring uniqueness and compares full keys on hash
+collisions. This same pass computes resident charges. Validation finishes
+before orphan payload cleanup, abandoned-segment resolution, and runtime
+publication.
 
 The LRU's block membership and its idle/ownership scan queues share an immutable
 identity from an existing cache unit, instead of copying its path and version

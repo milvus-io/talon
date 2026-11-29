@@ -233,7 +233,6 @@ impl NamespaceRuntimes {
             config.l1_page_size_bytes,
             self.metrics.clone(),
             true,
-            true,
         )
         .with_backend_kind(config.resolved_backend()?)
         .with_rate_limiter(self.limiter.clone())

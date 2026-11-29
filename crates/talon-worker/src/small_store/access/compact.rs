@@ -78,6 +78,13 @@ impl SmallObjectStore {
     }
 
     pub(super) fn restore_compact_access(&self) {
+        self.restore_compact_access_with_log(open_access);
+    }
+
+    pub(super) fn restore_compact_access_with_log<R: Read>(
+        &self,
+        open_log: impl FnOnce(&std::path::Path) -> io::Result<Option<R>>,
+    ) {
         let started = Instant::now();
         let persistence = &self.journal.access;
         let root = &persistence.root;
@@ -85,10 +92,12 @@ impl SmallObjectStore {
         let recency = catalog.recency.as_ref().unwrap();
         let result = (|| -> io::Result<(DiskState, usize)> {
             let Some(mut snapshot) = open_access(&root.join(FILE))? else {
-                return Ok((reset_state(root)?, 0));
+                return Ok((DiskState::default(), 0));
             };
             let mut state = DiskState {
-                generation: read_header(&mut snapshot, SNAPSHOT_MAGIC)?,
+                generation: read_header(&mut snapshot, SNAPSHOT_MAGIC)?.ok_or_else(|| {
+                    invalid("unsupported or truncated compact access snapshot header")
+                })?,
                 snapshot_bytes: snapshot.get_ref().metadata()?.len(),
                 ..Default::default()
             };
@@ -116,18 +125,24 @@ impl SmallObjectStore {
                 }
             };
             replay_access(&mut snapshot, false, &mut apply)?;
-            if let Some(mut log) = open_access(&root.join(LOG))? {
-                if read_header(&mut log, DELTA_MAGIC).ok() == Some(state.generation) {
-                    state.log_bytes = HEADER;
-                    let result = replay_access(&mut log, true, |id, body| {
-                        apply(id, body);
-                        state.log_bytes +=
-                            (FRAME_HEADER_BYTES + GROUP_HEADER_BYTES + body.len()) as u64;
-                    });
-                    // Only complete, validated frames belong to this log. Keep
-                    // their ages even if the following frame is damaged.
-                    state.log_truncate = !matches!(result, Ok(false));
-                    state.full = state.log_truncate;
+            if let Some(mut log) = open_log(&root.join(LOG))? {
+                match read_header(&mut log, DELTA_MAGIC)? {
+                    Some(generation) if generation == state.generation => {
+                        let mut end = HEADER;
+                        let damaged = replay_access(&mut log, true, |id, body| {
+                            apply(id, body);
+                            end += (FRAME_HEADER_BYTES + GROUP_HEADER_BYTES + body.len()) as u64;
+                        })?;
+                        // Keep validated ages. A full cut replaces the damaged
+                        // log, whose unread suffix might still contain frames.
+                        state.log_bytes = (!damaged).then_some(end);
+                        state.full = damaged;
+                    }
+                    Some(_) => {} // A different generation cannot replay.
+                    None => {
+                        state.log_bytes = None;
+                        state.full = true;
+                    }
                 }
             }
             state.full |= repaired || matched < catalog.live.values().sum();
@@ -138,24 +153,20 @@ impl SmallObjectStore {
                 *persistence.disk.lock().unwrap() = state;
                 tracing::info!(root = %self.root.display(), matched,
                     access_ms = started.elapsed().as_secs_f64() * 1000.0,
-                    snapshot_bytes = state.snapshot_bytes, log_bytes = state.log_bytes,
+                    snapshot_bytes = state.snapshot_bytes, log_bytes = ?state.log_bytes,
                     "small compact access restored");
             }
             Err(error) => {
                 // Startup publishes no readers until the replay is complete.
                 recency.reset();
-                if let Ok(state) = reset_state(root) {
-                    *persistence.disk.lock().unwrap() = state;
-                } else {
-                    // Retry starts only after the exhausted log can be removed.
-                    persistence.disk.lock().unwrap().generation = u64::MAX;
-                }
+                *persistence.disk.lock().unwrap() = DiskState::default();
                 tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
             }
         }
         match allocated(root) {
             Ok(size) => persistence.bytes.store(size, Ordering::Relaxed),
             Err(error) => {
+                persistence.allocation_dirty.store(true, Ordering::Relaxed);
                 tracing::warn!(%error, root = %root.display(), "refreshing small access allocation failed")
             }
         }
@@ -165,16 +176,22 @@ impl SmallObjectStore {
         &self,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         let persistence = &self.journal.access;
-        let mut state = *persistence.disk.lock().unwrap();
+        let state = *persistence.disk.lock().unwrap();
         let full = state.full
-            || state.log_bytes >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
+            || state.log_bytes.unwrap_or(0)
+                >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
+        let _relocation = if full && flush.allows_full() {
+            Some(flush.wait(persistence.relocation.write()).await?)
+        } else {
+            None
+        };
         // A stopped or failed flush may already have sampled dirty rows.
         // Retry from all live ages, keeping the durable log end for relocation.
         persistence.disk.lock().unwrap().full = true;
         if full && !flush.allows_full() {
-            return Ok(false);
+            return Ok(());
         }
         let mut scan = AccessScan {
             cursor: (0, 0),
@@ -192,17 +209,16 @@ impl SmallObjectStore {
         };
         let root = &persistence.root;
         if full {
-            if state.snapshot_bytes == 0 && state.generation == u64::MAX {
-                flush.check()?;
-                let reset_root = root.clone();
-                state = tokio::task::spawn_blocking(move || reset_state(&reset_root))
+            let mut state = *persistence.disk.lock().unwrap();
+            let generation = state.generation;
+            let log_path = root.join(LOG);
+            let _io = flush.grant(budget, 0).await?;
+            state.generation =
+                tokio::task::spawn_blocking(move || next_generation(&log_path, generation))
                     .await
                     .map_err(io::Error::other)??;
-            }
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| invalid("access generation exhausted"))?;
+            drop(_io);
+            persistence.allocation_dirty.store(true, Ordering::Relaxed);
             let tmp = root.join(SNAPSHOT_TEMP);
             let fd = {
                 let _io = flush.grant(budget, HEADER as usize).await?;
@@ -242,31 +258,30 @@ impl SmallObjectStore {
             let _io = flush.grant(budget, HEADER as usize).await?;
             disk_io::rename(tmp, root.join(FILE)).await?;
             state.snapshot_bytes = offset;
-            state.log_bytes = 0;
-            state.log_truncate = false;
+            state.log_bytes = Some(0);
             // A retry syncs this rename before replacing the preceding log.
             *persistence.disk.lock().unwrap() = DiskState {
                 full: true,
                 ..state
             };
-            open_log_for_append(root, &mut state).await?;
+            create_log(root, state.generation).await?;
+            state.log_bytes = Some(HEADER);
             state.full = false;
             *persistence.disk.lock().unwrap() = state;
-            return Ok(true);
+            return Ok(());
         }
 
         #[cfg(test)]
         self.pause_access_flush().await;
-        self.append_access_delta(scan, state, budget, flush).await
+        self.append_access_delta(scan, budget, flush).await
     }
 
     async fn append_access_delta(
         &self,
         mut scan: AccessScan,
-        mut state: DiskState,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         let persistence = &self.journal.access;
         // Amortize periodic syncs while keeping shutdown admissions short.
         let batch_limit = match flush {
@@ -274,10 +289,8 @@ impl SmallObjectStore {
             Flush::Shutdown { .. } => 1,
         };
         let mut group = Vec::with_capacity(batch_limit);
-        let mut fd = None;
         let mut remaining = flush.byte_limit();
         let mut done = false;
-        state.full = true;
         while !done {
             let mut group_bytes = 0;
             while group.len() < batch_limit && !done {
@@ -291,36 +304,41 @@ impl SmallObjectStore {
             if group.is_empty() {
                 break;
             }
-            if state.log_bytes == 0 {
+            if persistence.disk.lock().unwrap().log_bytes == Some(0) {
                 group_bytes += HEADER as usize;
             }
             remaining = remaining
                 .checked_sub(group_bytes as u64)
                 .ok_or(io::ErrorKind::Interrupted)?;
 
-            // Pay for the whole group before taking a slot. Once admitted,
-            // finish the writes and sync before allowing another pacing wait.
+            // A group admits I/O only after byte pacing, then uses the latest
+            // synced append offset. Relocation can write between groups.
             let _io = flush.grant(budget, group_bytes).await?;
+            let _log = flush.wait(persistence.log_write.lock()).await?;
             flush.check()?;
-            persistence.disk.lock().unwrap().log_truncate = true;
-            if fd.is_none() {
-                fd = Some(open_log_for_append(&persistence.root, &mut state).await?);
-            }
-            let file = fd.as_ref().unwrap();
-            let mut offset = state.log_bytes;
-            for bytes in group.drain(..) {
-                let len = bytes.len() as u64;
-                disk_io::write(file.clone(), bytes, offset).await?;
-                offset += len;
-            }
-            disk_io::sync(file.clone()).await?;
-            state.log_bytes = offset;
-            *persistence.disk.lock().unwrap() = state;
+            append_log(persistence, async |file, mut offset| {
+                for bytes in group.drain(..) {
+                    let len = bytes.len() as u64;
+                    disk_io::write(file.clone(), bytes, offset).await?;
+                    offset += len;
+                }
+                #[cfg(test)]
+                if self.journal.control.fail_delta_group.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |left| left.checked_sub(1),
+                ) == Ok(1)
+                {
+                    return Err(io::Error::other("injected access delta group sync failure"));
+                }
+                Ok(offset)
+            })
+            .await?;
         }
         flush.check()?;
-        state.full = false;
-        *persistence.disk.lock().unwrap() = state;
-        Ok(fd.is_some())
+        let mut state = persistence.disk.lock().unwrap();
+        state.full = state.log_bytes.is_none();
+        Ok(())
     }
 }
 
@@ -396,78 +414,87 @@ fn open_access(path: &std::path::Path) -> io::Result<Option<BufReader<std::fs::F
     }
 }
 
-async fn open_log_for_append(
-    root: &std::path::Path,
-    state: &mut DiskState,
-) -> io::Result<Arc<OwnedFd>> {
-    let path = root.join(LOG);
-    if state.log_bytes == 0 {
-        // A previous checkpoint may have stopped after renaming its snapshot.
-        // Commit the directory entry before overwriting a superseded log.
-        disk_io::sync_dir(root.to_owned()).await?;
-        let temp = root.join(LOG_TEMP);
-        let fd = disk_io::open(temp.clone(), disk_io::Open::Replace).await?;
-        disk_io::write(fd.clone(), header(DELTA_MAGIC, state.generation).into(), 0).await?;
-        disk_io::sync(fd.clone()).await?;
-        disk_io::rename(temp, path).await?;
-        disk_io::sync_dir(root.to_owned()).await?;
-        state.log_bytes = HEADER;
-        state.log_truncate = false;
-        return Ok(fd);
-    }
-    let fd = disk_io::open(path, disk_io::Open::Update).await?;
-    if state.log_truncate {
-        disk_io::truncate(fd.clone(), state.log_bytes).await?;
-        state.log_truncate = false;
-    }
+async fn create_log(root: &std::path::Path, generation: u64) -> io::Result<Arc<OwnedFd>> {
+    // Commit the snapshot's directory entry before replacing its predecessor's log.
+    disk_io::sync_dir(root.to_owned()).await?;
+    let temp = root.join(LOG_TEMP);
+    let fd = disk_io::open(temp.clone(), disk_io::Open::Replace).await?;
+    disk_io::write(fd.clone(), header(DELTA_MAGIC, generation).into(), 0).await?;
+    disk_io::sync(fd.clone()).await?;
+    disk_io::rename(temp, root.join(LOG)).await?;
+    disk_io::sync_dir(root.to_owned()).await?;
     Ok(fd)
 }
 
-fn read_header(reader: &mut impl Read, magic: &[u8; 8]) -> io::Result<u64> {
-    let mut header = [0; HEADER as usize];
-    reader.read_exact(&mut header).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            invalid("truncated compact access header")
-        } else {
-            error
+async fn append_log(
+    persistence: &Persistence,
+    write: impl AsyncFnOnce(&Arc<OwnedFd>, u64) -> io::Result<u64>,
+) -> io::Result<()> {
+    let state = *persistence.disk.lock().unwrap();
+    let mut end = state
+        .log_bytes
+        .ok_or_else(|| invalid("compact access log needs a full rewrite"))?;
+    persistence.allocation_dirty.store(true, Ordering::Relaxed);
+    let file = if end == 0 {
+        let file = create_log(&persistence.root, state.generation).await?;
+        end = HEADER;
+        persistence.disk.lock().unwrap().log_bytes = Some(end);
+        file
+    } else {
+        disk_io::open(persistence.root.join(LOG), disk_io::Open::Update).await?
+    };
+    let result = async {
+        let new_end = write(&file, end).await?;
+        disk_io::sync(file.clone()).await?;
+        Ok(new_end)
+    }
+    .await;
+    match result {
+        Ok(new_end) => persistence.disk.lock().unwrap().log_bytes = Some(new_end),
+        Err(error) => {
+            // This writer owns all changes beyond the previously synced end.
+            // Replay never takes this path or truncates unverified disk data.
+            let rollback = async {
+                disk_io::truncate(file.clone(), end).await?;
+                disk_io::sync(file).await
+            }
+            .await;
+            if let Err(rollback_error) = rollback {
+                let mut disk = persistence.disk.lock().unwrap();
+                disk.log_bytes = None;
+                disk.full = true;
+                tracing::warn!(%rollback_error, "rolling back access append failed");
+            }
+            return Err(error);
         }
-    })?;
-    if &header[..8] != magic {
-        return Err(invalid("unsupported compact access version"));
     }
-    let generation = u64::from_le_bytes(header[8..].try_into().unwrap());
-    if generation == 0 {
-        return Err(invalid("invalid compact access generation"));
-    }
-    Ok(generation)
+    Ok(())
 }
 
-fn reset_state(root: &std::path::Path) -> io::Result<DiskState> {
-    // A new checkpoint must also supersede any compatible log left after
-    // a reset. A crash before log replacement must not resurrect its ages.
-    let path = root.join(LOG);
-    let generation = match open_access(&path)? {
-        Some(mut file) => match read_header(&mut file, DELTA_MAGIC) {
-            Ok(generation) => generation,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => 0,
-            Err(error) => return Err(error),
-        },
+fn read_header(reader: &mut impl Read, magic: &[u8; 8]) -> io::Result<Option<u64>> {
+    let mut header = [0; HEADER as usize];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let generation = u64::from_le_bytes(header[8..].try_into().unwrap());
+    Ok((&header[..8] == magic && generation != 0).then_some(generation))
+}
+
+fn next_generation(log: &std::path::Path, base: u64) -> io::Result<u64> {
+    // Inspect the still-published log even when startup could not read it.
+    // Only choose an ID that cannot revive that log after the snapshot rename.
+    let log = match open_access(log)? {
+        Some(mut file) => read_header(&mut file, DELTA_MAGIC)?.unwrap_or(0),
         None => 0,
     };
-    let generation = if generation == u64::MAX {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        std::fs::File::open(root)?.sync_all()?;
-        0
+    let previous = if base == 0 { log } else { base };
+    let next = previous.checked_add(1).unwrap_or(1);
+    Ok(if next == log {
+        next.checked_add(1).unwrap_or(1)
     } else {
-        generation
-    };
-    Ok(DiskState {
-        generation,
-        ..DiskState::default()
+        next
     })
 }
 
@@ -518,16 +545,17 @@ fn replay_access(
     let mut header = [0; FRAME_HEADER_BYTES];
     let mut record = Vec::new();
     let mut previous = (0, 0);
+    let damage = |message| {
+        if log {
+            Ok(true)
+        } else {
+            Err(invalid(message))
+        }
+    };
     let read_tail = |reader: &mut dyn Read, target: &mut [u8]| -> io::Result<bool> {
         match reader.read_exact(target) {
             Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                if log {
-                    Ok(false)
-                } else {
-                    Err(invalid("truncated compact access snapshot"))
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
             Err(error) => Err(error),
         }
     };
@@ -544,7 +572,7 @@ fn replay_access(
             Err(error) => return Err(error),
         }
         if !read_tail(reader, &mut header[1..])? {
-            return Ok(true);
+            return damage("truncated compact access frame header");
         }
         let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         if len == 0 && !log {
@@ -558,21 +586,21 @@ fn replay_access(
             .contains(&len)
             || (len - GROUP_HEADER_BYTES) % ENTRY_BYTES != 0
         {
-            return Err(invalid("compact access frame length"));
+            return damage("compact access frame length");
         }
         record.resize(len, 0);
         if !read_tail(reader, &mut record)? {
-            return Ok(true);
+            return damage("truncated compact access frame body");
         }
         let expected = u64::from_le_bytes(header[4..].try_into().unwrap());
         if xxhash_rust::xxh3::xxh3_64(&record) != expected {
-            return Err(invalid("compact access frame checksum"));
+            return damage("compact access frame checksum");
         }
         let mut body = record.as_slice();
         let segment = format::u64(&mut body)?;
         let count = format::u32(&mut body)? as usize;
         if segment == 0 || count != body.len() / ENTRY_BYTES {
-            return Err(invalid("compact access frame count or segment"));
+            return damage("compact access frame count or segment");
         }
         if log {
             previous = (0, 0);
@@ -580,7 +608,7 @@ fn replay_access(
         for (offset, time) in decode_entries(body) {
             let address = (segment, offset);
             if offset >= 1 << 30 || time >= 1 << 62 || address <= previous {
-                return Err(invalid("compact access row bounds or order"));
+                return damage("compact access row bounds or order");
             }
             previous = address;
         }
@@ -599,18 +627,10 @@ pub(in crate::small_store) async fn persist_relocation(
 ) -> io::Result<bool> {
     let persistence = &journal.access;
     let _writer = persistence.log_write.lock().await;
-    let mut state = {
-        let mut disk = persistence.disk.lock().unwrap();
-        if disk.snapshot_bytes == 0 {
-            return Ok(false);
-        }
-        let state = *disk;
-        // On error a retry must discard only the attempted append.
-        disk.log_truncate = true;
-        state
-    };
-    let result = async {
-        let fd = open_log_for_append(&persistence.root, &mut state).await?;
+    if !persistence.has_base() {
+        return Ok(false);
+    }
+    let result = append_log(persistence, async |fd, mut offset| {
         let mut translations: Vec<_> = copy
             .records
             .iter()
@@ -639,14 +659,14 @@ pub(in crate::small_store) async fn persist_relocation(
             if batch.bytes.len() >= WRITE_BYTES {
                 let bytes = std::mem::take(&mut batch.bytes);
                 let len = bytes.len() as u64;
-                disk_io::write(fd.clone(), bytes.into(), state.log_bytes).await?;
-                state.log_bytes += len;
+                disk_io::write(fd.clone(), bytes.into(), offset).await?;
+                offset += len;
             }
         }
         if !batch.bytes.is_empty() {
             let len = batch.bytes.len() as u64;
-            disk_io::write(fd.clone(), batch.bytes.into(), state.log_bytes).await?;
-            state.log_bytes += len;
+            disk_io::write(fd.clone(), batch.bytes.into(), offset).await?;
+            offset += len;
         }
         #[cfg(test)]
         if journal
@@ -656,10 +676,8 @@ pub(in crate::small_store) async fn persist_relocation(
         {
             return Err(io::Error::other("injected access relocation sync failure"));
         }
-        disk_io::sync(fd).await?;
-        *persistence.disk.lock().unwrap() = state;
-        Ok(true)
-    }
+        Ok(offset)
+    })
     .await;
     persistence.refresh_allocated(result).await?;
     Ok(true)
@@ -668,7 +686,7 @@ pub(in crate::small_store) async fn persist_relocation(
 #[cfg(test)]
 pub(super) fn read_log(path: &std::path::Path) -> Vec<(u64, u32, u64)> {
     let mut log = open_access(&path.join(LOG)).unwrap().unwrap();
-    read_header(&mut log, DELTA_MAGIC).unwrap();
+    read_header(&mut log, DELTA_MAGIC).unwrap().unwrap();
     let mut rows = Vec::new();
     assert!(!replay_access(&mut log, true, |segment, body| {
         rows.extend(decode_entries(body).map(|(offset, time)| (segment, offset, time)));

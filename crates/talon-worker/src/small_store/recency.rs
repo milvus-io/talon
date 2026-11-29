@@ -27,6 +27,8 @@ pub(super) struct Recency {
     rows: BTreeMap<u64, SegmentRecency>,
     dirty_groups: Mutex<BTreeSet<DirtyGroup>>,
     pub started: u64,
+    // The delta scan leaves these sources' dirty bits for Replace to transfer.
+    pub relocating: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -68,6 +70,7 @@ impl Recency {
                 .collect(),
             dirty_groups: Mutex::default(),
             started: access_millis(),
+            relocating: BTreeSet::new(),
         }
     }
 
@@ -308,6 +311,10 @@ impl Catalog {
         while let Some((id, group)) = recency.next_dirty_group(start) {
             if id > ceiling.0 {
                 break;
+            }
+            if recency.relocating.contains(&id) {
+                start = (id + 1, 0);
+                continue;
             }
             let records = &self.segment(id).unwrap().records;
             let base = group * GROUP_ROWS;

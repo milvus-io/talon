@@ -22,8 +22,9 @@ fn apply<M: Machine>(
     lsn: Lsn,
     record: M::Record,
     reply: AppendReply<M>,
+    fail: impl FnOnce(&io::Error),
 ) -> io::Result<AppliedReply> {
-    machine.apply(lsn, record)?;
+    machine.apply(lsn, record).inspect_err(fail)?;
     Ok(match reply {
         AppendReply::Sequence(done) => AppliedReply::Sequence(done, lsn),
         AppendReply::Project(prepare) => AppliedReply::Project(prepare(machine, lsn)),
@@ -65,6 +66,7 @@ pub(crate) async fn run<M: Machine>(
     let mut pending_checkpoint: Option<watch::Sender<bool>> = None;
     let mut closed = false;
     let mut next_lsn = disk.lsn;
+    let fail = |_: &io::Error| failed.store(true, Ordering::Release);
     let result=async {
         loop {
             if failed.load(Ordering::Acquire) {return Err(stopped());}
@@ -87,7 +89,7 @@ pub(crate) async fn run<M: Machine>(
             }
             if write.is_none() && sync.is_none() {
                 if matches!(barrier.as_ref().map(|r|&r.command),Some(Command::Query(_))) {
-                    disk.sync().await?;
+                    disk.sync().await.inspect_err(fail)?;
                     let request=barrier.take().unwrap();
                     if let Request { command: Command::Query(query), _permits: permits } = request {
                         drop(permits);
@@ -95,24 +97,24 @@ pub(crate) async fn run<M: Machine>(
                     }
                     continue;
                 } else if checkpoint_ready && checkpoint.is_none() && (pending_checkpoint.is_some() || disk.checkpoint_due()) {
-                    let snapshot=machine.snapshot()?;
-                    let generation=disk.snapshot_generation().await?;
+                    let snapshot=machine.snapshot().inspect_err(fail)?;
+                    let generation=disk.rotate().await.inspect_err(fail)?;
                     checkpoint=Some(disk.snapshot::<M>(generation,disk.lsn,snapshot,policy.read().unwrap().clone(),snapshot_slots.clone(),life.clone()));
                     checkpoint_completion=pending_checkpoint.take();
                 }
             }
             if closed && write.is_none() && sync.is_none() && checkpoint.is_none() && barrier.is_none() {
-                disk.sync().await?;
+                disk.sync().await.inspect_err(fail)?;
                 return Ok(());
             }
             tokio::select! {
                 () = life.checkpoint_start(), if !checkpoints_started => {}
                 result=async {sync.as_mut().unwrap().await}, if sync.is_some()=>{
-                    sync=None;let (requests,result)=result;result?;
+                    sync=None;let (requests,result)=result;result.inspect_err(fail)?;
                     for pending in requests {
                         let reply = match pending.reply {
                             DurableReply::Applied(reply) => reply,
-                            DurableReply::Unapplied { record, lsn, reply } => apply(&mut machine, lsn, record, reply)?,
+                            DurableReply::Unapplied { record, lsn, reply } => apply(&mut machine, lsn, record, reply, fail)?,
                         };
                         drop(pending.permits);
                         reply.send();
@@ -120,17 +122,17 @@ pub(crate) async fn run<M: Machine>(
                 }
                 result=async {checkpoint.as_mut().unwrap().await}, if checkpoint.is_some()=>{
                     checkpoint=None;
-                    if let Some(snapshot)=result? {
-                        disk.publish_snapshot(snapshot, &life).await?;
+                    if let Some(snapshot)=result.inspect_err(fail)? {
+                        disk.publish_snapshot(snapshot, &life).await.inspect_err(fail)?;
                         if let Some(completion)=checkpoint_completion.take() {completion.send_replace(true);}
                     } else {
                         drop(checkpoint_completion.take());
-                        disk.discard_snapshot().await?;
+                        disk.discard_snapshot().await.inspect_err(fail)?;
                     }
                 }
                 result=async {write.as_mut().unwrap().await}, if write.is_some()=>{
                     write=None;
-                    let (requests,result)=result;result?;
+                    let (requests,result)=result;result.inspect_err(fail)?;
                     for pending in requests {
                         let Request { command, _permits: permits } = pending.request;
                         if let Command::Append{record,bytes,ack,reply}=command {
@@ -143,7 +145,7 @@ pub(crate) async fn run<M: Machine>(
                                 });
                                 disk.lsn = lsn;
                             } else {
-                                let reply = apply(&mut machine, lsn, record, reply)?;
+                                let reply = apply(&mut machine, lsn, record, reply, fail)?;
                                 disk.lsn = lsn;
                                 if ack == Ack::Durable {
                                     durable.push(Durable { reply: DurableReply::Applied(reply), permits });
@@ -165,18 +167,19 @@ pub(crate) async fn run<M: Machine>(
                     loop {
                         let request=requests.pop().unwrap();
                         let Command::Append{bytes:body,..}=&request.command else {unreachable!()};
-                        next_lsn=next_lsn.checked_add(1).ok_or_else(||invalid("journal LSN overflow"))?;
-                        bytes.extend_from_slice(&frame::encode(next_lsn,body)?);pending.push(Pending{request,lsn:next_lsn});
+                        next_lsn=next_lsn.checked_add(1).ok_or_else(||invalid("journal LSN overflow")).inspect_err(fail)?;
+                        bytes.extend_from_slice(&frame::encode(next_lsn,body).inspect_err(fail)?);pending.push(Pending{request,lsn:next_lsn});
                         if pending.len()>=256 || bytes.len()>=256<<10 {break;}
                         match receive.try_recv() {Ok(r) if matches!(r.command,Command::Append{..})=>requests.push(r),Ok(r)=>{barrier=Some(r);break;},Err(_)=>break}
                     }
-                    let offset=disk.offset;disk.offset=disk.offset.checked_add(bytes.len() as u64).ok_or_else(||invalid("journal offset overflow"))?;
+                    let offset=disk.offset;disk.offset=disk.offset.checked_add(bytes.len() as u64).ok_or_else(||invalid("journal offset overflow")).inspect_err(fail)?;
                     let write_io=disk.write(bytes.into(),offset);
                     write=Some(Box::pin(async move {(pending,write_io.await)}));
                 }
             }
         }
     }.await;
+    life.close();
     // Waiting callers can hold the maintenance permit needed by the snapshot.
     // Fail their replies before draining I/O, while retaining the stream lease.
     drop(receive);
@@ -184,7 +187,6 @@ pub(crate) async fn run<M: Machine>(
     drop(checkpoint_completion);
     drop(pending_checkpoint);
     drop(durable);
-    life.close();
     // Accepted native I/O retains its buffers/descriptors and lease even after
     // another operation failed. Do not race a reopen against abandoned writes.
     if let Some(write) = write {
