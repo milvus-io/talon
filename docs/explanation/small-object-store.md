@@ -338,7 +338,8 @@ mutations on that data stream without invalidating its previously durable prefix
 ## Snapshots and log reclamation
 
 At 64 MiB of log growth, or an explicit maintenance checkpoint, the
-stream drains and syncs preceding writes, then captures metadata at that cut.
+stream drains preceding writes and captures metadata at that cut. The writer
+then syncs the current WAL before rotating it or preparing a mirrored tail.
 Ordinary rotation publishes CURRENT with the old snapshot and the added WAL before
 accepting appends into the new WAL. At 64 retained WALs, appends continue in the
 current WAL and are mirrored to a staged tail. After syncing both tails, the writer

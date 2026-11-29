@@ -167,6 +167,29 @@ impl Default for DiskState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relocation {
+    Untracked,
+    Tracked,
+    AwaitingRepair,
+}
+
+impl Relocation {
+    pub(super) fn for_journal(journal: &journal::Journal) -> Self {
+        if journal.model.0.read().unwrap().recency.is_none() {
+            Self::Untracked
+        } else if journal.access.relocation_appendable() {
+            Self::Tracked
+        } else {
+            Self::AwaitingRepair
+        }
+    }
+
+    pub(super) fn allows(self, records: usize) -> bool {
+        records == 0 || self != Self::AwaitingRepair
+    }
+}
+
 pub(super) struct Persistence {
     root: PathBuf,
     // A relocation keeps the generation stable through metadata Replace.
