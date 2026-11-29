@@ -103,7 +103,7 @@ impl SmallObjectStore {
         tracing::info!(root = %root.display(), journal_ms, locators_ms,
             setup_ms = setup_started.elapsed().as_secs_f64() * 1000.0,
             "small store recovery phases");
-        Ok(Self {
+        let store = Self {
             allocation_unit,
             access_checkpoint: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -117,7 +117,11 @@ impl SmallObjectStore {
             index: std::sync::OnceLock::new(),
             mutations: Arc::new(InFlightLoads::new()),
             tasks: Arc::new(crate::page_gc::Mutations::new(true)),
-        })
+        };
+        if compact {
+            store.init_recency();
+        }
+        Ok(store)
     }
 
     pub(super) fn recover_streams(

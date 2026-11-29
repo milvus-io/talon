@@ -991,21 +991,28 @@ impl SegmentStore {
             }
             (old, entries, cost)
         };
-        let tracks_access = self.journal.model.0.read().unwrap().recency.is_some();
+        let tracks_access =
+            !entries.is_empty() && self.journal.model.0.read().unwrap().recency.is_some();
+        let access = &self.journal.access;
+        let access_bytes = if tracks_access {
+            access.relocation_bytes(entries.len())
+        } else {
+            0
+        };
         if let Some(budget) = budget {
-            let access_bytes = if tracks_access {
-                self.journal.access.relocation_bytes(entries.len())
-            } else {
-                0
-            };
             budget.bytes(cost as usize + access_bytes).await;
         }
 
-        // Keep the access generation stable from translation through Replace,
-        // including while releasing the I/O permit to reconcile tombstones.
-        // Checkpoints also acquire this gate before taking their I/O permit.
+        // Keep the generation stable through Replace. If a full checkpoint
+        // published the first base while admission waited, pace before retrying.
         let access_relocation = if tracks_access {
-            Some(self.journal.access.relocation.read().await)
+            let mut generation = access.relocation.read().await;
+            if let Some(budget) = budget.filter(|_| access_bytes == 0 && access.has_base()) {
+                drop(generation);
+                budget.bytes(access.relocation_bytes(entries.len())).await;
+                generation = access.relocation.read().await;
+            }
+            Some(generation)
         } else {
             None
         };
@@ -1024,6 +1031,10 @@ impl SegmentStore {
         #[cfg(test)]
         tests::crash("compact_copy");
 
+        let age_source = staged
+            .as_ref()
+            .filter(|_| tracks_access)
+            .map(|_| access::Relocating::new(&self.journal.model, old));
         let access_persisted = if let Some(copy) = staged.as_ref().filter(|_| tracks_access) {
             match access::persist_relocation(&self.journal, old, copy).await {
                 Ok(persisted) => persisted,
@@ -1042,6 +1053,7 @@ impl SegmentStore {
                         )
                         .await?;
                     drop(io);
+                    drop(age_source);
                     drop(access_relocation);
                     self.unlink_compacted_segment(copy.id, budget).await?;
                     self.cached_stats.lock().unwrap().staging_allocated = 0;
@@ -1090,6 +1102,7 @@ impl SegmentStore {
             self.reconcile_copy(copy, deleted).await?;
         };
         drop(io);
+        drop(age_source);
         drop(access_relocation);
 
         // A reader which resolved the old address must retain its fd before

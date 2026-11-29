@@ -151,8 +151,9 @@ impl DirtyAccess {
 struct DiskState {
     generation: u64,
     snapshot_bytes: u64,
-    log_bytes: u64,
-    log_truncate: bool,
+    // Zero means there is no matching log. None means a full publication
+    // must replace an existing log before appends can resume.
+    log_bytes: Option<u64>,
     full: bool,
 }
 impl Default for DiskState {
@@ -160,8 +161,7 @@ impl Default for DiskState {
         Self {
             generation: 0,
             snapshot_bytes: 0,
-            log_bytes: 0,
-            log_truncate: false,
+            log_bytes: Some(0),
             full: true,
         }
     }
@@ -174,6 +174,9 @@ pub(super) struct Persistence {
     log_write: tokio::sync::Mutex<()>,
     disk: Mutex<DiskState>,
     bytes: AtomicU64,
+    allocation_dirty: AtomicBool,
+    #[cfg(test)]
+    fail_allocated: AtomicBool,
 }
 
 impl Persistence {
@@ -185,6 +188,9 @@ impl Persistence {
             relocation: Default::default(),
             log_write: Default::default(),
             disk: Default::default(),
+            allocation_dirty: Default::default(),
+            #[cfg(test)]
+            fail_allocated: Default::default(),
         })
     }
 
@@ -192,19 +198,36 @@ impl Persistence {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    pub(super) fn relocation_bytes(&self, rows: usize) -> usize {
-        compact::relocation_bytes(rows)
+    pub(super) fn has_base(&self) -> bool {
+        self.disk.lock().unwrap().snapshot_bytes != 0
     }
 
-    async fn refresh_allocated(&self, result: io::Result<bool>) -> io::Result<()> {
-        if matches!(result, Ok(false)) {
+    pub(super) fn relocation_bytes(&self, rows: usize) -> usize {
+        if self.has_base() {
+            compact::relocation_bytes(rows)
+        } else {
+            0
+        }
+    }
+
+    // Called with log_write held so a late stat cannot overwrite a newer
+    // allocation sample, or remove a temporary file another writer is using.
+    async fn refresh_allocated(&self, result: io::Result<()>) -> io::Result<()> {
+        let discard = result.is_err();
+        if !discard && !self.allocation_dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
+        self.allocation_dirty.store(true, Ordering::Relaxed);
         let root = self.root.clone();
-        let discard = result.is_err();
+        #[cfg(test)]
+        let fail = self.fail_allocated.swap(false, Ordering::Relaxed);
         let size = tokio::task::spawn_blocking(move || {
             if discard {
                 discard_temporary(&root);
+            }
+            #[cfg(test)]
+            if fail {
+                return Err(io::Error::other("injected access stat failure"));
             }
             allocated(&root)
         })
@@ -212,12 +235,43 @@ impl Persistence {
         .map_err(io::Error::other)
         .and_then(|size| size);
         match size {
-            Ok(size) => self.bytes.store(size, Ordering::Relaxed),
+            Ok(size) => {
+                self.bytes.store(size, Ordering::Relaxed);
+                self.allocation_dirty.store(false, Ordering::Relaxed);
+            }
             Err(error) if discard => tracing::warn!(%error, root = %self.root.display(),
                 "refreshing small access allocation failed"),
             Err(error) => return Err(error),
         }
-        result.map(|_| ())
+        result
+    }
+}
+
+// Publish each ring's relocation source under the catalog lock used for
+// dirty sampling and address replacement.
+pub(super) struct Relocating<'a> {
+    model: &'a super::catalog::LiveModel,
+    source: u64,
+}
+
+impl<'a> Relocating<'a> {
+    pub fn new(model: &'a super::catalog::LiveModel, source: u64) -> Self {
+        let mut catalog = model.0.write().unwrap();
+        let inserted = catalog.recency.as_mut().unwrap().relocating.insert(source);
+        debug_assert!(inserted);
+        Self { model, source }
+    }
+}
+
+impl Drop for Relocating<'_> {
+    fn drop(&mut self) {
+        let mut catalog = self.model.0.write().unwrap();
+        catalog
+            .recency
+            .as_mut()
+            .unwrap()
+            .relocating
+            .remove(&self.source);
     }
 }
 
@@ -316,7 +370,7 @@ impl SmallObjectStore {
                         let generation = format::u64(&mut body)?;
                         if generation == state.generation {
                             state.full = decode_log(body, &mut ages)?;
-                            state.log_bytes = log.len() as u64;
+                            state.log_bytes = Some(log.len() as u64);
                         }
                         // A crash after snapshot publication may leave the old
                         // log. The new snapshot already covers it; do not replay it.
@@ -465,22 +519,20 @@ impl SmallObjectStore {
         let _gate = flush.wait(self.access_checkpoint.lock()).await?;
         self.enable_access_tracking()?;
         let persistence = &self.journal.access;
-        if self.has_recency() {
-            // Cleanup must remain serialized with log repair and Replace.
-            let _relocation = flush.wait(persistence.relocation.write()).await?;
-            let result = self.checkpoint_compact_access(budget, flush).await;
-            persistence.refresh_allocated(result).await
+        let result = if self.has_recency() {
+            self.checkpoint_compact_access(budget, flush).await
         } else {
-            let result = self.checkpoint_keyed_access(budget, flush).await;
-            persistence.refresh_allocated(result).await
-        }
+            self.checkpoint_keyed_access(budget, flush).await
+        };
+        let _log = persistence.log_write.lock().await;
+        persistence.refresh_allocated(result).await
     }
 
     async fn checkpoint_keyed_access(
         self: &Arc<Self>,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         let prepare = self.clone();
         let stop = match flush {
             Flush::Periodic(stop) => stop.cloned(),
@@ -500,7 +552,8 @@ impl SmallObjectStore {
                 let overflow = prepare.access_dirty.overflow.swap(false, Ordering::AcqRel);
                 let full = state.full
                     || overflow
-                    || state.log_bytes >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
+                    || state.log_bytes.unwrap_or(0)
+                        >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
                 // An interrupted flush may have consumed dirty state.
                 disk.lock().unwrap().full = true;
                 if full && !flush.allows_full() {
@@ -553,13 +606,15 @@ impl SmallObjectStore {
             .await
             .map_err(io::Error::other)??
         else {
-            return Ok(false);
+            return Ok(());
         };
         #[cfg(test)]
         self.pause_access_flush().await;
         let persistence = &self.journal.access;
         let root = &persistence.root;
-        let written = full || !bytes.is_empty();
+        if full || !bytes.is_empty() {
+            persistence.allocation_dirty.store(true, Ordering::Relaxed);
+        }
         if full {
             state.snapshot_bytes = bytes.len() as u64;
             let tmp = root.join(SNAPSHOT_TEMP);
@@ -573,7 +628,7 @@ impl SmallObjectStore {
             // Complete both directory updates under the publication grant.
             let _io = flush.grant(budget, HEADER as usize).await?;
             disk_io::rename(tmp, root.join(FILE)).await?;
-            state.log_bytes = 0;
+            state.log_bytes = Some(0);
             *persistence.disk.lock().unwrap() = DiskState {
                 full: true,
                 ..state
@@ -585,21 +640,22 @@ impl SmallObjectStore {
             disk_io::sync(fd).await?;
             disk_io::rename(temp, root.join(LOG)).await?;
             disk_io::sync_dir(root.clone()).await?;
-            state.log_bytes = HEADER;
+            state.log_bytes = Some(HEADER);
         } else if !bytes.is_empty() {
             let fd = {
                 let _io = flush.grant(budget, 0).await?;
                 disk_io::open(root.join(LOG), disk_io::Open::Update).await?
             };
             let len = bytes.len() as u64;
-            self.write_access_chunks(&fd, bytes, state.log_bytes, budget, flush)
+            let offset = state.log_bytes.unwrap();
+            self.write_access_chunks(&fd, bytes, offset, budget, flush)
                 .await?;
-            state.log_bytes += len;
+            state.log_bytes = Some(offset + len);
             self.sync_access(fd, budget, flush).await?;
         }
         state.full = false;
         *persistence.disk.lock().unwrap() = state;
-        Ok(written)
+        Ok(())
     }
 
     #[cfg(test)]

@@ -41,7 +41,7 @@ pub(crate) struct Life {
     checkpoints_started: AtomicBool,
     checkpoint_start: tokio::sync::Notify,
     checkpoints_stopped: AtomicBool,
-    checkpoint_stop: tokio::sync::Notify,
+    maintenance_end: tokio::sync::Notify,
     done: Mutex<bool>,
     changed: Condvar,
 }
@@ -87,7 +87,7 @@ impl Life {
     }
     pub fn close(&self) {
         self.closing.store(true, Ordering::Release);
-        self.stop_checkpoints();
+        self.maintenance_end.notify_waiters();
     }
     pub fn start_checkpoints(&self) {
         self.checkpoints_started.store(true, Ordering::Release);
@@ -104,21 +104,24 @@ impl Life {
     }
     pub fn stop_checkpoints(&self) {
         self.checkpoints_stopped.store(true, Ordering::Release);
-        self.checkpoint_stop.notify_waiters();
+        self.maintenance_end.notify_waiters();
     }
     pub fn checkpoints_stopped(&self) -> bool {
         self.checkpoints_stopped.load(Ordering::Acquire)
     }
-    async fn checkpoint_stop(&self) {
-        let notified = self.checkpoint_stop.notified();
-        if !self.checkpoints_stopped() {
+    pub fn maintenance_stopped(&self) -> bool {
+        self.checkpoints_stopped() || self.closing.load(Ordering::Acquire)
+    }
+    async fn maintenance_end(&self) {
+        let notified = self.maintenance_end.notified();
+        if !self.maintenance_stopped() {
             notified.await;
         }
     }
-    pub async fn until_checkpoint_stop<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+    pub async fn until_maintenance_end<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
-            () = self.checkpoint_stop() => None,
+            () = self.maintenance_end() => None,
             result = work => Some(result),
         }
     }

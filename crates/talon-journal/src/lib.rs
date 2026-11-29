@@ -330,7 +330,6 @@ impl JournalService {
                         )
                         .await
                         {
-                            poison.store(true, Ordering::Release);
                             tracing::error!(%error, "journal stream stopped; restart required");
                         }
                     }
@@ -512,11 +511,21 @@ impl<M: Machine> Handle<M> {
         self.inner.life.stop_checkpoints();
     }
     pub async fn checkpoint(&self) -> io::Result<()> {
-        self.inner
+        if self.inner.failed.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        let result = self
+            .inner
             .life
-            .until_checkpoint_stop(self.request_checkpoint())
-            .await
-            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()))
+            .until_maintenance_end(self.request_checkpoint())
+            .await;
+        if self.inner.failed.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        if self.inner.life.checkpoints_stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        result.unwrap_or_else(|| Err(stopped()))
     }
     async fn request_checkpoint(&self) -> io::Result<()> {
         let permits = self.inner.service.admission.acquire(1).await?;
