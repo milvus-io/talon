@@ -109,9 +109,12 @@ impl Life {
     pub fn checkpoints_stopped(&self) -> bool {
         self.checkpoints_stopped.load(Ordering::Acquire)
     }
+    pub fn maintenance_stopped(&self) -> bool {
+        self.checkpoints_stopped() || self.closing.load(Ordering::Acquire)
+    }
     async fn maintenance_end(&self) {
         let notified = self.maintenance_end.notified();
-        if !self.checkpoints_stopped() && !self.closing.load(Ordering::Acquire) {
+        if !self.maintenance_stopped() {
             notified.await;
         }
     }

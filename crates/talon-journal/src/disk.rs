@@ -8,7 +8,7 @@ use std::{
 use xxhash_rust::xxh3::xxh3_64;
 
 const CURRENT_MAGIC: &[u8; 8] = b"TLNJCU01";
-const MAX_GENERATIONS: usize = 64;
+pub(crate) const MAX_GENERATIONS: usize = 64;
 #[derive(Clone)]
 struct Current {
     snapshot: u64,
@@ -152,6 +152,12 @@ impl Accounting {
         files.remove(path);
         self.total.store(files.values().sum(), Ordering::Relaxed);
     }
+    fn rename(&self, from: &Path, to: PathBuf) {
+        let mut files = self.files.lock().unwrap();
+        let allocated = files.remove(from).unwrap_or(0);
+        files.insert(to, allocated);
+        self.total.store(files.values().sum(), Ordering::Relaxed);
+    }
 }
 pub(crate) struct Disk {
     #[cfg(test)]
@@ -160,9 +166,14 @@ pub(crate) struct Disk {
     current: Current,
     pub file: Rc<monoio::fs::File>,
     pub offset: u64,
+    staged: Option<StagedWal>,
     pub lsn: u64,
     pub options: StreamOptions,
     accounting: Arc<Accounting>,
+}
+struct StagedWal {
+    file: Rc<monoio::fs::File>,
+    start: u64,
 }
 struct Recovered<M> {
     root: PathBuf,
@@ -259,6 +270,12 @@ fn recover<M: Machine>(root: PathBuf, mut machine: M, threads: usize) -> io::Res
     if current.pending != 0 {
         remove_sync(&path(&root, true, current.pending))?;
     }
+    // A crash before CURRENT publication can leave the next generation named
+    // on disk. It was never selected for replay by the current recovery set.
+    if let Some(next) = current.logs.last().unwrap().checked_add(1) {
+        remove_sync(&path(&root, true, next))?;
+        remove_sync(&path(&root, false, next))?;
+    }
     for name in ["CURRENT.tmp", "journal.tmp", "snapshot.tmp"] {
         remove_sync(&root.join(name))?;
     }
@@ -333,6 +350,7 @@ impl Disk {
                 root: r.root,
                 current: r.current,
                 offset: r.offset,
+                staged: None,
                 lsn: r.lsn,
                 file: Rc::new(file),
                 options,
@@ -351,6 +369,14 @@ impl Disk {
         let file = self.file.clone();
         let accounting = self.accounting.clone();
         let path = path(&self.root, false, *self.current.logs.last().unwrap());
+        let staged = self.staged.as_ref().map(|wal| {
+            (
+                wal.file.clone(),
+                offset - wal.start,
+                self.root.join("journal.tmp"),
+                bytes.clone(),
+            )
+        });
         #[cfg(test)]
         let control = self.control.clone();
         Box::pin(async move {
@@ -360,6 +386,10 @@ impl Disk {
                 crate::tests::pause(&control.write_pause).await;
             }
             file.write_all_at(bytes, offset).await.0?;
+            if let Some((file, offset, path, bytes)) = staged {
+                file.write_all_at(bytes, offset).await.0?;
+                accounting.set(path, file.metadata().await?.blocks() * 512);
+            }
             let n = file.metadata().await?.blocks() * 512;
             let old = accounting
                 .files
@@ -400,11 +430,8 @@ impl Disk {
         self.accounting.set(self.root.join("CURRENT"), n);
         Ok(())
     }
-    pub async fn rotate(&mut self) -> io::Result<u64> {
+    pub async fn begin_checkpoint(&mut self) -> io::Result<u64> {
         self.sync().await?;
-        if self.current.logs.len() == MAX_GENERATIONS {
-            return Err(invalid("too many journal generations"));
-        }
         let generation = self
             .current
             .logs
@@ -414,6 +441,15 @@ impl Disk {
             .ok_or_else(|| invalid("journal generation overflow"))?;
         let tmp = self.root.join("journal.tmp");
         let f = create(&tmp).await?;
+        if self.current.logs.len() == MAX_GENERATIONS {
+            // CURRENT has no room for another WAL. Mirror records after the
+            // cut while the old WAL remains authoritative for acknowledgements.
+            self.staged = Some(StagedWal {
+                file: Rc::new(f),
+                start: self.offset,
+            });
+            return Ok(generation);
+        }
         f.sync_all().await?;
         let p = path(&self.root, false, generation);
         monoio::fs::rename(tmp, &p).await?;
@@ -560,15 +596,8 @@ impl Disk {
                 None => None,
             };
             f.sync_all().await?;
-            let allocated = f.metadata().await?.blocks() * 512;
+            accounting.set(temp, f.metadata().await?.blocks() * 512);
             f.close().await?;
-            let p = path(&root, true, generation);
-            monoio::fs::rename(&temp, &p).await?;
-            accounting.remove(&temp);
-            accounting.set(p, allocated);
-            sync_dir(&root).await?;
-            #[cfg(test)]
-            crate::tests::crash("snapshot_file");
             Ok(Some(Snapshot {
                 generation,
                 lsn,
@@ -579,19 +608,53 @@ impl Disk {
             }))
         })
     }
-    pub async fn discard_snapshot(&self) -> io::Result<()> {
+    pub async fn discard_snapshot(&mut self) -> io::Result<()> {
         let file = self.root.join("snapshot.tmp");
         remove(&file).await?;
         self.accounting.remove(&file);
-        // A crash can resurrect this temporary path. Recovery removes it
-        // without changing the published WAL set or its pending rotation.
+        if self.staged.take().is_some() {
+            let file = self.root.join("journal.tmp");
+            remove(&file).await?;
+            self.accounting.remove(&file);
+        }
         Ok(())
     }
     pub async fn publish_snapshot(
         &mut self,
-        snapshot: Snapshot,
+        snapshot: &Snapshot,
         life: &lifecycle::Life,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        // The writer drained accepted batches before entering the handoff.
+        // Both recovery sets must cover those appends before either can win.
+        if let Some(wal) = &self.staged {
+            self.file.sync_all().await?;
+            wal.file.sync_all().await?;
+            self.accounting.set(
+                self.root.join("journal.tmp"),
+                wal.file.metadata().await?.blocks() * 512,
+            );
+            #[cfg(test)]
+            let _ = life
+                .until_maintenance_end(crate::tests::pause(&self.control.handoff_pause))
+                .await;
+        }
+        if life.maintenance_stopped() {
+            return Ok(false);
+        }
+
+        let generation = snapshot.generation;
+        let snapshot_tmp = self.root.join("snapshot.tmp");
+        self.rename_accounted(snapshot_tmp, path(&self.root, true, generation))
+            .await?;
+        if self.staged.is_some() {
+            let wal_tmp = self.root.join("journal.tmp");
+            self.rename_accounted(wal_tmp, path(&self.root, false, generation))
+                .await?;
+        }
+        sync_dir(&self.root).await?;
+        #[cfg(test)]
+        crate::tests::crash("snapshot_file");
+
         self.current.garbage.push((true, self.current.snapshot));
         for &g in &self.current.logs {
             if g < snapshot.generation {
@@ -603,24 +666,55 @@ impl Disk {
         self.current.bytes = snapshot.bytes;
         self.current.records = snapshot.records;
         self.current.pending = 0;
-        self.current.logs.retain(|g| *g >= snapshot.generation);
+        self.current.logs.clear();
+        self.current.logs.push(generation);
         self.publish().await?;
         #[cfg(test)]
         crate::tests::crash("snapshot_current");
-        for (s, g) in &self.current.garbage {
-            if life.checkpoints_stopped() {
-                return Ok(());
-            }
-            if let Some(p) = &snapshot.policy {
-                if life.until_maintenance_end(p.delete()).await.is_none() {
-                    return Ok(());
-                }
-            }
-            let p = path(&self.root, *s, *g);
-            remove(&p).await?;
-            self.accounting.remove(&p);
+        #[cfg(test)]
+        let _ = life
+            .until_maintenance_end(crate::tests::pause(&self.control.handoff_published_pause))
+            .await;
+        // Once CURRENT is published, finish the switch even if stop arrived
+        // during publication. The old WAL is no longer the recovery tail.
+        if let Some(wal) = self.staged.take() {
+            self.file = wal.file;
+            self.offset -= wal.start;
         }
-        sync_dir(&self.root).await?;
+        Ok(true)
+    }
+    async fn rename_accounted(&self, from: PathBuf, to: PathBuf) -> io::Result<()> {
+        monoio::fs::rename(&from, &to).await?;
+        self.accounting.rename(&from, to);
+        Ok(())
+    }
+    pub fn clean_snapshot(
+        &self,
+        snapshot: Snapshot,
+        life: Arc<lifecycle::Life>,
+    ) -> LocalBoxFuture<'static, io::Result<Option<Snapshot>>> {
+        let garbage = self.current.garbage.clone();
+        let root = self.root.clone();
+        let accounting = self.accounting.clone();
+        Box::pin(async move {
+            for (s, g) in garbage {
+                if life.maintenance_stopped() {
+                    return Ok(None);
+                }
+                if let Some(p) = &snapshot.policy {
+                    if life.until_maintenance_end(p.delete()).await.is_none() {
+                        return Ok(None);
+                    }
+                }
+                let p = path(&root, s, g);
+                remove(&p).await?;
+                accounting.remove(&p);
+            }
+            sync_dir(&root).await?;
+            Ok(Some(snapshot))
+        })
+    }
+    pub async fn finish_cleanup(&mut self) -> io::Result<()> {
         self.current.garbage.clear();
         #[cfg(test)]
         crate::tests::crash("cleanup");
