@@ -202,6 +202,10 @@ impl Persistence {
         self.disk.lock().unwrap().snapshot_bytes != 0
     }
 
+    pub(super) fn relocation_appendable(&self) -> bool {
+        self.disk.lock().unwrap().log_bytes.is_some()
+    }
+
     pub(super) fn relocation_bytes(&self, rows: usize) -> usize {
         if self.has_base() {
             compact::relocation_bytes(rows)
@@ -210,40 +214,29 @@ impl Persistence {
         }
     }
 
-    // Called with log_write held so a late stat cannot overwrite a newer
-    // allocation sample, or remove a temporary file another writer is using.
-    async fn refresh_allocated(&self, result: io::Result<()>) -> io::Result<()> {
-        let discard = result.is_err();
-        if !discard && !self.allocation_dirty.load(Ordering::Relaxed) {
+    // Serialize samples with log writes so an older stat cannot replace a newer one.
+    async fn refresh_allocated(&self) -> io::Result<()> {
+        if !self.allocation_dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.allocation_dirty.store(true, Ordering::Relaxed);
-        let root = self.root.clone();
         #[cfg(test)]
-        let fail = self.fail_allocated.swap(false, Ordering::Relaxed);
-        let size = tokio::task::spawn_blocking(move || {
-            if discard {
-                discard_temporary(&root);
-            }
-            #[cfg(test)]
-            if fail {
-                return Err(io::Error::other("injected access stat failure"));
-            }
-            allocated(&root)
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|size| size);
-        match size {
-            Ok(size) => {
-                self.bytes.store(size, Ordering::Relaxed);
-                self.allocation_dirty.store(false, Ordering::Relaxed);
-            }
-            Err(error) if discard => tracing::warn!(%error, root = %self.root.display(),
-                "refreshing small access allocation failed"),
-            Err(error) => return Err(error),
+        if self.fail_allocated.swap(false, Ordering::Relaxed) {
+            return Err(io::Error::other("injected access stat failure"));
         }
-        result
+        let root = self.root.clone();
+        let size = tokio::task::spawn_blocking(move || allocated(&root))
+            .await
+            .map_err(io::Error::other)??;
+        self.bytes.store(size, Ordering::Relaxed);
+        self.allocation_dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn sample_after_append(&self) {
+        if let Err(error) = self.refresh_allocated().await {
+            tracing::warn!(%error, root = %self.root.display(),
+                "refreshing small access allocation failed");
+        }
     }
 }
 
@@ -284,6 +277,44 @@ fn discard_temporary(root: &std::path::Path) {
             }
         }
     }
+}
+
+// The operation that opened the temporary file owns its rollback until rename.
+async fn publish_temporary<T>(
+    temporary: PathBuf,
+    destination: PathBuf,
+    write: impl AsyncFnOnce(Arc<OwnedFd>) -> io::Result<T>,
+) -> io::Result<T> {
+    let fd = disk_io::open(temporary.clone(), disk_io::Open::Replace).await?;
+    let result = async {
+        let value = write(fd).await?;
+        disk_io::rename(temporary.clone(), destination).await?;
+        Ok(value)
+    }
+    .await;
+    if result.is_err() {
+        if let Err(error) = disk_io::remove(temporary.clone()).await {
+            tracing::warn!(%error, path = %temporary.display(), "discarding temporary small access file failed");
+        }
+    }
+    result
+}
+
+async fn create_log(
+    root: &std::path::Path,
+    magic: &[u8; 8],
+    generation: u64,
+) -> io::Result<Arc<OwnedFd>> {
+    // Commit the snapshot directory entry before replacing its predecessor's log.
+    disk_io::sync_dir(root.to_owned()).await?;
+    let fd = publish_temporary(root.join(LOG_TEMP), root.join(LOG), async |fd| {
+        disk_io::write(fd.clone(), header(magic, generation).into(), 0).await?;
+        disk_io::sync(fd.clone()).await?;
+        Ok(fd)
+    })
+    .await?;
+    disk_io::sync_dir(root.to_owned()).await?;
+    Ok(fd)
 }
 
 fn allocated(root: &std::path::Path) -> io::Result<u64> {
@@ -524,8 +555,14 @@ impl SmallObjectStore {
         } else {
             self.checkpoint_keyed_access(budget, flush).await
         };
-        let _log = persistence.log_write.lock().await;
-        persistence.refresh_allocated(result).await
+        if !persistence.allocation_dirty.load(Ordering::Relaxed) {
+            return result;
+        }
+        let refresh = async {
+            let _log = flush.wait(persistence.log_write.lock()).await?;
+            persistence.refresh_allocated().await
+        };
+        result.and(refresh.await)
     }
 
     async fn checkpoint_keyed_access(
@@ -617,29 +654,23 @@ impl SmallObjectStore {
         }
         if full {
             state.snapshot_bytes = bytes.len() as u64;
-            let tmp = root.join(SNAPSHOT_TEMP);
-            let fd = {
-                let _io = flush.grant(budget, 0).await?;
-                disk_io::open(tmp.clone(), disk_io::Open::Replace).await?
-            };
-            self.write_access_chunks(&fd, bytes, 0, budget, flush)
+            let open_io = flush.grant(budget, 0).await?;
+            let _io =
+                publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
+                    drop(open_io);
+                    self.write_access_chunks(&fd, bytes, 0, budget, flush)
+                        .await?;
+                    self.sync_access(fd, budget, flush).await?;
+                    // Hold the publication grant through both directory updates.
+                    flush.grant(budget, HEADER as usize).await
+                })
                 .await?;
-            self.sync_access(fd, budget, flush).await?;
-            // Complete both directory updates under the publication grant.
-            let _io = flush.grant(budget, HEADER as usize).await?;
-            disk_io::rename(tmp, root.join(FILE)).await?;
             state.log_bytes = Some(0);
             *persistence.disk.lock().unwrap() = DiskState {
                 full: true,
                 ..state
             };
-            disk_io::sync_dir(root.clone()).await?;
-            let temp = root.join(LOG_TEMP);
-            let fd = disk_io::open(temp.clone(), disk_io::Open::Replace).await?;
-            disk_io::write(fd.clone(), header(LOG_MAGIC, state.generation).into(), 0).await?;
-            disk_io::sync(fd).await?;
-            disk_io::rename(temp, root.join(LOG)).await?;
-            disk_io::sync_dir(root.clone()).await?;
+            create_log(root, LOG_MAGIC, state.generation).await?;
             state.log_bytes = Some(HEADER);
         } else if !bytes.is_empty() {
             let fd = {

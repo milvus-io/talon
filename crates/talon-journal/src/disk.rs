@@ -608,16 +608,23 @@ impl Disk {
             }))
         })
     }
-    pub async fn discard_snapshot(&mut self) -> io::Result<()> {
-        let file = self.root.join("snapshot.tmp");
-        remove(&file).await?;
-        self.accounting.remove(&file);
-        if self.staged.take().is_some() {
-            let file = self.root.join("journal.tmp");
-            remove(&file).await?;
-            self.accounting.remove(&file);
+    pub async fn discard_snapshot(&mut self) {
+        let staged = self.staged.take().is_some();
+        for name in std::iter::once("snapshot.tmp").chain(staged.then_some("journal.tmp")) {
+            let path = self.root.join(name);
+            let unlink = async {
+                #[cfg(test)]
+                if self.control.fail_discard.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("injected checkpoint unlink failure"));
+                }
+                remove(&path).await
+            };
+            match unlink.await {
+                Ok(()) => self.accounting.remove(&path),
+                Err(error) => tracing::warn!(%error, path = %path.display(),
+                    "leaving cancelled checkpoint file for recovery"),
+            }
         }
-        Ok(())
     }
     pub async fn publish_snapshot(
         &mut self,

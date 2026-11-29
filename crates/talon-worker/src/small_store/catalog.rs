@@ -39,6 +39,8 @@ pub(super) struct Catalog {
     pub compact_totals: HashMap<usize, (u64, usize)>,
     #[cfg(test)]
     pub compact_recovery_slots: usize,
+    #[cfg(test)]
+    pub applied_lsn: u64,
     pub tickets: Arc<super::tickets::Tickets>,
     pub pins: HashMap<Address, Arc<super::policy::SmallAccess>>,
     pub charges: HashMap<Address, u64>,
@@ -699,8 +701,14 @@ impl talon_journal::Machine for LiveModel {
     fn decode(bytes: &[u8]) -> io::Result<Event> {
         Model::decode(bytes)
     }
-    fn apply(&mut self, _: u64, record: Event) -> io::Result<()> {
-        self.0.write().unwrap().apply(record)
+    fn apply(&mut self, _lsn: u64, record: Event) -> io::Result<()> {
+        let mut catalog = self.0.write().unwrap();
+        catalog.apply(record)?;
+        #[cfg(test)]
+        {
+            catalog.applied_lsn = _lsn;
+        }
+        Ok(())
     }
     fn snapshot(&self) -> io::Result<Self::Snapshot> {
         self.0.read().unwrap().model.snapshot()

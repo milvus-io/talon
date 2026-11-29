@@ -1012,6 +1012,10 @@ impl SegmentStore {
                 budget.bytes(access.relocation_bytes(entries.len())).await;
                 generation = access.relocation.read().await;
             }
+            if !access.relocation_appendable() {
+                self.state.lock().await.compaction_deletes = None;
+                return Ok(false);
+            }
             Some(generation)
         } else {
             None

@@ -68,7 +68,6 @@ pub(crate) async fn run<M: Machine>(
     mut disk: disk::Disk,
     mut machine: M,
     mut receive: mpsc::Receiver<Request<M>>,
-    failed: &AtomicBool,
     policy: Arc<std::sync::RwLock<Option<Arc<dyn Maintenance>>>>,
     snapshot_slots: Arc<Semaphore>,
     life: Arc<lifecycle::Life>,
@@ -82,10 +81,10 @@ pub(crate) async fn run<M: Machine>(
     let mut pending_checkpoint: Option<watch::Sender<bool>> = None;
     let mut closed = false;
     let mut next_lsn = disk.lsn;
-    let fail = |_: &io::Error| failed.store(true, Ordering::Release);
+    let fail = |_: &io::Error| life.fail();
     let result=async {
         loop {
-            if failed.load(Ordering::Acquire) {return Err(stopped());}
+            if life.failed() {return Err(stopped());}
             let checkpoints_started = life.checkpoints_started();
             let checkpoint_ready = checkpoints_started && !life.maintenance_stopped();
             // Coalesce callers by snapshot cut and release queue admission.
@@ -113,7 +112,7 @@ pub(crate) async fn run<M: Machine>(
                         }
                     }
                     drop(checkpoint_completion.take());
-                    disk.discard_snapshot().await.inspect_err(fail)?;
+                    disk.discard_snapshot().await;
                     continue;
                 }
                 if matches!(barrier.as_ref().map(|r|&r.command),Some(Command::Query(_))) {
@@ -136,6 +135,7 @@ pub(crate) async fn run<M: Machine>(
                 return Ok(());
             }
             tokio::select! {
+                () = life.failure() => return Err(stopped()),
                 () = life.checkpoint_start(), if !checkpoints_started => {}
                 result=async {sync.as_mut().unwrap().await}, if sync.is_some()=>{
                     sync=None;let (requests,result)=result;result.inspect_err(fail)?;

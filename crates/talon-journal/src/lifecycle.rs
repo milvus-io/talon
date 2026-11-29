@@ -38,6 +38,8 @@ pub(crate) fn wait_for_retiring(root: &Path) -> io::Result<()> {
 #[derive(Default)]
 pub(crate) struct Life {
     closing: AtomicBool,
+    failed: AtomicBool,
+    failure: tokio::sync::Notify,
     checkpoints_started: AtomicBool,
     checkpoint_start: tokio::sync::Notify,
     checkpoints_stopped: AtomicBool,
@@ -85,6 +87,20 @@ impl Life {
             previous.wait();
         }
     }
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.failure.notify_waiters();
+        self.maintenance_end.notify_waiters();
+    }
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+    pub async fn failure(&self) {
+        let notified = self.failure.notified();
+        if !self.failed() {
+            notified.await;
+        }
+    }
     pub fn close(&self) {
         self.closing.store(true, Ordering::Release);
         self.maintenance_end.notify_waiters();
@@ -110,7 +126,7 @@ impl Life {
         self.checkpoints_stopped.load(Ordering::Acquire)
     }
     pub fn maintenance_stopped(&self) -> bool {
-        self.checkpoints_stopped() || self.closing.load(Ordering::Acquire)
+        self.failed() || self.checkpoints_stopped() || self.closing.load(Ordering::Acquire)
     }
     async fn maintenance_end(&self) {
         let notified = self.maintenance_end.notified();
