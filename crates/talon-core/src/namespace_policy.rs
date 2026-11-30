@@ -166,7 +166,7 @@ impl ObjectNamespacePolicy {
             )));
         }
         let mut workers = HashMap::with_capacity(raw.workers.len());
-        for worker in raw.workers {
+        for mut worker in raw.workers {
             if worker.node_id.is_empty() {
                 return Err(Error::Other(
                     "namespace policy worker node_id must not be empty".into(),
@@ -182,6 +182,14 @@ impl ObjectNamespacePolicy {
                     worker.node_id
                 )));
             }
+            worker.grants.sort_unstable_by(|left, right| {
+                (left.backend.prefix(), &left.bucket, &left.prefix).cmp(&(
+                    right.backend.prefix(),
+                    &right.bucket,
+                    &right.prefix,
+                ))
+            });
+            worker.grants.dedup();
             let policy = WorkerPolicy {
                 control_address: worker.control_address,
                 grants: worker.grants,
@@ -221,7 +229,7 @@ impl ObjectNamespacePolicy {
             .and_then(|worker| worker.control_address.as_deref())
     }
 
-    /// Canonical namespaces configured for a worker.
+    /// Sorted, distinct canonical namespaces configured for a worker.
     pub fn grants(&self, worker_id: &str) -> &[ObjectNamespace] {
         self.workers
             .get(worker_id)

@@ -43,6 +43,40 @@ async fn failure(command: &mut tokio::process::Command) -> String {
 }
 
 #[tokio::test]
+async fn oversized_namespace_map_does_not_touch_cache() {
+    use std::fmt::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(".worker-reset"), b"").unwrap();
+    std::fs::write(root.join("old-state"), b"keep").unwrap();
+    let config_path = dir.path().join("worker.toml");
+    let mut config = "[namespaces]\n".to_owned();
+    for index in 0..4097 {
+        writeln!(config, "n{index} = {{}}").unwrap();
+    }
+    std::fs::write(&config_path, config).unwrap();
+    for watched in [false, true] {
+        let mut command = command(&root);
+        if watched {
+            command.env("TALON_WORKER_CONFIG", &config_path);
+        } else {
+            command.arg("--config").arg(&config_path);
+        }
+        let output = failure(&mut command).await;
+        assert!(
+            output.contains("too many namespace configurations"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(root.join("old-state")).unwrap(), b"keep");
+        assert!(root.join(".worker-reset").exists());
+        assert!(!root.join(".worker.lock").exists());
+        assert!(!root.join("worker_identity").exists());
+    }
+}
+
+#[tokio::test]
 async fn startup_reset_defaults_on_and_can_be_disabled_explicitly() {
     for mode in ["default", "same-id", "env", "cli", "env-false", "cli-false"] {
         let root = tempfile::tempdir().unwrap();
