@@ -41,7 +41,7 @@ pub use limits::{
     max_payload_for, read_frame, ConnectionLimit, ReadFrameError, DEFAULT_READ_TIMEOUT,
     MAX_CONTROL_PAYLOAD_LEN,
 };
-pub use pool::{Channel, CheckoutError, Connector, Pool, PoolConfig};
+pub use pool::{Channel, CheckoutError, Connector, Pool, PoolConfig, PooledConnection};
 pub use request::{
     current_credential_broker, request_timeout, RequestContext, CREDENTIAL_REQUEST_TIMEOUT,
 };

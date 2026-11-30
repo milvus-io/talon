@@ -38,27 +38,22 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy)]
 struct MetricsRecorded;
 
-/// Mutable dependency and security readiness shared with adapter binaries.
+/// Operational readiness for the provider listener.
 pub struct GatewayReadiness {
     mode: GatewayMode,
-    dependencies_ready: AtomicBool,
+    adapter: Arc<dyn GatewayAdapter>,
     shutting_down: AtomicBool,
     security: RwLock<GatewaySecurity>,
 }
 
 impl GatewayReadiness {
-    fn new(mode: GatewayMode, security: GatewaySecurity) -> Self {
+    fn new(mode: GatewayMode, security: GatewaySecurity, adapter: Arc<dyn GatewayAdapter>) -> Self {
         Self {
             mode,
-            dependencies_ready: AtomicBool::new(true),
+            adapter,
             shutting_down: AtomicBool::new(false),
             security: RwLock::new(security),
         }
-    }
-
-    /// Update whether coordinator/origin dependencies can serve requests.
-    pub fn set_dependencies_ready(&self, ready: bool) {
-        self.dependencies_ready.store(ready, Ordering::Release);
     }
 
     /// Update installed production security components.
@@ -74,10 +69,13 @@ impl GatewayReadiness {
         self.security.write().unwrap().tls = ready;
     }
 
-    /// Whether the process should receive provider traffic.
+    /// Whether the listener and its required cache dependency are ready.
     pub fn is_ready(&self) -> bool {
-        !self.shutting_down.load(Ordering::Acquire)
-            && self.dependencies_ready.load(Ordering::Acquire)
+        self.accepts_requests() && self.adapter.cache_ready()
+    }
+
+    fn accepts_requests(&self) -> bool {
+        self.is_live()
             && (self.mode == GatewayMode::Development
                 || self.security.read().unwrap().production_ready())
     }
@@ -95,7 +93,7 @@ impl GatewayReadiness {
         if self.shutting_down.load(Ordering::Acquire) {
             reasons.push("shutting_down");
         }
-        if !self.dependencies_ready.load(Ordering::Acquire) {
+        if !self.adapter.cache_ready() {
             reasons.push("dependencies_not_ready");
         }
         if self.mode == GatewayMode::Production {
@@ -154,7 +152,11 @@ impl GatewayRuntime {
             );
         }
         Ok(Self {
-            readiness: Arc::new(GatewayReadiness::new(config.mode, security)),
+            readiness: Arc::new(GatewayReadiness::new(
+                config.mode,
+                security,
+                adapter.clone(),
+            )),
             config,
             adapter,
             metrics,
@@ -828,7 +830,7 @@ async fn enforce_limits(
         )
             .into_response();
     }
-    if !runtime.readiness.is_ready() {
+    if !runtime.readiness.accepts_requests() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "gateway is not ready to serve provider traffic",
@@ -918,7 +920,8 @@ async fn health_handler(State(runtime): State<Arc<GatewayRuntime>>) -> Response 
 }
 
 async fn readiness_handler(State(runtime): State<Arc<GatewayRuntime>>) -> Response {
-    let ready = runtime.readiness.is_ready();
+    let reasons = runtime.readiness.blocking_reasons();
+    let ready = reasons.is_empty();
     (
         if ready {
             StatusCode::OK
@@ -927,7 +930,7 @@ async fn readiness_handler(State(runtime): State<Arc<GatewayRuntime>>) -> Respon
         },
         Json(json!({
             "ready": ready,
-            "reasons": runtime.readiness.blocking_reasons(),
+            "reasons": reasons,
         })),
     )
         .into_response()

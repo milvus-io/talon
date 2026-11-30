@@ -267,12 +267,30 @@ fn parse_content_range(value: &str) -> Result<ContentRange, String> {
     Ok(ContentRange { start, end, total })
 }
 
+/// Whether a mutation failed before dispatch or could have reached the origin.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpMutationError {
+    /// The origin request was never dispatched.
+    #[error("{0}")]
+    BeforeDispatch(String),
+    /// The transport could not confirm the outcome of the request.
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
 /// An async HTTP transport a backend uses to talk to its origin store.
 #[async_trait]
 pub trait HttpClient: Send + Sync {
     /// Execute `req` and return the response, or an error string on transport
     /// failure (DNS/connect/timeout).
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, String>;
+
+    /// Execute an origin mutation and preserve known pre-dispatch failures.
+    async fn execute_mutation(&self, req: HttpRequest) -> Result<HttpResponse, HttpMutationError> {
+        self.execute(req)
+            .await
+            .map_err(HttpMutationError::Unconfirmed)
+    }
 
     /// Execute without buffering the response body.
     ///
@@ -313,6 +331,18 @@ pub trait HttpClient: Send + Sync {
     ) -> Result<HttpResponse, String> {
         let _ = (req, body, len);
         Err("HTTP client does not support streamed request bodies".to_string())
+    }
+
+    /// Execute a single-use mutation body and preserve known pre-dispatch failures.
+    async fn execute_mutation_body(
+        &self,
+        req: HttpRequest,
+        body: HttpRequestBody,
+        len: u64,
+    ) -> Result<HttpResponse, HttpMutationError> {
+        self.execute_body(req, body, len)
+            .await
+            .map_err(HttpMutationError::Unconfirmed)
     }
 }
 

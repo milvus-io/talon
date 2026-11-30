@@ -50,7 +50,8 @@ pub use delay::{DelayConfig, DelayingHttpClient};
 pub use endpoint::endpoint_host;
 pub use gcs::{GcsBackend, GcsConfig, GcsCredentials, GcsHmacCredentials};
 pub use http::{
-    HttpClient, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse, Method,
+    HttpClient, HttpMutationError, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse,
+    Method,
 };
 pub use reqwest_client::ReqwestClient;
 pub use retry::{RetryConfig, RetryObserver, RetryingHttpClient};

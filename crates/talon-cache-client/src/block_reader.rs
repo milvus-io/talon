@@ -212,6 +212,14 @@ impl BlockReader {
         self.coordinator.addr()
     }
 
+    /// Whether the last published view includes a serving placement candidate.
+    /// Discovery failures and refresh age leave the published view usable.
+    pub fn has_serving_workers(&self) -> bool {
+        self.membership
+            .last_good()
+            .is_some_and(|snapshot| snapshot.has_serving_workers())
+    }
+
     /// Drop all local placement entries for an object after an origin mutation.
     pub fn invalidate_object(&self, object: &ObjectId) -> usize {
         self.cache.invalidate_object(object)

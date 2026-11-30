@@ -34,7 +34,8 @@ use talon_core::{
 };
 
 use crate::http::{
-    HttpClient, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse, Method,
+    HttpClient, HttpMutationError, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse,
+    Method,
 };
 
 /// Percent-encode a query value. `/` is escaped: a listing prefix contains
@@ -623,12 +624,19 @@ impl AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = self.build_streamed_put(obj, len);
         Self::extend_mutation_headers(&mut request, headers);
         self.http
-            .execute_body(self.authorized(request)?, body, len)
+            .execute_mutation_body(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+                body,
+                len,
+            )
             .await
     }
 
@@ -640,8 +648,10 @@ impl AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(obj, query),
@@ -652,7 +662,12 @@ impl AzureBackend {
             .push(("content-length".into(), len.to_string()));
         Self::extend_mutation_headers(&mut request, headers);
         self.http
-            .execute_body(self.authorized(request)?, body, len)
+            .execute_mutation_body(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+                body,
+                len,
+            )
             .await
     }
 
@@ -663,8 +678,10 @@ impl AzureBackend {
         source: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(destination, query),
@@ -675,7 +692,12 @@ impl AzureBackend {
             .headers
             .push(("x-ms-copy-source".into(), self.blob_url(source)));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)?).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute a queried buffered GET such as Get Block List.
@@ -701,8 +723,10 @@ impl AzureBackend {
         obj: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(obj, query),
@@ -710,7 +734,12 @@ impl AzureBackend {
         );
         request.headers.push(("content-length".into(), "0".into()));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)?).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute same-account Copy Blob with a source URL built from origin configuration.
@@ -719,8 +748,10 @@ impl AzureBackend {
         destination: &ObjectId,
         source: &ObjectId,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url(destination),
@@ -731,7 +762,12 @@ impl AzureBackend {
             .headers
             .push(("x-ms-copy-source".into(), self.blob_url(source)));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)?).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute a conditional raw Delete Blob request.
@@ -739,11 +775,18 @@ impl AzureBackend {
         &self,
         obj: &ObjectId,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = self.build_delete(obj);
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)?).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Build the whole-blob PUT request (exposed for testing).

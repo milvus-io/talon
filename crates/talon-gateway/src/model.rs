@@ -268,6 +268,11 @@ pub trait GatewayAdapter: Send + Sync + 'static {
     /// Protocol label for metrics and logs.
     fn protocol(&self) -> ProviderProtocol;
 
+    /// Whether the cache can serve when it is a required dependency.
+    fn cache_ready(&self) -> bool {
+        true
+    }
+
     /// Resolve an authorization target without cache or origin access.
     fn access(
         &self,

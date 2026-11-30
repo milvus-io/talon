@@ -248,7 +248,7 @@ impl WorkerRuntime {
             if self.load_range_cached(block, 0, len, len) {
                 return Ok(());
             }
-            let admission = self.inflight.admit_traced(key.clone());
+            let admission = self.inflight.admit_flight(key.clone());
             let flight = match admission {
                 Err(flight) => flight,
                 Ok(_guard) => {

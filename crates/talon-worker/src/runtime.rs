@@ -829,7 +829,7 @@ impl WorkerRuntime {
                         runtime.record_l2_hit();
                         return Ok(ServeOutcome::Sendfile(handle));
                     }
-                    let admission = runtime.inflight.admit_traced(key.clone());
+                    let admission = runtime.inflight.admit_flight(key.clone());
                     let flight = match admission {
                         Err(flight) => flight,
                         Ok(_guard) => {
@@ -1443,7 +1443,7 @@ impl WorkerRuntime {
                             return Ok(bytes);
                         }
                     }
-                    let admission = runtime.inflight.admit_traced(key.clone());
+                    let admission = runtime.inflight.admit_flight(key.clone());
                     let flight = match admission {
                         Err(flight) => flight,
                         Ok(_guard) => {
@@ -1572,7 +1572,7 @@ impl WorkerRuntime {
             }
 
             let key = LoadKey::Page(block.clone(), page);
-            let admission = self.inflight.admit_traced(key);
+            let admission = self.inflight.admit_flight(key);
             match admission {
                 Ok(guard) => leader_run.push((slot, page, guard)),
                 Err(flight) => {
@@ -2065,7 +2065,7 @@ impl WorkerRuntime {
         len: u64,
     ) -> anyhow::Result<bytes::Bytes> {
         let key = LoadKey::Whole(block.clone());
-        let admission = self.inflight.admit_traced(key.clone());
+        let admission = self.inflight.admit_flight(key.clone());
         match admission {
             Ok(guard) => {
                 // Leader: fetch and commit; the guard wakes waiters on drop
@@ -2084,7 +2084,7 @@ impl WorkerRuntime {
                 }
                 // The leader's load failed (marker cleared, block still absent).
                 // Try to become the leader ourselves.
-                let admission = self.inflight.admit_traced(key.clone());
+                let admission = self.inflight.admit_flight(key.clone());
                 match admission {
                     Ok(guard) => {
                         let result = self.fetch_and_commit(request, block, true).await;
