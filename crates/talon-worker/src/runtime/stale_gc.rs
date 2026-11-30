@@ -37,9 +37,6 @@ pub(super) const DEFAULT_STALE_GC_POLICY: StaleGcPolicy = StaleGcPolicy {
     positive_prune_limit: 256,
 };
 
-#[cfg(test)]
-const DAY_MS: u64 = DEFAULT_STALE_GC_POLICY.idle_after_ms;
-
 enum Candidate {
     Block(StaleBlockCandidate),
     Small(SmallGcCandidate, u64),
@@ -172,24 +169,7 @@ pub(super) struct StaleGc {
     head_batch: usize,
     policy: StaleGcPolicy,
 }
-#[cfg(test)]
-impl Default for StaleGc {
-    fn default() -> Self {
-        Self::new(&WorkerConfig::default())
-    }
-}
 impl StaleGc {
-    #[cfg(test)]
-    pub(super) fn new(config: &WorkerConfig) -> Self {
-        Self::with_head_rate(
-            config,
-            Arc::new(crate::background::Rate::new(
-                config.stale_gc_head_max_per_sec,
-            )),
-            DEFAULT_STALE_GC_POLICY,
-        )
-    }
-
     pub(super) fn with_head_rate(
         config: &WorkerConfig,
         heads: Arc<crate::background::Rate>,
@@ -472,7 +452,7 @@ impl StaleGc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::Worker;
     use crate::{
@@ -561,6 +541,7 @@ mod tests {
             0,
             WorkerMetrics::new(0),
         )
+        .with_test_maintenance()
     }
     async fn fill(r: &WorkerRuntime, id: &BlockId, paged: bool) {
         if paged {
@@ -575,8 +556,41 @@ mod tests {
                 .unwrap();
         }
     }
+    const TEST_POLICY: StaleGcPolicy = StaleGcPolicy {
+        idle_after_ms: 3 * 60 * 60 * 1000,
+        positive_head_ms: 30_000,
+        round_interval: Duration::from_secs(60),
+        head_timeout: Duration::from_secs(2),
+        scan_limit: 4096,
+        delete_limit: 256,
+        head_limit: 32,
+        positive_prune_limit: 256,
+    };
+
+    pub(in crate::runtime) fn collector() -> StaleGc {
+        collector_with(4, 32)
+    }
+
+    fn collector_with(concurrency: usize, max_per_sec: u64) -> StaleGc {
+        StaleGc::with_head_rate(
+            &WorkerConfig {
+                stale_gc_head_concurrency: concurrency,
+                stale_gc_head_max_per_sec: max_per_sec,
+                ..Default::default()
+            },
+            Arc::new(crate::background::Rate::new(max_per_sec)),
+            TEST_POLICY,
+        )
+    }
+
+    #[test]
+    fn default_idle_cutoff_and_positive_head_cooldown_are_24_hours() {
+        assert_eq!(DEFAULT_STALE_GC_POLICY.idle_after_ms, 86_400_000);
+        assert_eq!(DEFAULT_STALE_GC_POLICY.positive_head_ms, 86_400_000);
+    }
+
     fn cold_now() -> u64 {
-        access_millis() + DAY_MS + 1
+        access_millis() + TEST_POLICY.idle_after_ms + 1
     }
 
     fn compact_runtime(root: &std::path::Path, paged: bool, origin: Arc<Origin>) -> Worker {
@@ -594,7 +608,15 @@ mod tests {
             block_size: 32,
             l1_page_size_bytes: 16,
             l2_page_size_bytes: if paged { 16 } else { 0 },
+            l1_capacity_bytes: 0,
+            capacity_bytes: 16 << 20,
+            small_object_threshold_bytes: 128 << 10,
+            small_object_segment_bytes: 256 << 10,
             page_tti_hours: 2,
+            page_access_checkpoint_interval_minutes: 1,
+            stale_gc_enabled: true,
+            ownership_gc_enabled: true,
+            async_eviction_enabled: false,
             ..Default::default()
         };
         configure(&mut config);
@@ -631,7 +653,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .assert_no_resident_policy_allocations();
-        let gc = StaleGc::default();
+        let gc = collector();
         assert_eq!(gc.positive_heads.checked.read().unwrap().capacity(), 0);
         assert_eq!(gc.positive_heads.expiry.capacity(), 0);
     }
@@ -663,7 +685,7 @@ mod tests {
             );
             assert!(worker.index.policy_block_get(&whole).is_none());
             let pin = worker.lru.pin_guard(exact.clone()).unwrap();
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
 
             gc.run_round_at(&worker, access_millis()).await;
             assert_eq!(origin.calls.load(Ordering::Relaxed), 0);
@@ -705,9 +727,9 @@ mod tests {
             .put(&exact, Bytes::from_static(&[2; 32]))
             .await
             .unwrap();
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         let now = access_millis();
-        let original = now - DAY_MS - 1;
+        let original = now - TEST_POLICY.idle_after_ms - 1;
         small.packed_access_time(&whole, Some(original));
         small.packed_access_time(&exact, Some(original));
         assert!(gc.positive_heads.checked.read().unwrap().is_empty());
@@ -717,14 +739,16 @@ mod tests {
         assert_eq!(small.packed_access_time(&whole, None), original);
         assert_eq!(small.packed_access_time(&exact, None), original);
         origin.mode.store(0, Ordering::Relaxed);
-        gc.run_round_at(&worker, now + DAY_MS - 1).await;
+        gc.run_round_at(&worker, now + TEST_POLICY.positive_head_ms - 1)
+            .await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 1);
         assert!(small.contains(&exact));
 
         // TTI is shorter and reads its own unaltered Small Store timestamp.
         worker.gc_small_idle_at(now).await;
         assert!(!small.contains(&whole));
-        gc.run_round_at(&worker, now + DAY_MS).await;
+        gc.run_round_at(&worker, now + TEST_POLICY.positive_head_ms)
+            .await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 2);
         assert!(!small.contains(&exact));
         assert!(gc.positive_heads.checked.read().unwrap().is_empty());
@@ -745,7 +769,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         let now = cold_now();
         assert!(!gc.tick_at(&worker, now).await);
         assert_eq!(origin.calls.load(Ordering::Relaxed), 1);
@@ -753,7 +777,7 @@ mod tests {
 
         let candidate = worker
             .lru
-            .idle_candidates(&mut (0, 0), now, DAY_MS, 8, 8)
+            .idle_candidates(&mut (0, 0), now, TEST_POLICY.idle_after_ms, 8, 8)
             .pop()
             .unwrap();
         worker.unlink_idle_block(candidate, now).await;
@@ -761,10 +785,12 @@ mod tests {
         assert!(small.contains(&exact));
 
         origin.mode.store(0, Ordering::Relaxed);
-        gc.run_round_at(&worker, now + DAY_MS - 1).await;
+        gc.run_round_at(&worker, now + TEST_POLICY.positive_head_ms - 1)
+            .await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 1);
         assert!(small.contains(&exact));
-        gc.run_round_at(&worker, now + DAY_MS).await;
+        gc.run_round_at(&worker, now + TEST_POLICY.positive_head_ms)
+            .await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 2);
         assert!(!small.contains(&exact));
     }
@@ -788,27 +814,31 @@ mod tests {
                     .find(|runtime| runtime.backend.get().is_none())
                     .unwrap()
             };
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             for row in 0..1025 {
                 gc.positive_heads
                     .record(ObjectId::new(Backend::S3, "bucket", row.to_string()), 1);
             }
             for left in [769, 513, 257, 1] {
                 assert_eq!(
-                    gc.run_slice_with_clock(&worker, || DAY_MS + 1).await,
+                    gc.run_slice_with_clock(&worker, || TEST_POLICY.positive_head_ms + 1)
+                        .await,
                     Some(Duration::ZERO)
                 );
                 assert_eq!(gc.positive_heads.checked.read().unwrap().len(), left);
                 assert!(gc.round_now.is_none());
             }
-            let delay = gc.run_slice_with_clock(&worker, || DAY_MS + 1).await;
+            let delay = gc
+                .run_slice_with_clock(&worker, || TEST_POLICY.positive_head_ms + 1)
+                .await;
             assert_eq!(gc.positive_heads.checked.read().unwrap().capacity(), 0);
             assert_eq!(gc.positive_heads.expiry.capacity(), 0);
             if backend_ready {
                 assert_eq!(delay, Some(Duration::ZERO));
                 assert_eq!(
-                    gc.run_slice_with_clock(&worker, || DAY_MS + 1).await,
-                    Some(Duration::from_secs(3600))
+                    gc.run_slice_with_clock(&worker, || TEST_POLICY.positive_head_ms + 1)
+                        .await,
+                    Some(TEST_POLICY.round_interval)
                 );
             } else {
                 assert!(delay.is_none());
@@ -838,10 +868,7 @@ mod tests {
             fill(&worker, &ordinary, false).await;
         }
         let start = cold_now() + 1000;
-        let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: 1,
-            ..Default::default()
-        });
+        let mut gc = collector_with(1, 32);
         assert!(!gc.tick_at(&worker, start).await);
         assert!(!gc.tick_at(&worker, start).await);
         {
@@ -884,7 +911,7 @@ mod tests {
             .unwrap();
 
         let now = cold_now() + 1000;
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         gc.positive_heads.record(cooled, now - 1);
         let revision = small.catalog_revision();
         assert!(!gc.tick_at(&worker, now).await);
@@ -921,9 +948,11 @@ mod tests {
         warm.object.object_path = "warm".into();
         fill(&worker, &warm, false).await;
         let start = cold_now();
-        worker.index.set_policy_clock(&warm, start - DAY_MS);
+        worker
+            .index
+            .set_policy_clock(&warm, start - TEST_POLICY.idle_after_ms);
 
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         assert_eq!(
             gc.run_slice_with_clock(&worker, || start).await,
             Some(Duration::ZERO)
@@ -932,7 +961,7 @@ mod tests {
         assert_eq!(gc.positive_heads.checked.read().unwrap().len(), 1);
 
         origin.mode.store(0, Ordering::Relaxed);
-        let later = start + DAY_MS + 1;
+        let later = start + TEST_POLICY.positive_head_ms + 1;
         assert_eq!(
             gc.run_slice_with_clock(&worker, || later).await,
             Some(Duration::ZERO)
@@ -977,7 +1006,7 @@ mod tests {
                 worker.lru.remove(&CacheUnit::Whole(garbage));
             }
             let before = small.lookup_entry(&live).unwrap().unwrap().segment();
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             origin.hold.store(true, Ordering::Relaxed);
             let collect = gc.run_round_at(&worker, cold_now());
             let relocate = async {
@@ -1105,7 +1134,7 @@ mod tests {
         assert!(!talon_uring::on_ring());
         for code in [403, 0] {
             status.store(code, Ordering::SeqCst);
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             tokio::time::timeout(Duration::from_secs(3), gc.run_round_at(&worker, cold_now()))
                 .await
                 .unwrap();
@@ -1114,7 +1143,7 @@ mod tests {
         }
         status.store(1, Ordering::SeqCst);
         {
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             let work = gc.run_round_at(&worker, cold_now());
             tokio::pin!(work);
             tokio::select! {
@@ -1135,7 +1164,7 @@ mod tests {
         assert_eq!(worker.logical_resident_bytes(), 32);
 
         status.store(404, Ordering::SeqCst);
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         tokio::time::timeout(Duration::from_secs(3), gc.run_round_at(&worker, cold_now()))
             .await
             .unwrap();
@@ -1146,7 +1175,7 @@ mod tests {
 
         fill(&worker, &block(0), false).await;
         status.store(1, Ordering::SeqCst);
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         let work = gc.run_round_at(&worker, cold_now());
         tokio::pin!(work);
         tokio::select! {
@@ -1182,7 +1211,7 @@ mod tests {
         for n in 0..3 {
             fill(&r, &block(n), false).await;
         }
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         assert_eq!(gc.run_slice(&r).await, Some(Duration::ZERO));
         assert_eq!(gc.run_slice(&r).await, Some(Duration::ZERO));
         while gc.run_slice(&r).await == Some(Duration::ZERO) {}
@@ -1197,7 +1226,7 @@ mod tests {
             let r = runtime(root.path(), paged, origin.clone());
             fill(&r, &block(0), paged).await;
             fill(&r, &block(1), paged).await;
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             gc.tick_at(&r, access_millis()).await;
             assert_eq!(origin.calls.load(Ordering::Relaxed), 0);
             gc.tick_at(&r, cold_now()).await;
@@ -1217,7 +1246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_gc_positive_checks_cover_other_offsets_for_24_hours() {
+    async fn stale_gc_cooldown_covers_other_offsets_of_the_same_object() {
         for paged in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let origin = Arc::new(Origin::default());
@@ -1226,12 +1255,12 @@ mod tests {
             r.page_gc_config.delete_batch_size = 1;
             fill(&r, &block(0), paged).await;
             fill(&r, &block(1), paged).await;
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             let now = cold_now();
             gc.tick_at(&r, now).await;
             origin.mode.store(0, Ordering::Relaxed);
             for _ in 0..8 {
-                gc.tick_at(&r, now + DAY_MS - 1).await;
+                gc.tick_at(&r, now + TEST_POLICY.positive_head_ms - 1).await;
             }
             assert_eq!(origin.calls.load(Ordering::Relaxed), 1);
             assert_eq!(
@@ -1240,7 +1269,7 @@ mod tests {
                 "a version change alone is not deletion"
             );
             for _ in 0..8 {
-                gc.tick_at(&r, now + DAY_MS).await;
+                gc.tick_at(&r, now + TEST_POLICY.positive_head_ms).await;
             }
             assert_eq!(r.logical_resident_bytes(), 0);
         }
@@ -1262,7 +1291,7 @@ mod tests {
             cold.object = ObjectId::new(Backend::S3, "cold", key);
             fill(&worker, &cold, false).await;
         }
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         let now = cold_now();
         assert!(gc.run_slice_with_clock(&worker, || now).await.is_none());
         assert!(gc.round_now.is_none());
@@ -1283,7 +1312,7 @@ mod tests {
             origin.mode.store(2, Ordering::Relaxed);
             let r = runtime(root.path(), paged, origin.clone());
             fill(&r, &block(0), paged).await;
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             let now = cold_now();
             gc.tick_at(&r, now).await;
             assert_eq!(r.logical_resident_bytes(), 32);
@@ -1307,11 +1336,7 @@ mod tests {
             id.object = ObjectId::new(Backend::S3, "bucket", format!("object-{n}"));
             fill(&r, &id, false).await;
         }
-        let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: 2,
-            stale_gc_head_max_per_sec: 0,
-            ..Default::default()
-        });
+        let mut gc = collector_with(2, 0);
         gc.round_now = Some(cold_now());
         let task = tokio::spawn({
             let r = r.clone();
@@ -1322,17 +1347,14 @@ mod tests {
         });
         origin.entered.notified().await;
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(TEST_POLICY.head_timeout + Duration::from_secs(1)).await;
         let (gc, delay) = task.await.unwrap();
         tokio::time::resume();
         assert_eq!(origin.calls.load(Ordering::Relaxed), 2);
         assert_eq!(gc.pending.len(), 10);
         assert_eq!(delay, Some(Duration::ZERO));
         assert_eq!(r.logical_resident_bytes(), 12 * 32);
-        let slow = StaleGc::new(&WorkerConfig {
-            stale_gc_head_max_per_sec: 1,
-            ..Default::default()
-        });
+        let slow = collector_with(4, 1);
         assert_eq!(
             slow.head_batch, 1,
             "at most one second of rate waiting per slice"
@@ -1349,12 +1371,12 @@ mod tests {
         let task = tokio::spawn({
             let r = r.clone();
             async move {
-                StaleGc::default().tick_at(&r, cold_now()).await;
+                collector().tick_at(&r, cold_now()).await;
             }
         });
         origin.entered.notified().await;
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(TEST_POLICY.head_timeout + Duration::from_secs(1)).await;
         task.await.unwrap();
         tokio::time::resume();
         assert_eq!(r.logical_resident_bytes(), 32);
@@ -1371,7 +1393,7 @@ mod tests {
             let task = tokio::spawn({
                 let r = r.clone();
                 async move {
-                    StaleGc::default().tick_at(&r, cold_now()).await;
+                    collector().tick_at(&r, cold_now()).await;
                 }
             });
             origin.entered.notified().await;
@@ -1403,7 +1425,7 @@ mod tests {
         // A file where the block directory should be makes remove_dir_all fail
         // deterministically, including when the test runs as root.
         std::fs::write(&dir, b"not a directory").unwrap();
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         gc.tick_at(&r, cold_now()).await;
         assert_eq!(r.logical_resident_bytes(), 32);
         assert_eq!(r.lru.total_bytes(), r.resident_bytes());
@@ -1446,7 +1468,7 @@ mod tests {
                 CacheUnit::Whole(block(0))
             };
             let pin = r.lru.pin_guard(unit).unwrap();
-            let mut gc = StaleGc::default();
+            let mut gc = collector();
             let now = cold_now();
             gc.tick_at(&r, now).await;
             assert_eq!(origin.calls.load(Ordering::Relaxed), 0);
@@ -1475,7 +1497,7 @@ mod tests {
         let task = tokio::spawn({
             let r = r.clone();
             async move {
-                StaleGc::default().tick_at(&r, cold_now()).await;
+                collector().tick_at(&r, cold_now()).await;
             }
         });
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1507,15 +1529,9 @@ mod tests {
             id.object = ObjectId::new(Backend::S3, "bucket", format!("key-{n}"));
             fill(&r, &id, false).await;
         }
-        let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: DEFAULT_STALE_GC_POLICY.head_limit,
-            ..Default::default()
-        });
+        let mut gc = collector_with(TEST_POLICY.head_limit, 32);
         gc.tick_at(&r, cold_now()).await;
-        assert_eq!(
-            origin.calls.load(Ordering::Relaxed),
-            DEFAULT_STALE_GC_POLICY.head_limit
-        );
+        assert_eq!(origin.calls.load(Ordering::Relaxed), TEST_POLICY.head_limit);
         assert_eq!(r.logical_resident_bytes(), 40 * 32);
         gc.tick_at(&r, cold_now()).await;
         assert_eq!(
@@ -1538,16 +1554,10 @@ mod tests {
         let mut id = block(1);
         id.object = ObjectId::new(Backend::S3, "bucket", "key-0");
         fill(&r, &id, false).await;
-        let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: DEFAULT_STALE_GC_POLICY.head_limit,
-            ..Default::default()
-        });
+        let mut gc = collector_with(TEST_POLICY.head_limit, 32);
         let now = cold_now();
         gc.tick_at(&r, now).await;
-        assert_eq!(
-            origin.calls.load(Ordering::Relaxed),
-            DEFAULT_STALE_GC_POLICY.head_limit
-        );
+        assert_eq!(origin.calls.load(Ordering::Relaxed), TEST_POLICY.head_limit);
         gc.tick_at(&r, now + 1).await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 33);
         assert_eq!(r.logical_resident_bytes(), 34 * 32);
@@ -1570,10 +1580,7 @@ mod tests {
             let task = tokio::spawn({
                 let r = r.clone();
                 async move {
-                    let mut gc = StaleGc::new(&WorkerConfig {
-                        stale_gc_head_concurrency: 2,
-                        ..Default::default()
-                    });
+                    let mut gc = collector_with(2, 32);
                     gc.run_round_at(&r, cold_now()).await;
                 }
             });
@@ -1601,15 +1608,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_gc_scheduler_waits_an_hour_between_complete_rounds() {
+    async fn stale_gc_scheduler_waits_between_complete_rounds() {
         let root = tempfile::tempdir().unwrap();
         let r = Arc::new(runtime(root.path(), false, Arc::new(Origin::default())));
-        let service = super::super::WorkerBackground::start(
+        let service = super::super::WorkerBackground::start_with_stale_policy(
             Worker::standalone(r.clone()),
-            &talon_core::WorkerConfig {
+            &WorkerConfig {
+                stale_gc_enabled: true,
                 ownership_gc_enabled: false,
+                async_eviction_enabled: false,
+                background_io_max_mb_per_sec: 0,
                 ..Default::default()
             },
+            TEST_POLICY,
         );
         let completed = r.metrics.registry.counter(
             "talon_worker_background_task_completed_total",
@@ -1626,13 +1637,13 @@ mod tests {
         // Let the scheduler record the completion time before advancing its clock.
         tokio::time::sleep(Duration::from_millis(5)).await;
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(3599)).await;
+        tokio::time::advance(TEST_POLICY.round_interval - Duration::from_secs(1)).await;
         tokio::time::resume();
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(
             completed.get(),
             1,
-            "no repeated scan during the hourly wait"
+            "no repeated scan during the configured wait"
         );
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1655,7 +1666,7 @@ mod tests {
         fill(&r, &block(0), true).await;
         let state = r.page_lifecycle.block(&block(0));
         let reader = state.acquire(PageIndex(1)).unwrap();
-        let mut gc = StaleGc::default();
+        let mut gc = collector();
         let now = cold_now();
         gc.tick_at(&r, now).await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 1);
@@ -1690,7 +1701,7 @@ mod tests {
         let task = tokio::spawn({
             let r = r.clone();
             async move {
-                StaleGc::default().tick_at(&r, cold_now()).await;
+                collector().tick_at(&r, cold_now()).await;
             }
         });
         origin.entered.notified().await;
@@ -1721,7 +1732,7 @@ mod tests {
         let task = tokio::spawn({
             let r = r.clone();
             async move {
-                StaleGc::default().tick_at(&r, cold_now()).await;
+                collector().tick_at(&r, cold_now()).await;
             }
         });
         tokio::time::timeout(Duration::from_secs(2), async {

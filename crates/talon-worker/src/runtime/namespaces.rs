@@ -869,8 +869,10 @@ mod tests {
     }
     fn config() -> WorkerConfig {
         WorkerConfig {
-            // These fixtures exercise whole-file and paged storage at tiny capacities.
             small_object_threshold_bytes: 0,
+            stale_gc_enabled: false,
+            ownership_gc_enabled: false,
+            async_eviction_enabled: false,
             block_size: 16,
             capacity_bytes: 1024 * disk_unit(),
             l1_capacity_bytes: 0,
@@ -878,6 +880,9 @@ mod tests {
             backend: Some("s3".into()),
             page_tti_hours: 0,
             page_access_checkpoint_interval_minutes: 1,
+            page_gc_interval_minutes: 10,
+            background_io_max_mb_per_sec: 0,
+            background_delete_max_per_sec: 0,
             ..Default::default()
         }
     }
@@ -2563,7 +2568,7 @@ page_tti_hours = 2
                 .find(|worker| worker.namespace() == &namespace)
                 .unwrap();
             assert!(recovered.backend.get().is_none());
-            assert!(super::super::stale_gc::StaleGc::new(&cfg)
+            assert!(super::super::stale_gc::tests::collector()
                 .run_slice(&recovered)
                 .await
                 .is_none());

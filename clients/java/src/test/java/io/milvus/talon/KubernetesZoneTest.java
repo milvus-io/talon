@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
@@ -59,6 +60,7 @@ public final class KubernetesZoneTest {
         AtomicInteger hits = new AtomicInteger();
         AtomicInteger status = new AtomicInteger(200);
         AtomicInteger delay = new AtomicInteger();
+        AtomicInteger stalled = new AtomicInteger();
         AtomicBoolean delayBody = new AtomicBoolean();
         AtomicReference<String> body = new AtomicReference<>(node("a"));
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
@@ -68,11 +70,24 @@ public final class KubernetesZoneTest {
                 equal(exchange.getRequestMethod(), "GET");
                 equal(exchange.getRequestHeaders().getFirst("Authorization"), "Bearer test-token");
                 hits.incrementAndGet();
-                if (delay.get() > 0 && !delayBody.get()) Thread.sleep(delay.get());
+                int delayMs = delay.get();
+                boolean stallBody = delayMs > 0 && delayBody.get();
+                if (delayMs > 0 && !stallBody) {
+                    stalled.incrementAndGet();
+                    Thread.sleep(delayMs);
+                }
                 byte[] response = body.get().getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(status.get(), response.length);
-                if (delay.get() > 0 && delayBody.get()) Thread.sleep(delay.get());
-                exchange.getResponseBody().write(response);
+                var output = exchange.getResponseBody();
+                if (stallBody) {
+                    output.write(response, 0, 1);
+                    output.flush();
+                    stalled.incrementAndGet();
+                    Thread.sleep(delayMs);
+                    output.write(response, 1, response.length - 1);
+                } else {
+                    output.write(response);
+                }
             } catch (InterruptedException expected) {
                 Thread.currentThread().interrupt();
             } catch (IOException expected) {
@@ -126,13 +141,18 @@ public final class KubernetesZoneTest {
             equal(KubernetesZone.resolve(env, dir), null);
             equal(hits.get(), before);
             Files.writeString(dir.resolve("ca.crt"), pem);
-            delay.set(6000);
+            Duration budget = Duration.ofMillis(1200);
+            delay.set(3500);
             for (boolean bodyDelay : new boolean[] {false, true}) {
                 delayBody.set(bodyDelay);
+                int beforeStall = stalled.get();
                 long started = System.nanoTime();
-                equal(KubernetesZone.resolve(env, dir), null);
+                equal(KubernetesZone.resolve(env, dir, budget), null);
+                equal(stalled.get(), beforeStall + 1);
                 long elapsedMs = (System.nanoTime() - started) / 1_000_000;
-                if (elapsedMs < 4000 || elapsedMs > 9000) throw new AssertionError("timeout: " + elapsedMs);
+                if (elapsedMs < budget.toMillis() - 100 || elapsedMs > 3000) {
+                    throw new AssertionError("timeout: " + elapsedMs);
+                }
             }
             if (serverFailure.get() != null) throw new AssertionError(serverFailure.get());
         } finally {

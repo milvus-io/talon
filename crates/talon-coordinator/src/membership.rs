@@ -438,13 +438,13 @@ mod tests {
         // hanging the run forever.
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = writer.join();
-            let _ = reader.join();
-            let _ = done_tx.send(());
+            let _ = done_tx.send((writer.join(), reader.join()));
         });
-        done_rx.recv_timeout(Duration::from_secs(30)).expect(
+        let (writer, reader) = done_rx.recv_timeout(Duration::from_secs(30)).expect(
             "membership wedged: concurrent reconcile_zoned and snapshot_zoned never finished",
         );
+        writer.expect("membership writer panicked");
+        reader.expect("membership reader panicked");
     }
 
     #[test]

@@ -74,6 +74,16 @@ jobs:
           cp Cargo.lock clients/rust/tests/consumer/Cargo.lock
           cargo test --manifest-path clients/rust/tests/consumer/Cargo.toml --offline --target-dir target
 
+  fleet-ui:
+    name: fleet UI behavior
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node crates/talon-coordinator/ui/tests/fleet.test.js
+
   fuse-mount:
     name: fuse mount e2e
     runs-on: ubuntu-latest

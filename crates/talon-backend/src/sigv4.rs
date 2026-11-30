@@ -546,11 +546,8 @@ mod tests {
     }
 
     #[test]
-    fn matches_aws_get_object_example_signature() {
-        // AWS's canonical "GET Object" SigV4 example (Signature Version 4 test
-        // suite): GET examplebucket.s3.amazonaws.com/test.txt with a Range header,
-        // credentials AKIDEXAMPLE / wJalr..., 20130524, us-east-1/s3. The expected
-        // signature is published by AWS.
+    fn matches_get_object_signature_without_signing_range() {
+        // Use the AWS GET Object example inputs with Talon's signed-header set.
         let creds = S3Credentials {
             access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
@@ -568,12 +565,12 @@ mod tests {
         };
         sign_request(&mut req, &creds, "us-east-1", "s3", &date);
         let auth = req.header("authorization").unwrap();
-        // Note: AWS's published example also signs the `range` header; our signed
-        // set is host;x-amz-content-sha256;x-amz-date, so we assert the structural
-        // Credential scope + that a deterministic signature is produced (the
-        // per-vector signature is covered by the signing-key + empty-hash tests).
         assert!(auth.contains("Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"));
         assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+        assert_eq!(
+            auth.rsplit_once("Signature=").unwrap().1,
+            "df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+        );
     }
 
     #[test]

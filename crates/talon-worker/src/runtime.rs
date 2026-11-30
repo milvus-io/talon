@@ -22,6 +22,16 @@ mod page_tti_tests;
 #[cfg(test)]
 mod small_tests;
 use crate::page_gc::{Mutations, PageGcConfig, PageGcMetrics};
+
+#[cfg(test)]
+const TEST_PAGE_GC: PageGcConfig = PageGcConfig {
+    tti_ms: 0,
+    checkpoint_interval_ms: 60_000,
+    interval_ms: 600_000,
+    scan_batch_size: 4096,
+    delete_batch_size: 256,
+    io_concurrency: 4,
+};
 use crate::page_lifecycle::{AccessClock, PageLifecycle, ScanCursor};
 use crate::small_store::{IdleRecencyCursor, OwnershipLimit, SmallObjectStore};
 
@@ -485,6 +495,14 @@ impl WorkerRuntime {
     fn membership_is_current(&self, expected: &Arc<MembershipSnapshot>) -> bool {
         self.membership_snapshot()
             .is_some_and(|current| current.generation == expected.generation)
+    }
+
+    #[cfg(test)]
+    fn with_test_maintenance(mut self) -> Self {
+        self.fallback_background_io =
+            Arc::new(tokio::sync::Semaphore::new(TEST_PAGE_GC.io_concurrency));
+        self.page_gc_config = TEST_PAGE_GC;
+        self
     }
 
     /// Bound independent page-miss runs polled concurrently by one read.
@@ -3647,6 +3665,7 @@ mod tests {
             0,
             metrics,
         )
+        .with_test_maintenance()
         // Most tests assert version-sensitivity per read; a zero TTL keeps the
         // resolved-version cache from masking a source overwrite between reads.
         .with_version_ttl(Duration::ZERO)
@@ -3662,6 +3681,7 @@ mod tests {
             0,
             WorkerMetrics::new(1024),
         )
+        .with_test_maintenance()
         .with_backend_kind(Backend::Azure)
     }
 
