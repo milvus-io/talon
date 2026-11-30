@@ -61,7 +61,7 @@ pub struct CoordinatorObservability {
     /// deployment's configuration. Reachability is not part of that -- ADR 0003
     /// §6 requires "not configured" and "configured but unreachable" to be
     /// separable *during an incident*, which a value sampled once at startup
-    /// cannot do. So it lives in an atomic, refreshed on the readiness path.
+    /// cannot do. The background metadata monitor updates it.
     capabilities: ClusterCapabilities,
     /// Current reachability of the metadata store.
     ///
