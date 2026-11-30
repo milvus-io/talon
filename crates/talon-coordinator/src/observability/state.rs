@@ -61,7 +61,7 @@ pub struct CoordinatorObservability {
     /// deployment's configuration. Reachability is not part of that -- ADR 0003
     /// §6 requires "not configured" and "configured but unreachable" to be
     /// separable *during an incident*, which a value sampled once at startup
-    /// cannot do. So it lives in an atomic, refreshed on the readiness path.
+    /// cannot do. The background metadata monitor updates it.
     capabilities: ClusterCapabilities,
     /// Current reachability of the metadata store.
     ///
@@ -70,8 +70,6 @@ pub struct CoordinatorObservability {
     /// when a store blips, or every outage would look like a reconfiguration and
     /// invalidate every client's cached capability set.
     metadata_reachable: AtomicBool,
-    /// Handle used to sample reachability. `None` when no store is configured.
-    metadata_store: Option<Arc<dyn MetadataStore>>,
 }
 
 impl CoordinatorObservability {
@@ -110,7 +108,6 @@ impl CoordinatorObservability {
             // placeholder.
             capabilities: ClusterCapabilities::none(),
             metadata_reachable: AtomicBool::new(true),
-            metadata_store: None,
         })
     }
 
@@ -122,17 +119,6 @@ impl CoordinatorObservability {
     pub fn with_capabilities(mut self, capabilities: ClusterCapabilities) -> Self {
         self.metadata_reachable = AtomicBool::new(capabilities.store_reachable);
         self.capabilities = capabilities;
-        self
-    }
-
-    /// Attach the metadata store used to sample reachability.
-    ///
-    /// Without this the advertised reachability stays at whatever
-    /// [`with_capabilities`](Self::with_capabilities) recorded, which is a
-    /// startup fact. §6 needs a current one.
-    #[must_use]
-    pub fn with_metadata_store(mut self, store: Arc<dyn MetadataStore>) -> Self {
-        self.metadata_store = Some(store);
         self
     }
 
@@ -165,19 +151,8 @@ impl CoordinatorObservability {
         }
     }
 
-    /// Sample the metadata store and update advertised reachability.
-    ///
-    /// Runs on the readiness path, never on the read path. §6 is explicit that
-    /// "reads, cache hits and misses, placement lookups, and write-through
-    /// writes are unaffected. None consults TMS", so request handling reads the
-    /// cached atomic rather than probing the store.
-    ///
-    /// A cluster with no store keeps reporting reachable: an empty capability
-    /// set is always serviceable, and there is nothing that could be down.
-    async fn refresh_metadata_reachability(&self) {
-        let Some(store) = self.metadata_store.as_ref() else {
-            return;
-        };
+    /// Refresh capability reachability from the background metadata monitor.
+    pub async fn refresh_metadata_reachability(&self, store: &dyn MetadataStore) {
         let reachable = match tokio::time::timeout(self.request_timeout, store.check_ready()).await
         {
             Ok(Ok(health)) => health.ready,
@@ -303,11 +278,6 @@ impl CoordinatorObservability {
         } else {
             self.ready.store(true, Ordering::Release);
         }
-        // Sampled alongside cluster-state readiness so reachability tracks the
-        // present rather than startup. A metadata failure must not affect this
-        // result: §6 keeps TMS outages away from the read path, and readiness
-        // gates the read path.
-        self.refresh_metadata_reachability().await;
         result
     }
 
@@ -963,6 +933,7 @@ mod capability_tests {
     /// A store whose reachability the test controls.
     struct FlakyStore {
         ready: AtomicBool,
+        stalled: Option<tokio::sync::Notify>,
     }
 
     #[async_trait]
@@ -976,6 +947,10 @@ mod capability_tests {
         }
 
         async fn check_ready(&self) -> MetadataResult<BackendHealth> {
+            if let Some(stalled) = &self.stalled {
+                stalled.notify_one();
+                return std::future::pending().await;
+            }
             if self.ready.load(Ordering::Acquire) {
                 Ok(BackendHealth {
                     ready: true,
@@ -1022,7 +997,7 @@ mod capability_tests {
         }
     }
 
-    fn observability(store: Arc<dyn MetadataStore>) -> CoordinatorObservability {
+    fn observability() -> CoordinatorObservability {
         CoordinatorObservability::new(
             "c".into(),
             NodeInfo {
@@ -1040,7 +1015,6 @@ mod capability_tests {
             revision: CapabilityRevision::new(3),
             store_reachable: true,
         })
-        .with_metadata_store(store)
     }
 
     #[tokio::test]
@@ -1050,15 +1024,18 @@ mod capability_tests {
         // sampled once at startup is stale.
         let store = Arc::new(FlakyStore {
             ready: AtomicBool::new(true),
+            stalled: None,
         });
-        let obs = observability(store.clone());
+        let obs = observability();
         obs.check_ready().await.expect("cluster state is ready");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
         assert!(obs.capabilities().store_reachable);
 
         store.ready.store(false, Ordering::Release);
         obs.check_ready()
             .await
             .expect("cluster state is still ready");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
         assert!(
             !obs.capabilities().store_reachable,
             "an outage after startup must be visible"
@@ -1066,6 +1043,7 @@ mod capability_tests {
 
         store.ready.store(true, Ordering::Release);
         obs.check_ready().await.expect("cluster state is ready");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
         assert!(
             obs.capabilities().store_reachable,
             "recovery must be visible too"
@@ -1079,13 +1057,16 @@ mod capability_tests {
         // would make the revision useless as a change signal.
         let store = Arc::new(FlakyStore {
             ready: AtomicBool::new(true),
+            stalled: None,
         });
-        let obs = observability(store.clone());
+        let obs = observability();
         obs.check_ready().await.expect("ready");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
         let before = obs.capabilities().revision;
 
         store.ready.store(false, Ordering::Release);
         obs.check_ready().await.expect("ready");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
 
         assert_eq!(obs.capabilities().revision, before);
         assert_eq!(
@@ -1102,12 +1083,37 @@ mod capability_tests {
         // outage must not turn the coordinator unready.
         let store = Arc::new(FlakyStore {
             ready: AtomicBool::new(false),
+            stalled: None,
         });
-        let obs = observability(store);
+        let obs = observability();
         obs.check_ready()
             .await
             .expect("a metadata outage must not fail cluster readiness");
+        obs.refresh_metadata_reachability(store.as_ref()).await;
         assert!(obs.is_ready(), "the read path stays available");
+        assert!(!obs.capabilities().store_reachable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cluster_readiness_completes_while_the_metadata_rpc_is_pending() {
+        let store = Arc::new(FlakyStore {
+            ready: AtomicBool::new(false),
+            stalled: Some(tokio::sync::Notify::new()),
+        });
+        let obs = Arc::new(observability());
+        let monitor = tokio::spawn({
+            let obs = obs.clone();
+            let store = store.clone();
+            async move { obs.refresh_metadata_reachability(store.as_ref()).await }
+        });
+        store.stalled.as_ref().unwrap().notified().await;
+
+        let started = tokio::time::Instant::now();
+        obs.check_ready().await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(obs.is_ready());
+        assert!(!monitor.is_finished());
+        monitor.await.unwrap();
         assert!(!obs.capabilities().store_reachable);
     }
 

@@ -81,7 +81,7 @@ Common variables:
 | `TALON_GATEWAY_BIND` | `127.0.0.1:8080` | Listener; development mode rejects non-loopback addresses. |
 | `TALON_GATEWAY_MODE` | `development` | `development` or fail-closed `production`. |
 | `TALON_GATEWAY_ORIGIN_AUTH` | `service` | Planned: `service` or loopback-only `trusted-passthrough` (#510). |
-| `TALON_COORDINATOR_ADDR` | required | Talon coordinator control address. |
+| `TALON_COORDINATOR_ADDR` | required for `cache` and `cache-only` | Talon coordinator control address. Unused in `origin` mode. |
 | `TALON_GATEWAY_ROUTE` | `cache` | `cache`, `cache-only`, or direct `origin`. |
 | `TALON_GATEWAY_PATH_STYLE` | `false` | Accept `/bucket/key` or `/account/container/blob`. |
 | `TALON_GATEWAY_ENDPOINT_SUFFIX` | provider default | Virtual-host suffix accepted from clients. |
@@ -339,8 +339,9 @@ expiring process-local registry and cannot be adopted after a restart. The
 gateway never retries a consumed upload stream.
 Confirmed mutation success, plus `404` from Delete Blob, invalidates local
 placement state; staged blocks do not. A failed HTTP response does not
-invalidate it, while transport loss after dispatch returns
-`x-talon-commit-state: indeterminate` and requires an authoritative blob check
+invalidate it. Origin authentication or request preparation failures return
+`503`. If dispatch begins and the outcome cannot be confirmed, the gateway
+returns `x-talon-commit-state: indeterminate`. Check the authoritative blob
 before retrying.
 
 ## Docker
@@ -393,7 +394,7 @@ kubelet sync period (about one minute by default) plus
 | `503` with `ServerBusy` or `ServiceUnavailable` | Origin unavailable, or cache fallback also unavailable. | Check origin reachability and scoped credentials; correlate `x-talon-request-id`. |
 | `504` / timeout error | Worker or request deadline elapsed. | Check worker saturation, placement freshness, and network latency. |
 | `412` | Origin ETag changed or a client condition failed. | Re-resolve metadata; do not retry stale cached bytes. |
-| `500` with `x-talon-commit-state: indeterminate` | Mutation dispatch began but the origin response was lost. | Inspect the authoritative object before deciding whether to retry. |
+| `500` with `x-talon-commit-state: indeterminate` | Mutation dispatch began and the outcome could not be confirmed. | Inspect the authoritative object before deciding whether to retry. |
 | `404` | Origin-authoritative object absence. | Verify namespace and key; cache does not override this result. |
 | `416` | Unsatisfiable or multi-range request. | Send one valid byte range. |
 | Cache errors increase while reads succeed | Infrastructure fallback is active. | Repair coordinator/workers before origin load becomes sustained. |

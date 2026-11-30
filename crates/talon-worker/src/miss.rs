@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use talon_core::{BlockId, PageIndex};
 
@@ -52,23 +52,38 @@ pub enum Admission {
 
 /// Tracks demand loads currently in flight to deduplicate concurrent misses.
 ///
-/// Each in-flight key carries a [`Notify`] the leader signals on completion, so
-/// followers can await the leader instead of each issuing a redundant fetch.
+/// Each admission owns a completion channel. Followers wait on the channel for
+/// the specific admission they observed.
 #[derive(Default)]
 pub struct InFlightLoads {
     inner: Mutex<HashMap<LoadKey, FlightEntry>>,
 }
 
 struct FlightEntry {
-    notify: Arc<Notify>,
+    completion: watch::Sender<()>,
     trace: talon_telemetry::Flight,
 }
 impl FlightEntry {
     fn new() -> Self {
         Self {
-            notify: Arc::new(Notify::new()),
+            completion: watch::Sender::new(()),
             trace: talon_telemetry::Flight::new(),
         }
+    }
+}
+
+/// Completion of one specific admission, even if the key is admitted again.
+pub(crate) struct LoadFollower {
+    completion: watch::Receiver<()>,
+    trace: talon_telemetry::Flight,
+}
+
+impl LoadFollower {
+    pub(crate) async fn wait(mut self) {
+        let completion = async {
+            let _ = self.completion.changed().await;
+        };
+        talon_telemetry::wait_for(&self.trace, completion).await;
     }
 }
 
@@ -119,13 +134,13 @@ impl InFlightLoads {
     /// #162). `None` means a load is already in flight (the caller should
     /// [`wait`](Self::wait)).
     pub fn admit_owned(self: &Arc<Self>, key: LoadKey) -> Option<InFlightGuard> {
-        self.admit_traced(key).0
+        self.admit_flight(key).ok()
     }
 
     /// Defer if either the registry or the key is busy.
     pub(crate) fn try_admit_owned(self: &Arc<Self>, key: LoadKey) -> Option<InFlightGuard> {
         let mut entries = crate::runtime::uncontended(self.inner.try_lock())?;
-        self.admit_in(&mut entries, key).0
+        self.admit_in(&mut entries, key).ok()
     }
 
     /// Snapshot the flight while deciding admission, so waiters cannot link a later load.
@@ -133,6 +148,16 @@ impl InFlightLoads {
         self: &Arc<Self>,
         key: LoadKey,
     ) -> (Option<InFlightGuard>, talon_telemetry::Flight) {
+        match self.admit_flight(key) {
+            Ok(guard) => (Some(guard), talon_telemetry::Flight::default()),
+            Err(follower) => (None, follower.trace),
+        }
+    }
+
+    pub(crate) fn admit_flight(
+        self: &Arc<Self>,
+        key: LoadKey,
+    ) -> Result<InFlightGuard, LoadFollower> {
         self.admit_in(&mut self.inner.lock().unwrap(), key)
     }
 
@@ -140,19 +165,19 @@ impl InFlightLoads {
         self: &Arc<Self>,
         entries: &mut HashMap<LoadKey, FlightEntry>,
         key: LoadKey,
-    ) -> (Option<InFlightGuard>, talon_telemetry::Flight) {
+    ) -> Result<InFlightGuard, LoadFollower> {
         use std::collections::hash_map::Entry;
         match entries.entry(key.clone()) {
-            Entry::Occupied(entry) => (None, entry.get().trace.clone()),
+            Entry::Occupied(entry) => Err(LoadFollower {
+                completion: entry.get().completion.subscribe(),
+                trace: entry.get().trace.clone(),
+            }),
             Entry::Vacant(slot) => {
                 slot.insert(FlightEntry::new());
-                (
-                    Some(InFlightGuard {
-                        inflight: Arc::clone(self),
-                        key: Some(key),
-                    }),
-                    talon_telemetry::Flight::default(),
-                )
+                Ok(InFlightGuard {
+                    inflight: Arc::clone(self),
+                    key: Some(key),
+                })
             }
         }
     }
@@ -167,50 +192,22 @@ impl InFlightLoads {
         }
     }
 
-    /// Wait until the in-flight load for `key` completes.
-    ///
-    /// Returns immediately if no load is in flight (it already finished). Uses
-    /// the register-then-recheck pattern so a `complete` racing between the
-    /// lookup and the await cannot cause a missed wakeup.
+    /// Wait for the current load, if any. A later admission owns a new channel.
     pub async fn wait(&self, key: &LoadKey) {
-        loop {
-            let notify = {
-                let g = self.inner.lock().unwrap();
-                match g.get(key) {
-                    Some(n) => Arc::clone(&n.notify),
-                    None => return, // load already completed
-                }
-            };
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            // Register interest before re-checking, so a completion after this
-            // point is guaranteed to wake us.
-            notified.as_mut().enable();
-            // Re-check: if the leader completed between the lookup and enable(),
-            // the key is gone and we must not wait for a signal that won't come.
-            if !self.is_in_flight(key) {
-                return;
-            }
-            notified.await;
-            // Woken; loop to confirm the key is actually gone (guards spurious
-            // wakeups and re-admitted keys).
+        let completion = self
+            .inner
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|entry| entry.completion.subscribe());
+        if let Some(mut completion) = completion {
+            let _ = completion.changed().await;
         }
     }
 
-    /// Mark a load complete (success or failure), clearing its key and waking
-    /// any waiters.
-    ///
-    /// Returns `true` if the key was in flight. After this a subsequent miss for
-    /// the same key can start a fresh load.
+    /// Clear the key and close its completion channel, waking its followers.
     pub fn complete(&self, key: &LoadKey) -> bool {
-        let notify = self.inner.lock().unwrap().remove(key);
-        match notify {
-            Some(n) => {
-                n.notify.notify_waiters();
-                true
-            }
-            None => false,
-        }
+        self.inner.lock().unwrap().remove(key).is_some()
     }
 
     /// Whether a load for `key` is currently in flight.
@@ -391,6 +388,21 @@ mod tests {
 
         // After release a fresh caller can become the leader again.
         assert!(f.admit_owned(key).is_some());
+    }
+
+    #[tokio::test]
+    async fn follower_observes_completion_after_same_key_readmission() {
+        let loads = Arc::new(InFlightLoads::new());
+        let key = LoadKey::Whole(block(13));
+        let a = loads.admit_owned(key.clone()).unwrap();
+        let follower = loads.admit_flight(key.clone()).err().unwrap();
+        drop(a);
+        let b = loads.admit_owned(key.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), follower.wait())
+            .await
+            .expect("completion of A remains observable after B is admitted");
+        assert!(loads.is_in_flight(&key));
+        drop(b);
     }
 
     #[test]

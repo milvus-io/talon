@@ -13,7 +13,8 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use talon_backend::{
-    AzureBackend, AzureSas, HttpRequestBody, HttpResponse, HttpStreamResponse, Method,
+    AzureBackend, AzureSas, HttpMutationError, HttpRequestBody, HttpResponse, HttpStreamResponse,
+    Method,
 };
 use talon_cache_client::{BlockReader, CacheReadError, FileView, DEFAULT_TRANSFER_CHUNK_BYTES};
 use talon_core::{Backend, ObjectId, Version};
@@ -109,6 +110,11 @@ impl AzureAdapterConfig {
 
 /// Cache streaming seam used by the production reader and focused adapter tests.
 pub trait AzureCache: Send + Sync + 'static {
+    /// Whether the published placement can serve cache-only reads.
+    fn has_serving_workers(&self) -> bool {
+        true
+    }
+
     /// Stream one exact object range from Talon.
     fn stream(&self, request: AzureCacheRequest<'_>) -> Result<CacheStream, CacheReadError>;
 
@@ -119,6 +125,10 @@ pub trait AzureCache: Send + Sync + 'static {
 }
 
 impl AzureCache for BlockReader {
+    fn has_serving_workers(&self) -> bool {
+        BlockReader::has_serving_workers(self)
+    }
+
     fn stream(&self, request: AzureCacheRequest<'_>) -> Result<CacheStream, CacheReadError> {
         let file = FileView {
             object: request.object,
@@ -171,8 +181,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         _headers: &[(String, String)],
         _body: HttpRequestBody,
         _len: u64,
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement Put Blob".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement Put Blob".into(),
+        ))
     }
 
     /// Copy one same-account source blob to a destination.
@@ -181,8 +193,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         _destination: &ObjectId,
         _source: &ObjectId,
         _headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement Copy Blob".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement Copy Blob".into(),
+        ))
     }
 
     /// Execute one bodyless PUT subresource operation.
@@ -191,8 +205,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         _object: &ObjectId,
         _query: &str,
         _headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement blob property mutations".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement blob property mutations".into(),
+        ))
     }
 
     /// Execute one conditional Delete Blob request.
@@ -200,8 +216,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         &self,
         _object: &ObjectId,
         _headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement Delete Blob".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement Delete Blob".into(),
+        ))
     }
 
     /// Stream one Put Block or Put Block List request exactly once.
@@ -212,8 +230,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         _headers: &[(String, String)],
         _body: HttpRequestBody,
         _len: u64,
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement block staging".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement block staging".into(),
+        ))
     }
 
     /// Stage one block from a same-account source URL.
@@ -223,8 +243,10 @@ pub trait AzureOrigin: Send + Sync + 'static {
         _source: &ObjectId,
         _query: &str,
         _headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
-        Err("Azure origin does not implement Put Block From URL".into())
+    ) -> Result<HttpResponse, HttpMutationError> {
+        Err(HttpMutationError::BeforeDispatch(
+            "Azure origin does not implement Put Block From URL".into(),
+        ))
     }
 
     /// Get one committed or uncommitted block list.
@@ -317,7 +339,7 @@ impl AzureOrigin for AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_put_body_raw(object, headers, body, len).await
     }
 
@@ -326,7 +348,7 @@ impl AzureOrigin for AzureBackend {
         destination: &ObjectId,
         source: &ObjectId,
         headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_copy_raw(destination, source, headers).await
     }
 
@@ -335,7 +357,7 @@ impl AzureOrigin for AzureBackend {
         object: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_put_raw(object, query, headers).await
     }
 
@@ -343,7 +365,7 @@ impl AzureOrigin for AzureBackend {
         &self,
         object: &ObjectId,
         headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_delete_raw(object, headers).await
     }
 
@@ -354,7 +376,7 @@ impl AzureOrigin for AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_put_query_body_raw(object, query, headers, body, len)
             .await
     }
@@ -365,7 +387,7 @@ impl AzureOrigin for AzureBackend {
         source: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, HttpMutationError> {
         self.execute_copy_query_raw(destination, source, query, headers)
             .await
     }
@@ -429,7 +451,7 @@ impl AzureOrigin for AzureBackend {
 /// Azure protocol adapter over a Talon cache and scoped origin identity.
 pub struct AzureBlobAdapter {
     config: AzureAdapterConfig,
-    cache: Arc<dyn AzureCache>,
+    cache: Option<Arc<dyn AzureCache>>,
     origin: Arc<dyn AzureOrigin>,
     blocks: BlockRegistry,
 }
@@ -439,6 +461,25 @@ impl AzureBlobAdapter {
     pub fn new(
         config: AzureAdapterConfig,
         cache: Arc<dyn AzureCache>,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        Self::build(config, Some(cache), origin)
+    }
+
+    /// Construct an adapter for an origin route without a placement client.
+    pub fn origin_only(
+        config: AzureAdapterConfig,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        if config.default_route != GatewayRoute::Origin {
+            return Err("an adapter without a cache requires the origin route".into());
+        }
+        Self::build(config, None, origin)
+    }
+
+    fn build(
+        config: AzureAdapterConfig,
+        cache: Option<Arc<dyn AzureCache>>,
         origin: Arc<dyn AzureOrigin>,
     ) -> Result<Self, String> {
         config.validate().map_err(|error| error.message)?;
@@ -1481,6 +1522,13 @@ impl AzureRequestError {
         }
     }
 
+    fn mutation_failed(error: HttpMutationError) -> Self {
+        match error {
+            HttpMutationError::BeforeDispatch(message) => Self::origin_unavailable(message),
+            HttpMutationError::Unconfirmed(_) => Self::indeterminate_commit(),
+        }
+    }
+
     fn unsupported(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_IMPLEMENTED,
@@ -1977,14 +2025,16 @@ mod tests {
             headers: &[(String, String)],
             mut body: HttpRequestBody,
             _len: u64,
-        ) -> Result<HttpResponse, String> {
+        ) -> Result<HttpResponse, HttpMutationError> {
             *self.put.lock().unwrap() = Some((object.clone(), headers.to_vec()));
             if self.put_transport_error {
-                return Err("connection lost after dispatch".into());
+                return Err(HttpMutationError::Unconfirmed(
+                    "connection lost after dispatch".into(),
+                ));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk?);
+                bytes.extend_from_slice(&chunk.map_err(HttpMutationError::Unconfirmed)?);
             }
             *self.put_body.lock().unwrap() = bytes;
             Ok(Self::response(self.put_status))
@@ -1995,7 +2045,7 @@ mod tests {
             destination: &ObjectId,
             source: &ObjectId,
             headers: &[(String, String)],
-        ) -> Result<HttpResponse, String> {
+        ) -> Result<HttpResponse, HttpMutationError> {
             *self.copy.lock().unwrap() =
                 Some((destination.clone(), source.clone(), headers.to_vec()));
             Ok(Self::response(self.copy_status))
@@ -2006,7 +2056,7 @@ mod tests {
             object: &ObjectId,
             query: &str,
             headers: &[(String, String)],
-        ) -> Result<HttpResponse, String> {
+        ) -> Result<HttpResponse, HttpMutationError> {
             self.subresources.lock().unwrap().push((
                 object.clone(),
                 query.to_string(),
@@ -2019,7 +2069,7 @@ mod tests {
             &self,
             object: &ObjectId,
             headers: &[(String, String)],
-        ) -> Result<HttpResponse, String> {
+        ) -> Result<HttpResponse, HttpMutationError> {
             *self.delete.lock().unwrap() = Some((object.clone(), headers.to_vec()));
             Ok(Self::response(self.delete_status))
         }
@@ -2544,6 +2594,113 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct LostMutationResponse(Mutex<Vec<talon_backend::HttpRequest>>);
+
+    #[async_trait]
+    impl talon_backend::HttpClient for LostMutationResponse {
+        async fn execute(
+            &self,
+            request: talon_backend::HttpRequest,
+        ) -> Result<HttpResponse, String> {
+            self.0.lock().unwrap().push(request);
+            Err("connection lost after dispatch".into())
+        }
+
+        async fn execute_body(
+            &self,
+            mut request: talon_backend::HttpRequest,
+            mut body: HttpRequestBody,
+            len: u64,
+        ) -> Result<HttpResponse, String> {
+            let mut bytes = bytes::BytesMut::new();
+            while let Some(chunk) = body.next().await {
+                bytes.extend_from_slice(&chunk?);
+            }
+            assert_eq!(bytes.len() as u64, len);
+            request.body = bytes.freeze();
+            self.execute(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn azure_backend_distinguishes_signing_failure_from_lost_mutation_response() {
+        use axum::http::Method as HttpMethod;
+
+        for (key, dispatched) in [("invalid-base64!", false), ("c2VjcmV0", true)] {
+            let http = Arc::new(LostMutationResponse::default());
+            let origin = Arc::new(AzureBackend::with_shared_key(
+                talon_backend::AzureConfig::new("acct"),
+                key,
+                http.clone(),
+            ));
+            let cache = Arc::new(TrackingCache::default());
+            let adapter = adapter(
+                AzureAdapterConfig::public_cloud("acct"),
+                cache.clone(),
+                origin,
+            );
+            let mut put = body_request(HttpMethod::PUT, "/c/blob", b"data");
+            put.headers_mut()
+                .insert("x-ms-blob-type", HeaderValue::from_static("BlockBlob"));
+            let copy_source = HeaderValue::from_static("https://acct.blob.core.windows.net/c/src");
+            let mut copy = request(HttpMethod::PUT, "/c/blob");
+            copy.headers_mut()
+                .insert("x-ms-copy-source", copy_source.clone());
+            let mut block_from_url =
+                request(HttpMethod::PUT, "/c/blob?comp=block&blockid=Yg%3D%3D");
+            block_from_url
+                .headers_mut()
+                .insert("x-ms-copy-source", copy_source);
+
+            for (index, mutation) in [
+                put,
+                copy,
+                request(HttpMethod::PUT, "/c/blob?comp=metadata"),
+                request(HttpMethod::PUT, "/c/blob?comp=properties"),
+                request(HttpMethod::DELETE, "/c/blob"),
+                body_request(
+                    HttpMethod::PUT,
+                    "/c/blob?comp=block&blockid=YQ%3D%3D",
+                    b"block",
+                ),
+                block_from_url,
+                body_request(HttpMethod::PUT, "/c/blob?comp=blocklist", b"<BlockList/>"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let response = adapter
+                    .handle(authenticated(mutation, "client"), context())
+                    .await
+                    .response;
+                assert_eq!(
+                    response.status(),
+                    if dispatched {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    "mutation {index}",
+                );
+                assert_eq!(
+                    response.headers().get("x-talon-commit-state"),
+                    dispatched.then_some(&HeaderValue::from_static("indeterminate")),
+                    "mutation {index}",
+                );
+                let requests = http.0.lock().unwrap();
+                assert_eq!(requests.len(), if dispatched { index + 1 } else { 0 });
+                if dispatched {
+                    assert!(requests[index]
+                        .header("authorization")
+                        .unwrap()
+                        .starts_with("SharedKey acct:"));
+                }
+            }
+            assert!(cache.invalidated.lock().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn copy_metadata_properties_and_delete_dispatch_canonical_operations() {
         let cache = Arc::new(TrackingCache::default());
@@ -2685,10 +2842,10 @@ mod tests {
             _: &[(String, String)],
             mut body: HttpRequestBody,
             _: u64,
-        ) -> Result<HttpResponse, String> {
+        ) -> Result<HttpResponse, HttpMutationError> {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk?);
+                bytes.extend_from_slice(&chunk.map_err(HttpMutationError::Unconfirmed)?);
             }
             self.calls.lock().unwrap().push((query.into(), bytes));
             let status = if query == "comp=blocklist" {
@@ -2850,6 +3007,14 @@ impl GatewayAdapter for AzureBlobAdapter {
         ProviderProtocol::Azure
     }
 
+    fn cache_ready(&self) -> bool {
+        self.config.default_route != GatewayRoute::CacheOnly
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_serving_workers())
+    }
+
     fn access(
         &self,
         request: &Request,
@@ -3008,7 +3173,7 @@ impl AzureBlobAdapter {
                 .put_block_body(&object, &query, &headers, Box::pin(body), len)
                 .await
         }
-        .map_err(|_| AzureRequestError::indeterminate_commit())?;
+        .map_err(AzureRequestError::mutation_failed)?;
         Ok(raw_buffered_response(
             response,
             GatewayOperation::Write,
@@ -3042,10 +3207,12 @@ impl AzureBlobAdapter {
             .origin
             .put_block_body(&object, "comp=blocklist", &headers, Box::pin(body), len)
             .await
-            .map_err(|_| AzureRequestError::indeterminate_commit())?;
+            .map_err(AzureRequestError::mutation_failed)?;
         if response.is_success() {
             self.blocks.remove(&object);
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3107,9 +3274,11 @@ impl AzureBlobAdapter {
             .origin
             .put_body(&object, &headers, Box::pin(body), len)
             .await
-            .map_err(|_| AzureRequestError::indeterminate_commit())?;
+            .map_err(AzureRequestError::mutation_failed)?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_buffered_response(
             response,
@@ -3140,9 +3309,11 @@ impl AzureBlobAdapter {
             .origin
             .copy(&destination, &source, &headers)
             .await
-            .map_err(|_| AzureRequestError::indeterminate_commit())?;
+            .map_err(AzureRequestError::mutation_failed)?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&destination);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&destination);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3171,9 +3342,11 @@ impl AzureBlobAdapter {
             .origin
             .put_subresource(&object, query, &headers)
             .await
-            .map_err(|_| AzureRequestError::indeterminate_commit())?;
+            .map_err(AzureRequestError::mutation_failed)?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3196,9 +3369,11 @@ impl AzureBlobAdapter {
             .origin
             .delete(&object, &headers)
             .await
-            .map_err(|_| AzureRequestError::indeterminate_commit())?;
+            .map_err(AzureRequestError::mutation_failed)?;
         if response.is_success() || response.status == 404 {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3267,6 +3442,11 @@ impl AzureBlobAdapter {
         headers: &HeaderMap,
         context: &GatewayRequestContext,
     ) -> Result<GatewayResponse, AzureRequestError> {
+        if !self.cache_ready() {
+            return Err(cache_error(CacheReadError::Unavailable(
+                "no serving cache workers".into(),
+            )));
+        }
         let conditions = conditional_headers(headers)?;
         let metadata = self
             .origin
@@ -3302,15 +3482,19 @@ impl AzureBlobAdapter {
                 .await;
         }
 
-        let mut cache = match self.cache.stream(AzureCacheRequest {
-            object: &object,
-            version: &version,
-            object_size: size,
-            offset,
-            len,
-            block_size: self.config.block_size,
-            chunk_size: self.config.transfer_chunk_bytes,
-        }) {
+        let mut cache = match self
+            .cache
+            .as_ref()
+            .expect("cache route has a cache client")
+            .stream(AzureCacheRequest {
+                object: &object,
+                version: &version,
+                object_size: size,
+                offset,
+                len,
+                block_size: self.config.block_size,
+                chunk_size: self.config.transfer_chunk_bytes,
+            }) {
             Ok(cache) => cache,
             Err(error) if error.fallback_eligible() && route == GatewayRoute::Cache => {
                 return self

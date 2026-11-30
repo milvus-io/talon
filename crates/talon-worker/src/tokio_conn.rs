@@ -185,6 +185,27 @@ async fn handle_request(
     request_started: Instant,
 ) -> anyhow::Result<Option<TcpStream>> {
     let response_version = header.version;
+    if !observability.is_ready() {
+        let reply = crate::data_error::encode_request_error(
+            header,
+            payload,
+            talon_transport::DataPlaneError {
+                code: DataErrorCode::Unavailable,
+                message: "worker is not ready".into(),
+            },
+        )?;
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+        talon_telemetry::outcome("error");
+        observability
+            .metrics()
+            .record_request_error(request_started.elapsed());
+        // Bytes following a rejected write header belong to its body.
+        return Ok(
+            (!matches!(header.msg_type, MsgType::Put | MsgType::AdmitCachedBlock))
+                .then_some(stream),
+        );
+    }
     let selected = match worker.for_request(header, payload).await {
         Ok(selected) => selected,
         Err(error) => {
@@ -324,22 +345,6 @@ async fn handle_request(
             h.request_id,
             DataErrorCode::InvalidRequest,
             format!("invalid namespace: {e}"),
-        );
-        err[2] = response_version;
-        talon_telemetry::outcome("error");
-        stream.write_all(&err).await?;
-        stream.flush().await?;
-        observability
-            .metrics()
-            .record_request_error(request_started.elapsed());
-        return Ok(Some(stream));
-    }
-
-    if !observability.is_ready() {
-        let mut err = data::encode_typed_error(
-            h.request_id,
-            DataErrorCode::Unavailable,
-            "worker is not ready",
         );
         err[2] = response_version;
         talon_telemetry::outcome("error");
@@ -550,22 +555,6 @@ async fn handle_cached_block_admission(
             return Ok(false);
         }
     };
-    if !observability.is_ready() {
-        let mut reply = data::encode_typed_error(
-            h.request_id,
-            DataErrorCode::Unavailable,
-            "worker is not ready",
-        );
-        reply[2] = response_version;
-        if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
-            .contains(talon_transport::Flags::ERROR)
-        {
-            talon_telemetry::outcome("error");
-        }
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
-        return Ok(false);
-    }
     if let Err(error) = worker.validate_cached_block_admission(&req) {
         let mut reply = data::encode_typed_error(
             h.request_id,
@@ -652,25 +641,6 @@ async fn handle_cached_range(
             decoded.request_id,
             DataErrorCode::InvalidRequest,
             format!("invalid namespace: {error}"),
-        );
-        reply[2] = response_version;
-        if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
-            .contains(talon_transport::Flags::ERROR)
-        {
-            talon_telemetry::outcome("error");
-        }
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
-        observability
-            .metrics()
-            .record_request_error(request_started.elapsed());
-        return Ok(());
-    }
-    if !observability.is_ready() {
-        let mut reply = data::encode_typed_error(
-            decoded.request_id,
-            DataErrorCode::Unavailable,
-            "worker is not ready",
         );
         reply[2] = response_version;
         if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
@@ -810,12 +780,6 @@ async fn handle_control_frame(
 
     let reply = match message {
         ControlMessage::LoadBlock { block, len } => {
-            if !observability.is_ready() {
-                ControlMessage::Ack {
-                    ok: false,
-                    detail: Some("worker is not ready".into()),
-                }
-            } else {
                 match worker.load_block(&block, len).await {
                     Ok(()) => ControlMessage::Ack { ok: true, detail: None },
                     Err(error) => ControlMessage::Ack {
@@ -823,15 +787,8 @@ async fn handle_control_frame(
                         detail: Some(error.to_string()),
                     },
                 }
-            }
         }
         ControlMessage::BatchLoad { blocks } => {
-            if !observability.is_ready() {
-                ControlMessage::Ack {
-                    ok: false,
-                    detail: Some("worker is not ready".into()),
-                }
-            } else {
                 match worker.batch_load(&blocks).await {
                     Ok(failures) => ControlMessage::BatchLoadResult { failures },
                     Err(error) => ControlMessage::Ack {
@@ -839,15 +796,8 @@ async fn handle_control_frame(
                         detail: Some(error.to_string()),
                     },
                 }
-            }
         }
         ControlMessage::StatObject { object } => {
-            if !observability.is_ready() {
-                talon_transport::ControlMessage::ControlFailure {
-                    code: talon_transport::DataErrorCode::Unavailable,
-                    message: "worker is not ready".into(),
-                }
-            } else {
                 match worker.stat_object(&object).await {
                     Ok(stat) => ControlMessage::ObjectStat {
                         size: stat.len,
@@ -858,15 +808,8 @@ async fn handle_control_frame(
                         message: error.to_string(),
                     },
                 }
-            }
         }
         ControlMessage::ListObjects { prefix } => {
-            if !observability.is_ready() {
-                talon_transport::ControlMessage::ControlFailure {
-                    code: talon_transport::DataErrorCode::Unavailable,
-                    message: "worker is not ready".into(),
-                }
-            } else {
                 match worker.list_objects(&prefix).await {
                     Ok(entries) => ControlMessage::ObjectList {
                         entries: entries
@@ -879,7 +822,6 @@ async fn handle_control_frame(
                         message: error.to_string(),
                     },
                 }
-            }
         }
         other => ControlMessage::Ack {
             ok: false,
@@ -944,14 +886,6 @@ async fn handle_put(
             return Ok(());
         }
     };
-    if !observability.is_ready() {
-        let mut err = data::encode_error(h.request_id, "worker is not ready");
-        err[2] = response_version;
-        talon_telemetry::outcome("error");
-        stream.write_all(&err).await?;
-        stream.flush().await?;
-        return Ok(());
-    }
     let write_result = if req.body_len <= worker.max_inline_write_bytes() {
         let body_len = usize::try_from(req.body_len)
             .map_err(|_| anyhow::anyhow!("PUT body length is not representable"))?;
@@ -1037,14 +971,6 @@ async fn handle_delete(
             return Ok(());
         }
     };
-    if !observability.is_ready() {
-        let mut err = data::encode_error(h.request_id, "worker is not ready");
-        err[2] = response_version;
-        talon_telemetry::outcome("error");
-        stream.write_all(&err).await?;
-        stream.flush().await?;
-        return Ok(());
-    }
     match worker.delete_object(&req.object).await {
         Ok(()) => {
             let mut hdr = data::response_header_ok(h.request_id, 0);

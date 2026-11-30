@@ -34,7 +34,8 @@ use talon_core::{
 };
 
 use crate::http::{
-    HttpClient, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse, Method,
+    HttpClient, HttpMutationError, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse,
+    Method,
 };
 
 /// Percent-encode a query value. `/` is escaped: a listing prefix contains
@@ -403,7 +404,7 @@ impl AzureBackend {
 
     /// Apply the configured bearer token or Shared Key signature. SAS travels
     /// in the URL query, and anonymous requests need no authorization headers.
-    fn authorized(&self, mut req: HttpRequest) -> HttpRequest {
+    fn authorized(&self, mut req: HttpRequest) -> std::result::Result<HttpRequest, String> {
         match &self.credentials {
             Some(AzureCredentials::Bearer(bearer)) => {
                 // Azure AD auth: the always-stamped `x-ms-version` satisfies
@@ -416,17 +417,14 @@ impl AzureBackend {
             Some(AzureCredentials::SharedKey(key)) => {
                 let date = crate::azure_sharedkey::rfc1123_date(std::time::SystemTime::now());
                 req.headers.push(("x-ms-date".to_string(), date));
-                // A misconfigured key surfaces as an auth failure at the server;
-                // we still send the request rather than panic.
-                if let Ok(auth) =
-                    crate::azure_sharedkey::authorization_header(&req, &self.config.account, key)
-                {
-                    req.headers.push(("Authorization".to_string(), auth));
-                }
+                let authorization =
+                    crate::azure_sharedkey::authorization_header(&req, &self.config.account, key)?;
+                req.headers
+                    .push(("Authorization".to_string(), authorization));
             }
             Some(AzureCredentials::Sas(_) | AzureCredentials::BrokerSas(_)) | None => {}
         }
-        req
+        Ok(req)
     }
 
     /// Build the ranged GET request (exposed for testing).
@@ -479,7 +477,7 @@ impl AzureBackend {
         self.prepare_authentication().await?;
         let mut request = self.build_head(obj);
         request.headers.extend_from_slice(conditions);
-        self.http.execute(self.authorized(request)).await
+        self.http.execute(self.authorized(request)?).await
     }
 
     /// Execute a whole or ranged GET without buffering its response body.
@@ -496,7 +494,7 @@ impl AzureBackend {
         }
         headers.extend_from_slice(conditions);
         let request = HttpRequest::new(Method::Get, self.blob_url(obj), headers);
-        self.http.execute_stream(self.authorized(request)).await
+        self.http.execute_stream(self.authorized(request)?).await
     }
 
     fn sas_object_request(
@@ -616,7 +614,7 @@ impl AzureBackend {
         let mut headers = self.common_headers();
         headers.extend_from_slice(conditions);
         let request = HttpRequest::new(Method::Get, url, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http.execute(self.authorized(request)?).await
     }
 
     /// Stream one fixed-length Put Blob request without replaying its body.
@@ -626,12 +624,19 @@ impl AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = self.build_streamed_put(obj, len);
         Self::extend_mutation_headers(&mut request, headers);
         self.http
-            .execute_body(self.authorized(request), body, len)
+            .execute_mutation_body(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+                body,
+                len,
+            )
             .await
     }
 
@@ -643,8 +648,10 @@ impl AzureBackend {
         headers: &[(String, String)],
         body: HttpRequestBody,
         len: u64,
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(obj, query),
@@ -655,7 +662,12 @@ impl AzureBackend {
             .push(("content-length".into(), len.to_string()));
         Self::extend_mutation_headers(&mut request, headers);
         self.http
-            .execute_body(self.authorized(request), body, len)
+            .execute_mutation_body(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+                body,
+                len,
+            )
             .await
     }
 
@@ -666,8 +678,10 @@ impl AzureBackend {
         source: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(destination, query),
@@ -678,7 +692,12 @@ impl AzureBackend {
             .headers
             .push(("x-ms-copy-source".into(), self.blob_url(source)));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute a queried buffered GET such as Get Block List.
@@ -695,7 +714,7 @@ impl AzureBackend {
             self.common_headers(),
         );
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http.execute(self.authorized(request)?).await
     }
 
     /// Execute one bodyless Azure Blob PUT subresource operation.
@@ -704,8 +723,10 @@ impl AzureBackend {
         obj: &ObjectId,
         query: &str,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url_with_query(obj, query),
@@ -713,7 +734,12 @@ impl AzureBackend {
         );
         request.headers.push(("content-length".into(), "0".into()));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute same-account Copy Blob with a source URL built from origin configuration.
@@ -722,8 +748,10 @@ impl AzureBackend {
         destination: &ObjectId,
         source: &ObjectId,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = HttpRequest::new(
             Method::Put,
             self.blob_url(destination),
@@ -734,7 +762,12 @@ impl AzureBackend {
             .headers
             .push(("x-ms-copy-source".into(), self.blob_url(source)));
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Execute a conditional raw Delete Blob request.
@@ -742,11 +775,18 @@ impl AzureBackend {
         &self,
         obj: &ObjectId,
         headers: &[(String, String)],
-    ) -> std::result::Result<HttpResponse, String> {
-        self.prepare_authentication().await?;
+    ) -> std::result::Result<HttpResponse, HttpMutationError> {
+        self.prepare_authentication()
+            .await
+            .map_err(HttpMutationError::BeforeDispatch)?;
         let mut request = self.build_delete(obj);
         Self::extend_mutation_headers(&mut request, headers);
-        self.http.execute(self.authorized(request)).await
+        self.http
+            .execute_mutation(
+                self.authorized(request)
+                    .map_err(HttpMutationError::BeforeDispatch)?,
+            )
+            .await
     }
 
     /// Build the whole-blob PUT request (exposed for testing).
@@ -818,7 +858,10 @@ impl BackendStore for AzureBackend {
             .map_err(Error::Backend)?;
         let resp = self
             .http
-            .execute(self.authorized(self.build_get_if_match(obj, offset, len, if_match)))
+            .execute(
+                self.authorized(self.build_get_if_match(obj, offset, len, if_match))
+                    .map_err(Error::Backend)?,
+            )
             .await
             .map_err(Error::Backend)?;
         match resp.status {
@@ -866,7 +909,7 @@ impl BackendStore for AzureBackend {
         let req = HttpRequest::new(Method::Get, url, self.common_headers());
         let resp = self
             .http
-            .execute(self.authorized(req))
+            .execute(self.authorized(req).map_err(Error::Backend)?)
             .await
             .map_err(Error::Backend)?;
         if resp.status == 404 {
@@ -889,7 +932,10 @@ impl BackendStore for AzureBackend {
             .map_err(Error::Backend)?;
         let resp = self
             .http
-            .execute(self.authorized(self.build_head(obj)))
+            .execute(
+                self.authorized(self.build_head(obj))
+                    .map_err(Error::Backend)?,
+            )
             .await
             .map_err(Error::Backend)?;
         if resp.status == 404 {
@@ -934,7 +980,10 @@ impl BackendStore for AzureBackend {
             .map_err(Error::Backend)?;
         let resp = self
             .http
-            .execute(self.authorized(self.build_put(obj, body, if_match)))
+            .execute(
+                self.authorized(self.build_put(obj, body, if_match))
+                    .map_err(Error::Backend)?,
+            )
             .await
             .map_err(Error::Backend)?;
         if resp.status == 412 {
@@ -967,7 +1016,9 @@ impl BackendStore for AzureBackend {
         self.prepare_authentication()
             .await
             .map_err(Error::Backend)?;
-        let request = self.authorized(self.build_streamed_put(obj, len));
+        let request = self
+            .authorized(self.build_streamed_put(obj, len))
+            .map_err(Error::Backend)?;
         let resp = self
             .http
             .execute_file(request, path, len)
@@ -996,7 +1047,10 @@ impl BackendStore for AzureBackend {
             .map_err(Error::Backend)?;
         let resp = self
             .http
-            .execute(self.authorized(self.build_delete(obj)))
+            .execute(
+                self.authorized(self.build_delete(obj))
+                    .map_err(Error::Backend)?,
+            )
             .await
             .map_err(Error::Backend)?;
         if resp.is_success() || resp.status == 404 {
@@ -1225,6 +1279,22 @@ mod tests {
         let req = http.last.lock().unwrap().clone().unwrap();
         assert_eq!(req.header("x-ms-range"), Some("bytes=8-15"));
         assert_eq!(req.header("x-ms-version"), Some("2021-12-02"));
+    }
+
+    #[tokio::test]
+    async fn invalid_shared_key_fails_before_http_execution() {
+        let http = MockHttp::new(HttpResponse {
+            status: 206,
+            headers: vec![],
+            body: bytes::Bytes::new(),
+        });
+        let backend =
+            AzureBackend::with_shared_key(AzureConfig::new("acct"), "invalid!", http.clone());
+        assert!(matches!(
+            backend.fetch_range(&obj(), 0, 1).await,
+            Err(Error::Backend(_))
+        ));
+        assert!(http.last.lock().unwrap().is_none());
     }
 
     #[tokio::test]

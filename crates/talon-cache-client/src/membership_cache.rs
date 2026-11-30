@@ -153,6 +153,14 @@ impl MembershipCache {
 }
 
 impl MembershipSnapshot {
+    pub(crate) fn has_serving_workers(&self) -> bool {
+        self.placement.workers().iter().any(|worker| {
+            self.instances
+                .get(&worker.id.0)
+                .is_some_and(|(_, client)| !client.addr().is_empty())
+        })
+    }
+
     /// Rank logical candidates before resolving their published availability.
     pub(crate) fn candidates<'a>(
         &'a self,
