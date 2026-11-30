@@ -100,7 +100,8 @@ impl NamespaceRuntimes {
         Ok(())
     }
     pub(super) fn publish_settings(&self, config: talon_core::dynamic_config::WorkerDynamicConfig) {
-        let workers = self.workers.write().unwrap();
+        // Keep runtime insertion and its initial gauge refresh outside this update.
+        let workers = self.workers.read().unwrap();
         self.background_budget.update(&config);
         self.dynamic_settings.store(Some(Arc::new(config)));
         for runtime in workers.values() {
