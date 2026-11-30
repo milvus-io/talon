@@ -1,6 +1,9 @@
 //! File-cache residency state and codec; the shared journal owns ordering and I/O.
-use super::rows::{Geometry, Slab, StoreKind};
-use super::DiskId;
+use super::{
+    codec,
+    rows::{BlockRows, Geometry, StoreKind},
+    snapshot, DiskId,
+};
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::{
     index::{Directory, StoredBlock, StoredMeta},
@@ -67,6 +70,7 @@ pub(super) struct Store {
 pub(super) struct State {
     pub(super) stores: BTreeMap<String, Store>,
     pub(super) live: LiveModel,
+    snapshot_restore: Option<SnapshotRestore>,
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +80,7 @@ pub(super) struct LiveModel {
 }
 
 impl LiveModel {
+    #[cfg(test)]
     pub(super) fn index(&self, page_size: u32) -> crate::BlockIndex {
         self.directory.write().unwrap().attach(page_size);
         crate::BlockIndex::from_catalog(self.directory.clone())
@@ -270,6 +275,8 @@ pub(super) fn valid_store(path: &str) -> bool {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum SnapshotRecord {
+    #[serde(skip)]
+    Binary(snapshot::Record),
     WholeStore {
         path: String,
         page_size: u32,
@@ -291,96 +298,172 @@ pub(super) enum SnapshotRecord {
     },
 }
 
-enum Frozen {
-    Store(String, u32),
-    Slab(Slab),
-    Pending(u64, Intent),
+#[derive(Default)]
+struct SnapshotRestore {
+    blocks: u64,
+    pending: u64,
+    previous: Option<(u32, StoreKind)>,
+    last_transaction: u64,
 }
 
-/// Freeze references to slabs. Subsequent writes clone touched slabs, and
-/// shared multipage arrays clone only when their row changes.
-pub(super) struct Snapshot {
-    records: std::vec::IntoIter<Frozen>,
-    slab: Option<FrozenSlab>,
-}
-
-struct FrozenSlab {
-    rows: Slab,
-    slot: usize,
-    after: Option<u32>,
-}
-
-// A page mapping needs at most 35 JSON bytes (u32 index and u64 allocation).
-// Bound encoding independently of block geometry, without cloning the full map.
-const SNAPSHOT_PAGES: usize = 1024;
-
-impl Iterator for Snapshot {
-    type Item = io::Result<Bytes>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let record = loop {
-            if let Some(slab) = &mut self.slab {
-                while let Some(row) = slab.rows.get(slab.slot) {
-                    if let Some(row) = row.as_ref().filter(|row| row.geometry.disk_id.is_some()) {
-                        let pages: PageMap<_> = row
-                            .geometry
-                            .pages_after(slab.after)
-                            .take(SNAPSHOT_PAGES)
-                            .collect();
-                        if let Some((&last, _)) = pages.last_key_value() {
-                            let continuation = slab.after.replace(last).is_some();
-                            let record = SnapshotRecord::Block {
-                                store: row.geometry.kind().unwrap().path().into(),
-                                block: Block {
-                                    id: row.id.clone(),
-                                    disk_id: row.geometry.disk_id,
-                                    len: row.geometry.len(),
-                                    pages,
-                                },
-                                continuation,
-                            };
-                            return Some(
-                                serde_json::to_vec(&record)
-                                    .map(Bytes::from)
-                                    .map_err(io::Error::other),
-                            );
-                        }
-                    }
-                    slab.slot += 1;
-                    slab.after = None;
-                }
-                self.slab = None;
-            }
-            match self.records.next()? {
-                Frozen::Store(path, 0) => break SnapshotRecord::WholeStore { path, page_size: 0 },
-                Frozen::Store(path, page_size) => {
-                    break SnapshotRecord::PagedStore { path, page_size }
-                }
-                Frozen::Slab(rows) => {
-                    self.slab = Some(FrozenSlab {
-                        rows,
-                        slot: 0,
-                        after: None,
-                    });
-                }
-                Frozen::Pending(transaction, intent) => {
-                    break SnapshotRecord::Pending {
-                        transaction,
-                        intent,
-                    }
-                }
-            }
-        };
-        Some(
-            serde_json::to_vec(&record)
-                .map(Bytes::from)
-                .map_err(io::Error::other),
-        )
-    }
-}
-
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+pub(super) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn restore_block(
+    rows: &mut BlockRows,
+    store: (StoreKind, u32),
+    id: BlockKey,
+    extent: (Option<DiskId>, u64),
+    continuation: bool,
+    mut pages: impl Iterator<Item = (u32, u64)>,
+) -> io::Result<u32> {
+    let (kind, page_size) = store;
+    let (disk_id, len) = extent;
+    let (first, bytes) = pages
+        .next()
+        .ok_or_else(|| invalid("empty snapshot block"))?;
+    if disk_id.and_then(|id| DiskId::from_raw(id.raw())).is_none()
+        || len > u64::from(id.view().block_size)
+        || (page_size == 0 && continuation)
+    {
+        return Err(invalid("invalid snapshot block"));
+    }
+    let handle = rows.handle(&id);
+    let geometry = handle.and_then(|handle| rows.geometry_mut(handle, kind));
+    if continuation {
+        let previous = geometry.ok_or_else(|| invalid("snapshot continuation without block"))?;
+        if previous.len() != len || previous.disk_id != disk_id || previous.last_page() >= first {
+            return Err(invalid("invalid/duplicate snapshot page chunk"));
+        }
+        for (page, bytes) in std::iter::once((first, bytes)).chain(pages) {
+            previous.put(len, page, bytes, None);
+        }
+        return Ok(handle.unwrap());
+    }
+    if geometry.is_some() {
+        return Err(invalid("duplicate snapshot block"));
+    }
+    let mut geometry = Geometry::new(kind, disk_id, len, first, bytes);
+    for (page, bytes) in pages {
+        geometry.put(len, page, bytes, None);
+    }
+    let handle = handle.unwrap_or_else(|| rows.get_or_insert(id));
+    rows.put(handle, geometry);
+    Ok(handle)
+}
+
+impl State {
+    fn restore_binary(&mut self, record: snapshot::Record) -> io::Result<()> {
+        match record {
+            snapshot::Record::Header(header) => {
+                if self.snapshot_restore.is_some() || !self.stores.is_empty() {
+                    return Err(invalid("catalog snapshot header order"));
+                }
+                if header.whole {
+                    self.stores.insert("whole".into(), Store { page_size: 0 });
+                }
+                if header.page_size != 0 {
+                    self.stores.insert(
+                        "paged".into(),
+                        Store {
+                            page_size: header.page_size,
+                        },
+                    );
+                }
+                if self.stores.is_empty() && (header.blocks != 0 || header.pending != 0) {
+                    return Err(invalid("catalog snapshot entries without a store"));
+                }
+                // The header is untrusted until all frames have been read. Limit
+                // speculative allocation; larger directories grow from actual rows.
+                self.live
+                    .directory
+                    .write()
+                    .unwrap()
+                    .rows
+                    .reserve(header.blocks.min(1 << 20) as usize);
+                self.snapshot_restore = Some(SnapshotRestore {
+                    blocks: header.blocks,
+                    pending: header.pending,
+                    ..SnapshotRestore::default()
+                });
+                Ok(())
+            }
+            snapshot::Record::Rows(batch) => {
+                let restore = self
+                    .snapshot_restore
+                    .as_mut()
+                    .ok_or_else(|| invalid("missing catalog snapshot header"))?;
+                if restore.last_transaction != 0 {
+                    return Err(invalid("catalog snapshot rows after pending intents"));
+                }
+                let mut directory = self.live.directory.write().unwrap();
+                let rows = &mut directory.rows;
+                for row in batch {
+                    let page_size = self
+                        .stores
+                        .get(row.kind.path())
+                        .ok_or_else(|| invalid("unknown snapshot store"))?
+                        .page_size;
+                    if row.continuation {
+                        if !restore.previous.is_some_and(|(handle, kind)| {
+                            kind == row.kind
+                                && rows
+                                    .at(handle as usize - 1)
+                                    .is_some_and(|previous| previous.id == row.id)
+                        }) {
+                            return Err(invalid("catalog snapshot continuation order"));
+                        }
+                    } else {
+                        restore.blocks = restore
+                            .blocks
+                            .checked_sub(1)
+                            .ok_or_else(|| invalid("catalog snapshot block count"))?;
+                    }
+                    if if page_size == 0 {
+                        row.pages.len() != 1 || row.pages[0].0 != 0
+                    } else {
+                        row.pages.last().unwrap().0 >= row.id.view().page_count(page_size)
+                    } {
+                        return Err(invalid("invalid snapshot block page geometry"));
+                    }
+                    let kind = row.kind;
+                    let handle = restore_block(
+                        rows,
+                        (kind, page_size),
+                        row.id,
+                        (Some(row.disk_id), row.len),
+                        row.continuation,
+                        row.pages.into_iter(),
+                    )?;
+                    restore.previous = Some((handle, kind));
+                }
+                Ok(())
+            }
+            snapshot::Record::Pending(transaction, intent) => {
+                let restore = self
+                    .snapshot_restore
+                    .as_mut()
+                    .ok_or_else(|| invalid("missing catalog snapshot header"))?;
+                if restore.blocks != 0
+                    || restore.pending == 0
+                    || transaction <= restore.last_transaction
+                {
+                    return Err(invalid("catalog snapshot pending order or count"));
+                }
+                restore.pending -= 1;
+                restore.last_transaction = transaction;
+                self.restore_pending(transaction, intent)
+            }
+        }
+    }
+
+    fn restore_pending(&mut self, transaction: u64, intent: Intent) -> io::Result<()> {
+        if intent.disk_id.is_none() {
+            return Err(invalid("missing pending disk ID"));
+        }
+        self.apply(transaction, Record::Begin { intent })
+    }
 }
 
 impl Machine for State {
@@ -388,33 +471,22 @@ impl Machine for State {
 
     type Record = Record;
     type SnapshotRecord = SnapshotRecord;
-    type Snapshot = Snapshot;
+    type Snapshot = snapshot::Snapshot;
 
     fn encoded_len(record: &Record) -> io::Result<usize> {
-        struct Counter(usize);
-        impl io::Write for Counter {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| invalid("catalog record size overflow"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut counter = Counter(0);
-        serde_json::to_writer(&mut counter, record).map_err(invalid)?;
-        Ok(counter.0)
+        Ok(record.binary_len())
     }
 
     fn encode(record: &Record) -> io::Result<Bytes> {
-        serde_json::to_vec(record).map(Bytes::from).map_err(invalid)
+        Ok(record.encode_binary())
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Record> {
-        serde_json::from_slice(bytes).map_err(invalid)
+        if codec::legacy(bytes) {
+            serde_json::from_slice(bytes).map_err(invalid)
+        } else {
+            Record::decode_binary(bytes)
+        }
     }
 
     fn apply(&mut self, lsn: u64, record: Record) -> io::Result<()> {
@@ -422,36 +494,27 @@ impl Machine for State {
             .map_err(|e| invalid(e.to_string()))
     }
 
-    fn snapshot(&self) -> io::Result<Snapshot> {
-        let pending = self.live.pending.read().unwrap();
-        let directory = self.live.directory.read().unwrap();
-        let mut records: Vec<_> = self
-            .stores
-            .iter()
-            .map(|(path, store)| Frozen::Store(path.clone(), store.page_size))
-            .collect();
-        records.extend(directory.rows.slabs().map(Frozen::Slab));
-        let overlap: Slab = directory.rows.overlap().map(Some).collect();
-        if !overlap.is_empty() {
-            records.push(Frozen::Slab(overlap));
-        }
-        records.extend(
-            pending
-                .iter()
-                .map(|(id, intent)| Frozen::Pending(*id, intent.clone())),
-        );
-        Ok(Snapshot {
-            records: records.into_iter(),
-            slab: None,
-        })
+    fn snapshot(&self) -> io::Result<Self::Snapshot> {
+        Ok(snapshot::Snapshot::new(self))
     }
 
     fn decode_snapshot(bytes: &[u8]) -> io::Result<SnapshotRecord> {
-        serde_json::from_slice(bytes).map_err(invalid)
+        if codec::legacy(bytes) {
+            serde_json::from_slice(bytes).map_err(invalid)
+        } else {
+            snapshot::decode(bytes).map(SnapshotRecord::Binary)
+        }
     }
 
     fn restore(&mut self, record: SnapshotRecord) -> io::Result<()> {
+        if let SnapshotRecord::Binary(record) = record {
+            return self.restore_binary(record);
+        }
+        if self.snapshot_restore.is_some() {
+            return Err(invalid("mixed catalog snapshot formats"));
+        }
         match record {
+            SnapshotRecord::Binary(_) => unreachable!(),
             SnapshotRecord::WholeStore { path, page_size } => {
                 if self.stores.contains_key(&path) {
                     return Err(invalid("duplicate snapshot store"));
@@ -469,73 +532,50 @@ impl Machine for State {
                 block,
                 continuation,
             } => {
-                let store = self
+                let page_size = self
                     .stores
                     .get(&path)
-                    .ok_or_else(|| invalid("unknown snapshot store"))?;
-                if block.disk_id.is_none()
-                    || block.len > u64::from(block.id.view().block_size)
-                    || block.pages.is_empty()
-                    || if store.page_size == 0 {
-                        continuation || block.pages.len() != 1 || !block.pages.contains_key(&0)
+                    .ok_or_else(|| invalid("unknown snapshot store"))?
+                    .page_size;
+                if block.pages.is_empty()
+                    || if page_size == 0 {
+                        block.pages.len() != 1 || !block.pages.contains_key(&0)
                     } else {
                         block
                             .pages
                             .keys()
-                            .any(|page| *page >= block.id.view().page_count(store.page_size))
+                            .any(|page| *page >= block.id.view().page_count(page_size))
                     }
                 {
-                    return Err(invalid("invalid snapshot block"));
+                    return Err(invalid("invalid snapshot block page geometry"));
                 }
                 let kind = StoreKind::from_path(&path).expect("registered store");
                 let mut directory = self.live.directory.write().unwrap();
-                let rows = &mut directory.rows;
-                if continuation {
-                    let previous = rows
-                        .handle(&block.id)
-                        .and_then(|handle| rows.geometry_mut(handle, kind))
-                        .ok_or_else(|| invalid("snapshot continuation without block"))?;
-                    if previous.len() != block.len
-                        || previous.disk_id != block.disk_id
-                        || previous.last_page() >= *block.pages.first_key_value().unwrap().0
-                    {
-                        return Err(invalid("invalid/duplicate snapshot page chunk"));
-                    }
-                    for (page, bytes) in block.pages {
-                        previous.put(block.len, page, bytes, None);
-                    }
-                } else {
-                    if rows
-                        .handle(&block.id)
-                        .and_then(|handle| rows.geometry(handle, kind))
-                        .is_some()
-                    {
-                        return Err(invalid("duplicate snapshot block"));
-                    }
-                    let mut pages = block.pages.into_iter();
-                    let (first, bytes) = pages.next().unwrap();
-                    let mut geometry = Geometry::new(kind, block.disk_id, block.len, first, bytes);
-                    for (page, bytes) in pages {
-                        geometry.put(block.len, page, bytes, None);
-                    }
-                    let handle = rows.get_or_insert(block.id);
-                    rows.put(handle, geometry);
-                }
-                Ok(())
+                restore_block(
+                    &mut directory.rows,
+                    (kind, page_size),
+                    block.id,
+                    (block.disk_id, block.len),
+                    continuation,
+                    block.pages.into_iter(),
+                )
+                .map(|_| ())
             }
             SnapshotRecord::Pending {
                 transaction,
                 intent,
-            } => {
-                if transaction == 0 || self.live.pending.read().unwrap().contains_key(&transaction)
-                {
-                    return Err(invalid("invalid/duplicate snapshot transaction"));
-                }
-                if intent.disk_id.is_none() {
-                    return Err(invalid("missing pending disk ID"));
-                }
-                self.apply(transaction, Record::Begin { intent })
-            }
+            } => self.restore_pending(transaction, intent),
         }
+    }
+
+    fn finish_snapshot_restore(&mut self) -> io::Result<()> {
+        if self
+            .snapshot_restore
+            .take()
+            .is_some_and(|restore| restore.blocks != 0 || restore.pending != 0)
+        {
+            return Err(invalid("catalog snapshot record count mismatch"));
+        }
+        Ok(())
     }
 }

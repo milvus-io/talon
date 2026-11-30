@@ -111,7 +111,7 @@ fn runtime_with_tracking(
         store,
         paged.then(|| PagedBlockStore::open(root.join("paged"), 1024).unwrap()),
         small,
-        index,
+        RuntimeIndex::Existing(index),
         Arc::new(InFlightLoads::new()),
         backend.clone(),
         1 << 20,

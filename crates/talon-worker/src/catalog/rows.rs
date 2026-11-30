@@ -523,6 +523,49 @@ impl Geometry {
             }))
     }
 
+    /// Publish state and sum allocation without looking up each page by index.
+    pub(crate) fn publish_recovered(&mut self, track_ages: bool) -> u128 {
+        fn publish_pages(pages: &mut Arc<SharedPages>, track_ages: bool) -> u128 {
+            if track_ages {
+                Arc::make_mut(pages).enable_ages();
+            }
+            pages
+                .states
+                .iter()
+                .enumerate()
+                .map(|(index, state)| {
+                    state.publish();
+                    u128::from(pages.rows.at(index).1)
+                })
+                .sum()
+        }
+        match &mut self.pages {
+            Pages::Empty => 0,
+            Pages::Whole { sectors, state, .. } => {
+                state.publish();
+                u128::from(*sectors) * u128::from(SECTOR)
+            }
+            Pages::WholeWide(pair) => {
+                pair.2.publish();
+                u128::from(pair.1)
+            }
+            Pages::Inline { page, state, .. } => {
+                state.publish();
+                u128::from(page.unpack().1)
+            }
+            Pages::Multiple(pages) => publish_pages(pages, track_ages),
+            Pages::Chunked(pages) => {
+                let pages = Arc::make_mut(pages);
+                pages.track_ages |= track_ages;
+                pages
+                    .chunks
+                    .values_mut()
+                    .map(|chunk| publish_pages(chunk, track_ages))
+                    .sum()
+            }
+        }
+    }
+
     pub(crate) fn enable_page_ages(&mut self) {
         match &mut self.pages {
             Pages::Multiple(pages) if pages.ages.is_empty() => Arc::make_mut(pages).enable_ages(),
@@ -925,7 +968,7 @@ impl BlockRows {
     }
 
     pub fn slabs(&self) -> impl Iterator<Item = Slab> + '_ {
-        self.slabs.iter().cloned()
+        self.occupied.keys().map(|&slab| self.slabs[slab].clone())
     }
 
     pub fn overlap(&self) -> impl Iterator<Item = BlockRow> + '_ {

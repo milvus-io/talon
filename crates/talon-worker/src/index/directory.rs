@@ -1,9 +1,9 @@
 use super::DirectoryEntry;
 use crate::block_key::{BlockIdentity, BlockKey};
-use crate::catalog::{BlockRow, BlockRows, Geometry, Operation, StoreKind};
+use crate::catalog::{BlockRow, BlockRows, DiskId, Geometry, Operation, StoreKind};
 use crate::eviction::{access_millis, compact::CompactPolicy, UnitKind};
-use crate::page_lifecycle::{PageAge, PageWork};
-use std::collections::BTreeMap;
+use crate::page_lifecycle::{PageAge, PageWork, SHARDS};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
@@ -31,6 +31,13 @@ pub(crate) struct Directory {
     blocks: u64,
     pages: u64,
     bytes: u128,
+}
+
+pub(crate) type PagedAccessRecovery = [HashMap<DiskId, RecoveredPagedBlock>; SHARDS];
+
+pub(crate) struct RecoveredPagedBlock {
+    pub(crate) slot: usize,
+    pub(crate) pages: u64,
 }
 
 impl Directory {
@@ -269,6 +276,9 @@ impl Directory {
     }
 
     pub(super) fn reset_catalog_policy(&mut self) {
+        if !self.catalog_policy && self.inline_ages.is_none() {
+            return;
+        }
         self.catalog_policy = false;
         self.inline_ages = None;
         self.rows.for_each_paged_mut(Geometry::reset_page_states);
@@ -279,6 +289,63 @@ impl Directory {
         }
     }
 
+    pub(super) fn attach_runtime(
+        &mut self,
+        page_size: u32,
+    ) -> std::io::Result<PagedAccessRecovery> {
+        assert!(self.page_size.is_none(), "catalog is already attached");
+        self.rows.restore_shadows();
+        self.page_size = Some(page_size);
+        self.reset_clocks(true);
+        self.revisions = CatalogRevisions::Compact(vec![0; self.slot_count()]);
+        self.catalog_policy = true;
+        if page_size != 0 {
+            self.inline_ages = Some((0..self.slot_count()).map(|_| PageAge::unknown()).collect());
+            self.page_work.enable_tracking();
+        }
+        let clock = access_millis().max(1);
+        let mut shards: PagedAccessRecovery = std::array::from_fn(|_| HashMap::new());
+        let mut units = 0;
+        let mut last_revision = None;
+        for slot in 0..self.slot_count() {
+            let handle = slot as u32 + 1;
+            let Some(kind) = self
+                .rows
+                .at(slot)
+                .and_then(|row| self.visible(handle, row)?.kind())
+            else {
+                continue;
+            };
+            let geometry = self.rows.geometry_mut(handle, kind).unwrap();
+            let paged = kind == StoreKind::Paged;
+            let count = geometry.page_count() as u64;
+            if paged {
+                let disk_id = geometry.disk_id.expect("recovered paged block disk ID");
+                let old = shards[disk_id.shard()]
+                    .insert(disk_id, RecoveredPagedBlock { slot, pages: count });
+                if old.is_some() {
+                    return Err(crate::cache_reset::incompatible(
+                        "duplicate paged catalog disk ID",
+                    ));
+                }
+                self.pages += count;
+            }
+            self.bytes += geometry.publish_recovered(paged);
+            self.blocks += 1;
+            units += count;
+            let revision = self.compact.next_revision();
+            self.clock(slot).unwrap().store(clock, Relaxed);
+            self.revisions.set(slot, revision);
+            last_revision = Some(revision);
+        }
+        self.compact.replace(0, 0, self.bytes, units);
+        if let Some(revision) = last_revision {
+            self.compact.admitted_at(revision);
+        }
+        Ok(shards)
+    }
+
+    #[cfg(test)]
     pub(crate) fn attach(&mut self, page_size: u32) {
         if let Some(current) = self.page_size {
             assert_eq!(current, page_size, "shared catalog page geometry changed");

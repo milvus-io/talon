@@ -9,6 +9,7 @@ pub(crate) struct RecoveredUnit {
 }
 
 impl Lru {
+    #[cfg(test)]
     pub(crate) fn from_runtime(
         index: Arc<crate::BlockIndex>,
         units: Vec<RecoveredUnit>,

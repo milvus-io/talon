@@ -4,6 +4,7 @@ pub(crate) const MAGIC: &[u8; 8] = b"TLNJRN01";
 pub(crate) const HEADER: usize = 32;
 pub(crate) const MAX_RECORD: usize = 16 << 20;
 
+#[cfg(test)]
 pub(crate) fn encode(lsn: u64, body: &[u8]) -> io::Result<Bytes> {
     let mut bytes = Vec::new();
     encode_into(&mut bytes, lsn, body)?;
