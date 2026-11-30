@@ -16,7 +16,7 @@
 use std::io::Write;
 
 use talon_coordinator::COORDINATOR_ENV_SCHEMA;
-use talon_core::{ConfigVar, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
+use talon_core::{ConfigVar, WorkerConfig, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
 
 fn main() -> std::io::Result<()> {
     let mut out = String::new();
@@ -48,20 +48,30 @@ it has one); environment variables always apply. Secrets are read only from the 
 environment and are never written to a config file or logged.\n\n",
     );
 
-    section(&mut s, "Coordinator", COORDINATOR_ENV_SCHEMA);
-    section(&mut s, "Worker", WORKER_ENV_SCHEMA);
-    section(&mut s, "FUSE client", FUSE_ENV_SCHEMA);
+    section(&mut s, "Coordinator", COORDINATOR_ENV_SCHEMA, None);
+    let worker =
+        serde_json::to_value(WorkerConfig::default()).expect("worker default configuration");
+    section(&mut s, "Worker", WORKER_ENV_SCHEMA, Some(&worker));
+    section(&mut s, "FUSE client", FUSE_ENV_SCHEMA, None);
     s
 }
 
-fn section(s: &mut String, title: &str, schema: &[ConfigVar]) {
+fn section(
+    s: &mut String,
+    title: &str,
+    schema: &[ConfigVar],
+    defaults: Option<&serde_json::Value>,
+) {
     s.push_str(&format!("## {title}\n\n"));
     for v in schema {
         let secret = if v.secret { " 🔒" } else { "" };
         s.push_str(&format!("### `{}`{}\n\n", v.key, secret));
         s.push_str(&format!("{}\n\n", v.help));
         s.push_str(&format!("- **Environment variable:** `{}`\n", v.env));
-        match v.default {
+        let typed_default = defaults
+            .and_then(|defaults| defaults.get(v.key))
+            .and_then(format_default);
+        match v.default.or(typed_default.as_deref()) {
             Some(d) => s.push_str(&format!("- **Default:** `{d}`\n")),
             None => s.push_str("- **Default:** none\n"),
         }
@@ -77,5 +87,22 @@ fn section(s: &mut String, title: &str, schema: &[ConfigVar]) {
             s.push_str("- **Secret:** read only from the environment; never written to a config file or logged\n");
         }
         s.push('\n');
+    }
+}
+
+fn format_default(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::String(value) => Some(value.clone()),
+        Value::Array(values) => Some(
+            values
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()?
+                .join(":"),
+        ),
+        _ => None,
     }
 }

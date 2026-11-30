@@ -33,7 +33,23 @@ pub struct DynamicConfig {
     env: talon_core::WorkerConfigPatch,
     cli: talon_core::WorkerConfigPatch,
     broker_endpoint: Option<SharedBrokerEndpoint>,
+    last_good_inputs: Option<ReloadInputs>,
+    status_changed: bool,
 }
+type ContentHash = [u8; 32];
+
+struct ReloadInputs {
+    config: ContentHash,
+    policy: Option<(PathBuf, ContentHash)>,
+}
+
+fn policy_snapshot(path: &Path) -> Result<(String, ContentHash), String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read configured namespace policy: {error}"))?;
+    let hash = Sha256::digest(content.as_bytes()).into();
+    Ok((content, hash))
+}
+
 impl DynamicConfig {
     pub fn new(
         startup: talon_core::WorkerConfig,
@@ -49,7 +65,7 @@ impl DynamicConfig {
             startup: Some(startup),
             env,
             cli,
-            broker_endpoint: None,
+            ..Default::default()
         }
     }
 
@@ -66,20 +82,56 @@ impl DynamicConfig {
         let error: String = error.chars().take(256).collect();
         if self.status.last_error.as_ref() != Some(&error) {
             tracing::warn!(%error, "worker runtime configuration rejected; retaining last good settings");
+            self.status_changed = true;
         }
         self.status.enabled = true;
         self.status.last_error = Some(error);
     }
 
     pub fn apply_runtime(&mut self, text: &str, runtime: &WorkerRuntime) -> bool {
+        let config_hash: ContentHash = Sha256::digest(text.as_bytes()).into();
+        let mut policy_override = None;
+        if let Some(last) = self
+            .last_good_inputs
+            .as_ref()
+            .filter(|last| last.config == config_hash)
+        {
+            if let Some((path, previous)) = &last.policy {
+                match policy_snapshot(path) {
+                    Ok((source, hash)) if hash != *previous => {
+                        policy_override = Some((path.clone(), source, hash));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.record_error(error);
+                        return false;
+                    }
+                }
+            }
+            if policy_override.is_none() {
+                self.status_changed |= self.status.last_error.take().is_some();
+                return true;
+            }
+        }
+        let mut loaded_policy = None;
         let result = (|| -> Result<(), String> {
             let mut broker_update = None;
             let (next, views) = if let Some(startup) = &self.startup {
                 let document = talon_core::dynamic_config::WorkerConfigDocument::parse(text)?;
-                let desired = talon_core::WorkerConfig::resolve(
+                let desired = talon_core::WorkerConfig::resolve_with_policy(
                     document.patch,
                     self.env.clone(),
                     self.cli.clone(),
+                    |path| {
+                        let (source, hash) = match policy_override.take() {
+                            Some((cached_path, source, hash)) if cached_path == path => {
+                                (source, hash)
+                            }
+                            _ => policy_snapshot(path).map_err(talon_core::Error::Other)?,
+                        };
+                        loaded_policy = Some((path.to_path_buf(), hash));
+                        talon_core::ObjectNamespacePolicy::from_toml(&source)
+                    },
                 )
                 .map_err(|_| "worker configuration validation failed".to_string())?;
                 let mut desired_view = serde_json::to_value(&desired).map_err(|e| e.to_string())?;
@@ -96,14 +148,12 @@ impl DynamicConfig {
                 namespace_names.extend(document.tuning.namespaces.keys().cloned());
                 for name in namespace_names {
                     let namespace = talon_core::NamespaceId::named(&name);
-                    let desired_ns = desired
-                        .for_namespace(&namespace)
-                        .map_err(|e| e.to_string())?;
+                    let tti_hours = desired.namespace_tti_hours(&name);
                     let limits = desired.rate_limits.limits_for(&namespace);
                     next.namespaces.insert(
                         name.clone(),
                         talon_core::dynamic_config::NamespaceDynamicConfig {
-                            page_tti_hours: Some(desired_ns.page_tti_hours),
+                            page_tti_hours: Some(tti_hours),
                             rate_limits: None,
                         },
                     );
@@ -111,15 +161,14 @@ impl DynamicConfig {
                         startup.namespaces.get(&name).cloned().unwrap_or_default(),
                     )
                     .map_err(|e| e.to_string())?;
-                    own["page_tti_hours"] = desired_ns.page_tti_hours.into();
+                    own["page_tti_hours"] = tti_hours.into();
                     own["rate_limits"] = serde_json::to_value(limits).map_err(|e| e.to_string())?;
                     effective["namespaces"][&name] = own;
                     desired_view["namespaces"][&name] = serde_json::to_value(
                         desired.namespaces.get(&name).cloned().unwrap_or_default(),
                     )
                     .map_err(|e| e.to_string())?;
-                    desired_view["namespaces"][&name]["page_tti_hours"] =
-                        desired_ns.page_tti_hours.into();
+                    desired_view["namespaces"][&name]["page_tti_hours"] = tti_hours.into();
                     desired_view["namespaces"][&name]["rate_limits"] =
                         serde_json::to_value(limits).map_err(|e| e.to_string())?;
                 }
@@ -131,6 +180,11 @@ impl DynamicConfig {
                     .filter(|(key, value)| effective.get(*key) != Some(*value))
                     .map(|(key, _)| key.clone())
                     .collect();
+                if desired.namespace_policy_path == startup.namespace_policy_path
+                    && desired.namespace_policy != startup.namespace_policy
+                {
+                    pending.push("namespace_policy".into());
+                }
                 if desired.broker_origin != startup.broker_origin {
                     pending.push("broker".into());
                 }
@@ -148,9 +202,7 @@ impl DynamicConfig {
             if self.status.config.as_ref() != Some(&next) {
                 let limiter = runtime.rate_limiter();
                 let policy = next.effective_rate_limits(limiter.startup_policy());
-                if self.status.config.as_ref().map_or(true, |current| {
-                    current.effective_rate_limits(limiter.startup_policy()) != policy
-                }) {
+                if !limiter.has_policy(&policy) {
                     limiter.update(policy).map_err(|e| e.to_string())?;
                 }
                 runtime.update_dynamic_settings(next.clone());
@@ -168,10 +220,15 @@ impl DynamicConfig {
                 self.status.pending_restart_fields = pending;
             }
             self.status.enabled = true;
-            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            let hash = format!("{:x}", sha2::digest::Output::<Sha256>::from(config_hash));
             self.status.observed_hash = Some(hash.clone());
             self.status.applied_hash = (!self.status.restart_required).then_some(hash);
             self.status.last_error = None;
+            self.status_changed = true;
+            self.last_good_inputs = Some(ReloadInputs {
+                config: config_hash,
+                policy: loaded_policy,
+            });
             Ok(())
         })();
         match result {
@@ -206,7 +263,9 @@ pub async fn reload_once(
         Ok(Err(error)) => state.record_error(error.to_string()),
         Err(_) => state.record_error("configuration read timed out".into()),
     }
-    observability.set_config_reload_status(state.status());
+    if std::mem::take(&mut state.status_changed) {
+        observability.set_config_reload_status(state.status());
+    }
 }
 
 pub fn spawn_reload(

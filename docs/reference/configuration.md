@@ -719,7 +719,7 @@ Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = 
 io_uring rings for the data plane; 0 = one per core. Falls back to Tokio if io_uring is unavailable.
 
 - **Environment variable:** `TALON_WORKER_DATA_PLANE_RINGS`
-- **Default:** `0 (one ring per core)`
+- **Default:** `0`
 - **CLI flag:** `--data-plane-rings`
 
 ### `data_plane_connections_per_thread`
@@ -821,6 +821,68 @@ Positive per-attempt Broker credential exchange timeout in ms. Accepts the top-l
 - **Environment variable:** `TALON_CREDENTIAL_BROKER_TIMEOUT_MS`
 - **Default:** `3000`
 - **CLI flag:** not settable via CLI (config file or environment only)
+
+### `buckets` 🔒
+
+JSON array of explicit bucket origins. Supply any credentials through a Secret when using watched configuration.
+
+- **Environment variable:** `TALON_WORKER_BUCKETS`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
+
+### `credentials_source`
+
+Origin credential source: aksk, iam, or broker.
+
+- **Environment variable:** `TALON_ORIGIN_CREDENTIALS_SOURCE`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `gcs_access_key_id` 🔒
+
+GCS HMAC access key identifier.
+
+- **Environment variable:** `TALON_WORKER_GCS_ACCESS_KEY_ID`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
+
+### `gcs_secret_access_key` 🔒
+
+GCS HMAC secret access key.
+
+- **Environment variable:** `TALON_WORKER_GCS_SECRET_ACCESS_KEY`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
+
+### `azure_shared_key` 🔒
+
+Base64 Azure Storage Shared Key.
+
+- **Environment variable:** `TALON_WORKER_AZURE_SHARED_KEY`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
+
+### `credential_broker_url` 🔒
+
+Credential exchange URL for a legacy origin or explicit bucket.
+
+- **Environment variable:** `TALON_CREDENTIAL_BROKER_URL`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
+
+### `credential_broker_request` 🔒
+
+JSON credential exchange request for a legacy origin or explicit bucket.
+
+- **Environment variable:** `TALON_CREDENTIAL_BROKER_REQUEST`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+- **Secret:** read only from the environment; never written to a config file or logged
 
 ## FUSE client
 

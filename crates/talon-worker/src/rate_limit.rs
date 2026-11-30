@@ -175,6 +175,11 @@ impl NamespaceRateLimiter {
         Ok(())
     }
 
+    pub(crate) fn has_policy(&self, policy: &RateLimitPolicy) -> bool {
+        let current = self.replacement.load();
+        &current.as_deref().unwrap_or(self).policy == policy
+    }
+
     pub(crate) fn startup_policy(&self) -> &RateLimitPolicy {
         &self.policy
     }

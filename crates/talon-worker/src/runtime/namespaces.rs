@@ -66,54 +66,46 @@ impl NamespaceRuntimes {
         &self,
         config: &talon_core::dynamic_config::WorkerDynamicConfig,
     ) -> Result<(), String> {
-        let validate = |static_config: &WorkerConfig, hours: u64| {
-            if hours > 0 {
-                if static_config.l2_page_size_bytes == 0
-                    && static_config.small_object_threshold_bytes == 0
-                {
-                    return Err("TTI requires paged L2 or small-object storage".to_string());
-                }
-                if static_config.page_access_checkpoint_interval_minutes * 60_000
-                    > hours * 3_600_000
-                {
-                    return Err("checkpoint interval exceeds TTI".to_string());
-                }
-            }
-            Ok(())
+        let validate = |overrides: &talon_core::NamespaceCacheConfig, hours| {
+            self.config
+                .validate_namespace_tti(overrides, hours)
+                .map_err(|e| e.to_string())
         };
+        let defaults = talon_core::NamespaceCacheConfig::default();
         if let Some(hours) = config.page_tti_hours {
-            validate(&self.config, hours)?;
+            validate(&defaults, hours)?;
         }
         for rule in &config.namespace_rules {
             if let Some(hours) = rule.config.page_tti_hours {
-                validate(&self.config, hours)?;
+                validate(&defaults, hours)?;
             }
         }
-        let mut known = std::collections::BTreeSet::new();
-        known.extend(
-            self.snapshot()
-                .iter()
-                .map(|worker| worker.namespace.effective_name().to_string()),
-        );
-        for name in config
+        let workers = self.workers.read().unwrap();
+        let names: std::collections::BTreeSet<_> = config
             .namespaces
             .keys()
             .chain(self.config.namespaces.keys())
-            .chain(known.iter())
-        {
+            .map(String::as_str)
+            .chain(
+                workers
+                    .values()
+                    .map(|worker| worker.namespace.effective_name()),
+            )
+            .collect();
+        for name in names {
             if let Some(hours) = config.settings_for(name).page_tti_hours {
-                let static_config = self
-                    .config
-                    .for_namespace(&NamespaceId::named(name))
-                    .map_err(|e| e.to_string())?;
-                validate(&static_config, hours)?;
+                validate(&self.config.namespace_overrides(name), hours)?;
             }
         }
         Ok(())
     }
     pub(super) fn publish_settings(&self, config: talon_core::dynamic_config::WorkerDynamicConfig) {
+        let workers = self.workers.write().unwrap();
         self.background_budget.update(&config);
         self.dynamic_settings.store(Some(Arc::new(config)));
+        for runtime in workers.values() {
+            runtime.refresh_tti_gauge();
+        }
     }
     pub(super) fn snapshot(&self) -> Vec<Arc<WorkerRuntime>> {
         self.workers.read().unwrap().values().cloned().collect()
@@ -259,12 +251,7 @@ impl NamespaceRuntimes {
             self.l1_budget.clone(),
         ));
         let page_gc_started = Instant::now();
-        let mut gc = PageGcConfig::from(&config);
-        gc.scan_batch_size = gc.scan_batch_size.min(config.background_scan_batch_size);
-        gc.delete_batch_size = gc
-            .delete_batch_size
-            .min(config.background_delete_batch_size);
-        worker = worker.with_page_gc(gc)?;
+        worker = worker.with_page_gc(PageGcConfig::from(&config))?;
         tracing::info!(root = %root.display(),
             page_gc_ms = page_gc_started.elapsed().as_secs_f64() * 1000.0,
             "cache runtime page recovery phases");
@@ -321,11 +308,11 @@ impl NamespaceRuntimes {
                 );
                 // Publish after index recovery; background cleanup also covers
                 // newly discovered namespaces without delaying their first read.
-                registry
-                    .workers
-                    .write()
-                    .unwrap()
-                    .insert(identity, worker.clone());
+                {
+                    let mut workers = registry.workers.write().unwrap();
+                    worker.refresh_tti_gauge();
+                    workers.insert(identity, worker.clone());
+                }
                 registry.membership_changed.send_replace(());
                 Ok::<_, anyhow::Error>(worker)
             })
@@ -1430,6 +1417,106 @@ azure_account = "brokeraccount"
     }
 
     #[tokio::test]
+    async fn watched_rate_limit_overrides_have_the_same_startup_and_reload_bounds() {
+        use crate::dynamic_config::DynamicConfig;
+        use std::fmt::Write;
+        use talon_core::dynamic_config::WorkerConfigDocument;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let root = open(dir.path(), &cfg, Arc::default());
+        let mut state = DynamicConfig::new(
+            WorkerConfig::resolve(Default::default(), Default::default(), Default::default())
+                .unwrap(),
+            Default::default(),
+            Default::default(),
+        );
+        let invalid_name = "[rate_limits.overrides.\"bad/name\"]\nread_iops = { rate = 10 }";
+        let mut too_many = "[rate_limits.overrides]\n".to_string();
+        for index in 0..4097 {
+            writeln!(too_many, "n{index} = {{}}").unwrap();
+        }
+        for (text, reason) in [
+            (invalid_name, "namespace name must contain only"),
+            (too_many.as_str(), "too many namespace overrides"),
+        ] {
+            let document = WorkerConfigDocument::parse(text).unwrap();
+            let startup_error =
+                WorkerConfig::resolve(document.patch, Default::default(), Default::default())
+                    .unwrap_err();
+            assert!(
+                startup_error.to_string().contains(reason),
+                "{startup_error}"
+            );
+            assert!(!state.apply_runtime(text, &root));
+            assert_eq!(
+                state.status().last_error.as_deref(),
+                Some("worker configuration validation failed")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_config_rechecks_external_policy_and_recovers_after_errors() {
+        use crate::dynamic_config::DynamicConfig;
+        use talon_core::dynamic_config::WorkerConfigDocument;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.toml");
+        let base_policy = "version = 1\n";
+        std::fs::write(&policy, base_policy).unwrap();
+        let env = talon_core::WorkerConfigPatch {
+            namespace_policy_path: Some(policy.clone()),
+            async_eviction_high_watermark: Some(0.9),
+            ..Default::default()
+        };
+        let text = "async_eviction_low_watermark = 0.75\nasync_eviction_high_watermark = 0.7\n";
+        let startup = WorkerConfig::resolve(
+            WorkerConfigDocument::parse(text).unwrap().patch,
+            env.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(startup.async_eviction_high_watermark, 0.9);
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let root = open(&cache, &config(), Arc::default());
+        let mut state = DynamicConfig::new(startup, env, Default::default());
+
+        assert!(state.apply_runtime(text, &root));
+        let applied = state.status().applied_hash.unwrap();
+        std::fs::write(&policy, "version = 99\n").unwrap();
+        assert!(!state.apply_runtime(text, &root));
+        assert!(state.status().last_error.is_some());
+        assert_eq!(
+            state.status().applied_hash.as_deref(),
+            Some(applied.as_str())
+        );
+
+        std::fs::write(&policy, "version = 1\n[[workers]]\nnode_id = 'worker-a'\n").unwrap();
+        assert!(state.apply_runtime(text, &root));
+        assert_eq!(
+            state.status().pending_restart_fields,
+            vec!["namespace_policy"]
+        );
+        assert!(state.status().last_error.is_none());
+        assert_eq!(
+            state.status().observed_hash.as_deref(),
+            Some(applied.as_str())
+        );
+
+        std::fs::remove_file(&policy).unwrap();
+        assert!(!state.apply_runtime(text, &root));
+        assert!(state.status().last_error.is_some());
+        std::fs::write(&policy, base_policy).unwrap();
+        assert!(state.apply_runtime(text, &root));
+        assert!(state.status().last_error.is_none());
+        assert_eq!(
+            state.status().applied_hash.as_deref(),
+            Some(applied.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn unified_config_reloads_an_existing_broker_endpoint() {
         use crate::dynamic_config::DynamicConfig;
 
@@ -1730,6 +1817,7 @@ page_tti_hours = 2
             .await
             .unwrap();
         assert_eq!(late.current_tti_ms(), 7_200_000);
+        assert_eq!(late.page_gc_metrics.tti_seconds.get(), 7200.0);
         assert_eq!(late.current_paged_miss_run_concurrency(), 2);
         let scoped = root
             .registry()

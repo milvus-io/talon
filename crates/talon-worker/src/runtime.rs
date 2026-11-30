@@ -61,7 +61,7 @@ const LIST_PAGE_SIZE: u32 = 1000;
 
 /// Default maximum number of independent miss runs one paged read may poll at
 /// once. This bounds a heavily fragmented block's backend and page-commit I/O.
-const DEFAULT_PAGED_MISS_RUN_CONCURRENCY: usize = 8;
+use talon_core::config::{DEFAULT_LOAD_INFLIGHT_BYTES, DEFAULT_PAGED_MISS_RUN_CONCURRENCY};
 
 /// A per-object resolved version with the instant it was resolved.
 struct CachedVersion {
@@ -316,7 +316,7 @@ impl WorkerRuntime {
             inflight,
             load_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             load_bytes: Arc::new(tokio::sync::Semaphore::new(1 << 30)),
-            load_inflight_bytes: 1 << 30,
+            load_inflight_bytes: DEFAULT_LOAD_INFLIGHT_BYTES,
             backend: Arc::new(OnceLock::from(backend)),
             background_heads: None,
             configured_backend: None,
@@ -508,18 +508,14 @@ impl WorkerRuntime {
                 budget.update(&config);
             }
             self.dynamic_settings.store(Some(Arc::new(config)));
+            self.refresh_tti_gauge();
         }
+    }
+
+    fn refresh_tti_gauge(&self) {
         self.page_gc_metrics
             .tti_seconds
             .set(self.current_tti_ms() as f64 / 1000.0);
-        if let Some(registry) = self.registry() {
-            for runtime in registry.snapshot() {
-                runtime
-                    .page_gc_metrics
-                    .tti_seconds
-                    .set(runtime.current_tti_ms() as f64 / 1000.0);
-            }
-        }
     }
 
     fn current_tti_ms(&self) -> u64 {
@@ -541,18 +537,17 @@ impl WorkerRuntime {
         if let Some(registry) = self.registry() {
             registry.validate_settings(config)?;
         }
-        let validate = |runtime: &Self| {
+        let validate = |runtime: &Self| -> Result<(), String> {
             if let Some(hours) = config
                 .settings_for(runtime.namespace.effective_name())
                 .page_tti_hours
-                .filter(|hours| *hours > 0)
             {
-                if runtime.paged.is_none() && runtime.small.is_none() {
-                    return Err("TTI requires paged L2 or small-object storage".to_string());
-                }
-                if runtime.page_gc_config.checkpoint_interval_ms > hours * 3_600_000 {
-                    return Err("checkpoint interval exceeds TTI".to_string());
-                }
+                talon_core::config::validate_page_tti(
+                    hours * 3_600_000,
+                    runtime.paged.is_some() || runtime.small.is_some(),
+                    runtime.page_gc_config.checkpoint_interval_ms,
+                )
+                .map_err(|e| e.to_string())?;
             }
             Ok(())
         };

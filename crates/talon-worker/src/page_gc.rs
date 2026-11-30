@@ -18,12 +18,13 @@ pub struct PageGcConfig {
 }
 impl From<&WorkerConfig> for PageGcConfig {
     fn from(c: &WorkerConfig) -> Self {
+        let (scan_batch_size, delete_batch_size) = c.maintenance_batch_limits();
         Self {
             tti_ms: c.page_tti_hours * 3_600_000,
             checkpoint_interval_ms: c.page_access_checkpoint_interval_minutes * 60_000,
             interval_ms: c.page_gc_interval_minutes * 60_000,
-            scan_batch_size: c.page_gc_scan_batch_size,
-            delete_batch_size: c.page_gc_delete_batch_size,
+            scan_batch_size,
+            delete_batch_size,
             io_concurrency: c.page_gc_io_concurrency,
         }
     }
