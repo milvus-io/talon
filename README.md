@@ -98,8 +98,7 @@ Batch load groups assignments by worker and sends up to **1024 block load
 instructions in one protocol request**, followed by one acknowledgement.
 Requests also fit the 1 MiB control-frame limit, including tracing metadata;
 long identities can cause earlier splitting. All batches and single LOADs on a
-worker share a configurable payload byte budget (`load_inflight_bytes`, default
-1 GiB; environment: `TALON_WORKER_LOAD_INFLIGHT_BYTES`). Paged LOADs fill
+worker share a configurable [payload byte budget](docs/reference/configuration.md#load_inflight_bytes). Paged LOADs fill
 page-aligned ranges concurrently, including within one block, and commit distinct
 pages concurrently. Reservations last through origin retries and cache commits,
 including accepted work finishing after client cancellation. Cold LOADs prewarm
@@ -125,11 +124,9 @@ HEAD: block and page extents come from the supplied size. Normal conditional ori
 apply; LOAD does not replace the caller's version with the current version.
 
 Workers automatically retry transient origin failures, including S3 `429` and
-`503 SlowDown`, through the same HTTP retry policy used by reads. The default is
-three retries after the first attempt, with exponential backoff and full jitter
-(100 ms base, 5 s cap); `Retry-After` in seconds is honored up to that cap.
-`backend_max_retries`, `backend_retry_base_ms`, and `backend_retry_max_delay_ms`
-configure this policy. Backoff retains the range's byte reservation. Only the
+`503 SlowDown`, through the [origin retry policy](docs/reference/configuration.md#backend_max_retries)
+used by reads. Backoff uses exponential delays with full jitter and caps
+origin `Retry-After` hints. Backoff retains the range's byte reservation. Only the
 failed origin request is retried; completed blocks are not replayed. Permission
 denied, missing objects, and version mismatches (`403`, `404`, `412`) are not
 retried. Exhausted retries fail the block and follow the batch failure behavior

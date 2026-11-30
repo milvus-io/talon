@@ -21,13 +21,10 @@ small_object_threshold_bytes = 1048576
 small_object_segment_bytes = 67108864
 ```
 
-The equivalent environment variables are
-`TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES` and
-`TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES`. The engine is enabled by default for
-objects smaller than 1 MiB; exactly 1 MiB retains ordinary storage. Set the
-threshold to `0` to disable it. Segment size defaults to 64 MiB. An enabled
-engine requires capacity for four segments (256 MiB with the default segment
-size), and the LOAD payload budget must accommodate an entire eligible object.
+See the [configuration reference](../reference/configuration.md#small_object_threshold_bytes)
+for the threshold, segment size, and environment names. Set the threshold to
+`0` to disable the engine. An enabled engine requires capacity for four
+segments. The LOAD payload budget must accommodate an entire eligible object.
 
 An eligible object has positive total size strictly below the threshold and
 fits in a short first block. Empty objects and full blocks retain existing

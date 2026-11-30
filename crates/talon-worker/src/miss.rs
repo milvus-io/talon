@@ -328,7 +328,6 @@ mod tests {
             let key = key.clone();
             waiters.push(tokio::spawn(async move {
                 f.wait(&key).await;
-                // After waking, the key must be gone.
                 assert!(!f.is_in_flight(&key));
             }));
         }

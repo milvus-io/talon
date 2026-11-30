@@ -2085,7 +2085,6 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    /// Delete removes the object at the backend.
     #[test]
     fn delete_removes_the_object() {
         let root = tmp_root("del");

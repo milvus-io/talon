@@ -13,8 +13,8 @@ a ConfigMap does not prove that every Worker has applied it.
 
 The same TOML document supplies all ordinary startup settings and live tuning,
 using the existing `WorkerConfigPatch::from_toml` parser and field names.
-JSON configuration files are not supported. Credentials are rejected in
-this file and must come from Secrets. `node_id` and `advertise_addr` are rejected
+Use TOML for this file. Inject legacy origin credentials through Secrets
+or configure workload identity. `node_id` and `advertise_addr` are rejected
 in the shared document, including empty strings. The deployment injects each Pod's
 IP through `TALON_WORKER_ADVERTISE_ADDR`; the stable Worker identity is read from
 its cache PVC's `worker_identity`. Explicit identity imports remain available
@@ -61,9 +61,9 @@ are required; restoring a previous file is a valid rollback.
 | --- | --- |
 | `page_tti_hours` | Idle expiry in hours; zero disables only idle collection |
 | `paged_miss_run_concurrency` | Bound newly launched paged-miss runs |
-| `background_scan_batch_size`, `background_delete_batch_size` | Candidate batch limits in watermark eviction and stale GC |
+| `background_scan_batch_size`, `background_delete_batch_size` | Batch limits in watermark eviction and stale GC. The smaller value wins when paired with `page_gc_scan_batch_size` or `page_gc_delete_batch_size`. |
 | `background_io_max_mb_per_sec`, `background_delete_max_per_sec` | Worker-wide background pacing; zero removes the rate limit |
-| `async_eviction_high_watermark`, `async_eviction_low_watermark` | Paired thresholds with `0 < low < high <= 1` |
+| `async_eviction_high_watermark`, `async_eviction_low_watermark` | Paired thresholds with `0 < low < high < 1` |
 | `rate_limits` | Namespace `read_iops`/`read_throughput`; `{}` means unlimited, omitted inherits |
 | `broker.broker_endpoint` | Replace an already configured default Broker URL |
 

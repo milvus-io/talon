@@ -187,11 +187,11 @@ impl Default for RetryConfig {
     /// a 256 MiB block at 10 MiB/s.
     fn default() -> Self {
         Self {
-            max_retries: 3,
-            base_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(5),
-            timeout_floor: Duration::from_secs(5),
-            min_throughput_bytes_per_sec: 10 * 1024 * 1024,
+            max_retries: talon_core::config::ORIGIN_MAX_RETRIES,
+            base_delay: Duration::from_millis(talon_core::config::ORIGIN_RETRY_BASE_MS),
+            max_delay: Duration::from_millis(talon_core::config::ORIGIN_RETRY_MAX_DELAY_MS),
+            timeout_floor: Duration::from_millis(talon_core::config::ORIGIN_TIMEOUT_FLOOR_MS),
+            min_throughput_bytes_per_sec: talon_core::config::ORIGIN_MIN_THROUGHPUT_BYTES,
         }
     }
 }

@@ -118,7 +118,7 @@ pub struct ConfigVar {
     pub default: Option<&'static str>,
     /// Whether this setting is also settable as a CLI flag (`--<key>`).
     pub cli: bool,
-    /// Whether the value is a secret (never logged; env-only).
+    /// Whether the value can contain sensitive material.
     pub secret: bool,
     /// One-line description.
     pub help: &'static str,
@@ -310,7 +310,7 @@ pub struct WorkerConfig {
     pub capacity_bytes: u64,
     /// Target packed segment size, including its index.
     pub small_object_segment_bytes: u64,
-    /// Upper exclusive object size for packed storage; defaults to 1 MiB.
+    /// Upper exclusive object size for packed storage.
     /// Zero disables the engine. Changing this value makes existing routing
     /// incompatible; `reset_incompatible_cache` controls whether startup clears it.
     pub small_object_threshold_bytes: u64,
@@ -512,7 +512,7 @@ pub struct NamespaceCacheConfig {
 impl WorkerConfig {
     /// Parse the Worker backend, including the cloud names accepted as configuration aliases.
     pub fn resolved_backend(&self) -> Result<Backend> {
-        match self.backend.as_deref().unwrap_or("azure") {
+        match self.backend.as_deref().unwrap_or(WORKER_DEFAULT_BACKEND) {
             "aws" | "s3" => Ok(Backend::S3),
             "gcs" | "gcp" => Ok(Backend::Gcs),
             "az" | "azure" | "blob" => Ok(Backend::Azure),
@@ -740,8 +740,8 @@ pub fn azure_sas_from_env() -> Option<String> {
 }
 
 /// Read the S3 secret access key from the environment
-/// (`TALON_WORKER_S3_SECRET_ACCESS_KEY`). Kept out of [`WorkerConfig`] so the
-/// secret is never serialized or logged.
+/// (`TALON_WORKER_S3_SECRET_ACCESS_KEY`). Resolved Worker configuration omits
+/// this secret from serialized output.
 pub fn s3_secret_key_from_env() -> Option<String> {
     std::env::var(worker_env::S3_SECRET_ACCESS_KEY)
         .ok()
@@ -749,7 +749,7 @@ pub fn s3_secret_key_from_env() -> Option<String> {
 }
 
 /// Read the S3 session token from the environment
-/// (`TALON_WORKER_S3_SESSION_TOKEN`), for STS credentials. Env-only.
+/// (`TALON_WORKER_S3_SESSION_TOKEN`), for STS credentials.
 pub fn s3_session_token_from_env() -> Option<String> {
     std::env::var(worker_env::S3_SESSION_TOKEN)
         .ok()
@@ -765,6 +765,13 @@ pub fn gcs_bearer_from_env() -> Option<String> {
 }
 
 const WORKER_DEFAULT_LISTEN: &str = "127.0.0.1:7001";
+pub const WORKER_DEFAULT_BACKEND: &str = "azure";
+
+pub const ORIGIN_MAX_RETRIES: u32 = 3;
+pub const ORIGIN_RETRY_BASE_MS: u64 = 100;
+pub const ORIGIN_RETRY_MAX_DELAY_MS: u64 = 5_000;
+pub const ORIGIN_TIMEOUT_FLOOR_MS: u64 = 5_000;
+pub const ORIGIN_MIN_THROUGHPUT_BYTES: u64 = 10 * (1 << 20);
 
 pub const DEFAULT_PAGED_MISS_RUN_CONCURRENCY: usize = 8;
 pub const DEFAULT_LOAD_INFLIGHT_BYTES: u64 = 1 << 30;
@@ -1368,7 +1375,7 @@ worker_environment! {
         secret: false,
         help: "L2 page size in bytes; 0 keeps whole-block L2, non-zero enables paged L2.",
     },
-    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: None, cli: false, secret: false, help: "Upper exclusive object size for packed storage; defaults to 1 MiB. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
+    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: None, cli: false, secret: false, help: "Upper exclusive object size for packed storage. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
     SMALL_OBJECT_SEGMENT_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES", key: "small_object_segment_bytes", default: None, cli: false, secret: false, help: "Target packed segment size, including its index." },
     OWNERSHIP_GC_ENABLED => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_ENABLED", key: "ownership_gc_enabled", default: None, cli: false, secret: false, help: "Reclaim misplaced cache blocks on membership changes and hourly admission checks." },
     OWNERSHIP_GC_REPLICAS => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_REPLICAS", key: "ownership_gc_replicas", default: None, cli: false, secret: false, help: "Number of placement candidates to retain; must cover every reader replica count." },
@@ -1398,7 +1405,7 @@ worker_environment! {
     BACKEND => ConfigVar {
         env: "TALON_WORKER_BACKEND",
         key: "backend",
-        default: Some("azure"),
+        default: None,
         cli: false,
         secret: false,
         help: "Object-store backend and default Broker IAM cloud. Accepts `aws` or `s3`, `gcs` or `gcp`, `az`, `azure` or `blob`, `oss` or `ali`, and `cos` or `tc`.",
@@ -1446,7 +1453,7 @@ worker_environment! {
     BACKEND_MAX_RETRIES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MAX_RETRIES",
         key: "backend_max_retries",
-        default: Some("3"),
+        default: None,
         cli: false,
         secret: false,
         help: "Retries after the first attempt for a transient backend failure (0 disables).",
@@ -1454,7 +1461,7 @@ worker_environment! {
     BACKEND_RETRY_BASE_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_BASE_MS",
         key: "backend_retry_base_ms",
-        default: Some("100"),
+        default: None,
         cli: false,
         secret: false,
         help: "Exponential backoff base in ms; the wait is jittered over [0, base * 2^attempt].",
@@ -1462,7 +1469,7 @@ worker_environment! {
     BACKEND_RETRY_MAX_DELAY_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_MAX_DELAY_MS",
         key: "backend_retry_max_delay_ms",
-        default: Some("5000"),
+        default: None,
         cli: false,
         secret: false,
         help: "Ceiling on a single backoff wait in ms; also clamps an origin Retry-After hint.",
@@ -1470,7 +1477,7 @@ worker_environment! {
     BACKEND_TIMEOUT_FLOOR_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_TIMEOUT_FLOOR_MS",
         key: "backend_timeout_floor_ms",
-        default: Some("5000"),
+        default: None,
         cli: false,
         secret: false,
         help: "Fixed part of the per-attempt backend deadline in ms (connect + first byte).",
@@ -1478,7 +1485,7 @@ worker_environment! {
     BACKEND_MIN_THROUGHPUT_BYTES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MIN_THROUGHPUT_BYTES",
         key: "backend_min_throughput_bytes",
-        default: Some("10485760 (10 MiB/s)"),
+        default: None,
         cli: false,
         secret: false,
         help: "Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = flat).",
@@ -1541,19 +1548,19 @@ worker_environment! {
     },
     S3_SECRET_ACCESS_KEY => ConfigVar {
         env: "TALON_WORKER_S3_SECRET_ACCESS_KEY",
-        key: "(env only)",
+        key: "s3_secret_access_key",
         default: None,
         cli: false,
         secret: true,
-        help: "S3 secret access key; env-only, never from a config file or logged.",
+        help: "S3 secret access key. Use environment injection for watched Worker configuration.",
     },
     S3_SESSION_TOKEN => ConfigVar {
         env: "TALON_WORKER_S3_SESSION_TOKEN",
-        key: "(env only)",
+        key: "s3_session_token",
         default: None,
         cli: false,
         secret: true,
-        help: "S3 STS session token; env-only, never from a config file or logged.",
+        help: "S3 STS session token. Use environment injection for watched Worker configuration.",
     },
     GCS_BEARER_TOKEN => ConfigVar {
         env: "TALON_WORKER_GCS_BEARER_TOKEN",
@@ -1582,7 +1589,7 @@ worker_environment! {
     CREDENTIAL_BROKER_TIMEOUT_MS => ConfigVar {
         env: "TALON_CREDENTIAL_BROKER_TIMEOUT_MS",
         key: "broker.timeout_ms",
-        default: Some("3000"),
+        default: None,
         cli: false,
         secret: false,
         help: "Positive per-attempt Broker credential exchange timeout in ms. Accepts the top-level credential_broker_timeout_ms alias. Storage I/O timeouts are configured separately.",
@@ -1643,6 +1650,48 @@ worker_environment! {
         secret: true,
         help: "JSON credential exchange request for a legacy origin or explicit bucket.",
     },
+}
+
+/// Environment-only settings read before Worker data-plane startup.
+pub mod worker_startup {
+    use super::ConfigVar;
+
+    pub const CONFIG: &str = "TALON_WORKER_CONFIG";
+    pub const FORCE_TOKIO_DATA_PLANE: &str = "TALON_WORKER_FORCE_TOKIO_DATA_PLANE";
+    pub const ORIGIN_IO: &str = "TALON_WORKER_ORIGIN_IO";
+    pub const ORIGIN_TLS: &str = "TALON_WORKER_ORIGIN_TLS";
+    pub const ORIGIN_TLS_MIN_VERSION: &str = "TALON_WORKER_ORIGIN_TLS_MIN_VERSION";
+    pub const ORIGIN_TLS_ENDPOINT_MIN_VERSIONS: &str =
+        "TALON_WORKER_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS";
+
+    pub const DEFAULT_ORIGIN_IO: &str = "uring";
+    pub const DEFAULT_ORIGIN_TLS: &str = "auto";
+    pub const DEFAULT_ORIGIN_TLS_MIN_VERSION: &str = "1.2";
+    pub const DEFAULT_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS: &str = "{}";
+
+    pub const SCHEMA: &[ConfigVar] = &[
+        setting(CONFIG, None, "Path to the shared startup and watched TOML file. Takes precedence over the legacy --config file selection."),
+        setting(FORCE_TOKIO_DATA_PLANE, Some("false"), "Pin the Tokio data plane with 1 or true. Requires origin I/O to use tokio."),
+        setting(ORIGIN_IO, Some(DEFAULT_ORIGIN_IO), "Origin transport: uring or tokio. The uring mode requires the native Monoio data plane."),
+        setting(ORIGIN_TLS, Some(DEFAULT_ORIGIN_TLS), "Origin TLS implementation: auto, rustls or ktls. The ktls mode requires uring."),
+        setting(ORIGIN_TLS_MIN_VERSION, Some(DEFAULT_ORIGIN_TLS_MIN_VERSION), "Minimum origin TLS version. A custom minimum requires uring."),
+        setting(ORIGIN_TLS_ENDPOINT_MIN_VERSIONS, Some(DEFAULT_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS), "JSON map of per-endpoint TLS minimum versions. Endpoint overrides require uring."),
+    ];
+
+    const fn setting(
+        env: &'static str,
+        default: Option<&'static str>,
+        help: &'static str,
+    ) -> ConfigVar {
+        ConfigVar {
+            env,
+            key: "(env only)",
+            default,
+            cli: false,
+            secret: false,
+            help,
+        }
+    }
 }
 
 impl WorkerConfigPatch {
@@ -2550,7 +2599,7 @@ fn normalize_worker_advertise_addr(advertise_addr: String, listen: &str) -> Stri
 /// optional-field [`FuseConfigPatch`] folded across defaults < file < env < CLI.
 /// The FUSE client is read-only; these knobs tune where it mounts, which
 /// coordinator it asks for placement, and its client-side caching / readahead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FuseConfig {
     /// Directory to mount the Talon filesystem at.
     pub mountpoint: PathBuf,
@@ -2627,7 +2676,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_MOUNTPOINT",
         key: "mountpoint",
-        default: Some("/mnt/talon"),
+        default: None,
         cli: true,
         secret: false,
         help: "Directory to mount the Talon filesystem at.",
@@ -2635,7 +2684,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_COORDINATOR",
         key: "coordinator",
-        default: Some("127.0.0.1:7000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Coordinator address for placement and membership.",
@@ -2651,7 +2700,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_BLOCK_SIZE",
         key: "block_size",
-        default: Some("268435456"),
+        default: None,
         cli: true,
         secret: false,
         help: "Logical block size (bytes); must match the cluster.",
@@ -2659,7 +2708,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_PLACEMENT_TTL_MS",
         key: "placement_ttl_ms",
-        default: Some("5000"),
+        default: None,
         cli: false,
         secret: false,
         help: "Placement-cache entry TTL (ms).",
@@ -2667,7 +2716,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_READAHEAD_BLOCKS",
         key: "readahead_blocks",
-        default: Some("4"),
+        default: None,
         cli: false,
         secret: false,
         help: "Client-side readahead depth in blocks.",
@@ -2901,6 +2950,23 @@ mod tests {
             (key == worker_env::RESET_INCOMPATIBLE_CACHE).then(|| "invalid".to_owned())
         })
         .is_err());
+    }
+
+    #[test]
+    fn worker_environment_schema_covers_every_patch_lookup() {
+        use std::{cell::RefCell, collections::BTreeSet};
+        let parsed = RefCell::new(BTreeSet::new());
+        WorkerConfigPatch::from_env_with(|name| {
+            parsed.borrow_mut().insert(name.to_owned());
+            None
+        })
+        .unwrap();
+        let documented: BTreeSet<_> = WORKER_ENV_SCHEMA
+            .iter()
+            .filter(|setting| setting.key != "(env only)")
+            .map(|setting| setting.env.to_owned())
+            .collect();
+        assert_eq!(parsed.into_inner(), documented);
     }
 
     #[test]
@@ -4654,7 +4720,6 @@ token = "file-token"
         assert_eq!(cfg.block_size, 1 << 20); // file beats default
         assert_eq!(cfg.readahead_blocks, 8); // env
         assert_eq!(cfg.placement_ttl_ms, FuseConfig::default().placement_ttl_ms);
-        // default
     }
 
     #[test]

@@ -9,22 +9,10 @@ outside this scheduler.
 
 ## Shared scheduling and resource budgets
 
-Configure the Worker with TOML or the matching `TALON_WORKER_` environment variable
-(uppercase field name):
-
-```toml
-page_gc_interval_minutes = 10
-file_cleanup_interval_hours = 1
-background_task_concurrency = 2
-background_io_concurrency = 4
-background_scan_batch_size = 65536
-background_delete_batch_size = 1024
-background_io_max_mb_per_sec = 8
-background_delete_max_per_sec = 1024
-```
-
-These are the defaults. Task and I/O concurrency and batch sizes must be positive.
-A zero rate disables that rate limit. MB means 1,000,000 bytes.
+See the [configuration reference](../reference/configuration.md#background_task_concurrency)
+for Worker maintenance settings, environment names, and defaults.
+Task and I/O concurrency and batch sizes must be positive. A zero rate
+disables that rate limit. MB means 1,000,000 bytes.
 
 - **Task concurrency** bounds active invocations across all registrations. Each task
   has at most one invocation. Ready tasks are admitted in round-robin order; there
@@ -43,7 +31,7 @@ A zero rate disables that rate limit. MB means 1,000,000 bytes.
   Owned mutations retain I/O permits until their disk and metadata work finishes.
   Orphan deletion credits are acquired before directory locking and revalidation.
 - **TTI GC (`tti_gc`)** completes a logical scan and all selected deletion attempts,
-  then waits `page_gc_interval_minutes` (default 10 minutes). Each scheduler slice
+  then waits `page_gc_interval_minutes`. Each scheduler slice
   examines at most 4096 entries and retains at most 64 candidates, then releases
   its task slot and immediately resumes pending work. The full pass is independent
   of configured batch limits. Pages added behind the cursor may wait for the next pass.
@@ -54,7 +42,7 @@ A zero rate disables that rate limit. MB means 1,000,000 bytes.
   filtering the background-task metrics by that label. Existing `page_gc_*`
   configuration names and shared page-reclamation metrics remain unchanged.
 - **File cleanup** completes a full disk traversal in resumable slices, then waits
-  `file_cleanup_interval_hours` (default one hour), independently of TTI GC. Startup
+  `file_cleanup_interval_hours`, independently of TTI GC. Startup
   recovery still completes a pass before serving requests. Directory iteration
   streams entries without collecting a global file list; deletion concurrency,
   pacing, and directory/shard gates remain in effect. Failed removals are retried
@@ -124,7 +112,6 @@ TALON_WORKER_ASYNC_EVICTION_LOW_WATERMARK=0.75
 TALON_WORKER_ASYNC_EVICTION_CHECK_INTERVAL_MINUTES=1
 ```
 
-Defaults are enabled, high `0.9`, low `0.8`, and `1` minute between idle checks.
 Set `async_eviction_enabled = false` or
 `TALON_WORKER_ASYNC_EVICTION_ENABLED=false` to disable background eviction.
 While an active cycle makes progress, its next slice runs immediately. A cycle

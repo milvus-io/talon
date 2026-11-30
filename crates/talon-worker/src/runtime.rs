@@ -686,9 +686,7 @@ impl WorkerRuntime {
     ///
     /// A request whose range crosses one or more block boundaries is split into
     /// per-block reads (each a cache hit or a backend miss) and the pieces are
-    /// stitched into one contiguous buffer. Previously only the block containing
-    /// the *start* offset was read and the result clamped to that block's end,
-    /// silently truncating cross-block reads (issue #112).
+    /// stitched into one contiguous buffer.
     ///
     /// The object's real version (ETag/generation) is resolved via a backend
     /// `head()` and folded into every `BlockId`, so an overwrite at the source
@@ -1140,11 +1138,6 @@ impl WorkerRuntime {
 
     /// Serve `[offset, offset + len)` against an already-resolved `version`.
     ///
-    /// A request whose range crosses one or more block boundaries is split into
-    /// per-block reads (each a cache hit or a backend miss) and the pieces are
-    /// stitched into one contiguous buffer. Previously only the block containing
-    /// the *start* offset was read and the result clamped to that block's end,
-    /// silently truncating cross-block reads (issue #112).
     async fn serve_range_at(
         &self,
         request: &RangeRequest,
@@ -2045,9 +2038,8 @@ impl WorkerRuntime {
     /// The logical byte length of `block` — `block_size`, except for an object's
     /// last block, which is short.
     ///
-    /// Uses the length recorded alongside the cached version when available, so
-    /// a warm read pays no extra `HEAD`; falls back to the index entry, then to
-    /// a `HEAD`.
+    /// Use the block index first, then the cached object length for this version.
+    /// Fetch fresh metadata only when both are absent.
     async fn block_len(&self, object: &ObjectId, block: &BlockId) -> anyhow::Result<u64> {
         let block_size = self.block_size as u64;
         if let Some(meta) = self.index.summary(block) {

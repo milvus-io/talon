@@ -112,7 +112,7 @@ impl talon_backend::RetryObserver for MetricsRetryObserver {
 /// availability. An escape hatch for operators who hit a regression; the
 /// io_uring path is the default because it wins decisively under the
 /// connection counts a cache fleet actually produces (see #285).
-const FORCE_TOKIO_ENV: &str = "TALON_WORKER_FORCE_TOKIO_DATA_PLANE";
+use talon_core::config::{worker_startup, WORKER_DEFAULT_BACKEND};
 
 /// Command-line arguments for a Talon worker.
 #[derive(Debug, Parser)]
@@ -537,7 +537,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
-    let unified_path = std::env::var_os("TALON_WORKER_CONFIG").map(PathBuf::from);
+    let unified_path = std::env::var_os(worker_startup::CONFIG).map(PathBuf::from);
     let document = if let Some(path) = &unified_path {
         let text = tokio::time::timeout(
             Duration::from_secs(3),
@@ -620,7 +620,7 @@ async fn run_worker(
     cfg.node_id = Some(identity.worker_id);
     let index = Arc::new(BlockIndex::new());
     let inflight = Arc::new(InFlightLoads::new());
-    let backend_kind = cfg.backend.as_deref().unwrap_or("azure");
+    let backend_kind = cfg.backend.as_deref().unwrap_or(WORKER_DEFAULT_BACKEND);
     let backend_type = cfg.resolved_backend()?;
     let node = NodeInfo {
         id: NodeId::new(
@@ -683,9 +683,9 @@ async fn run_worker(
     // Retry is innermost so each attempt gets its own injected latency, which is
     // what the lab is modeling; wrapping the other way would make the whole
     // retry ladder share a single delay and understate the cost of a retry.
-    let origin_uring = match std::env::var("TALON_WORKER_ORIGIN_IO")
+    let origin_uring = match std::env::var(worker_startup::ORIGIN_IO)
         .as_deref()
-        .unwrap_or("uring")
+        .unwrap_or(worker_startup::DEFAULT_ORIGIN_IO)
     {
         "tokio" => false,
         "uring" => true,
@@ -699,9 +699,9 @@ async fn run_worker(
         validate_origin_runtime(force_tokio_data_plane(), available)?;
     }
     use talon_backend::monoio_client::{KernelTlsCapabilities, TlsMode, TlsVersion};
-    let origin_tls = match std::env::var("TALON_WORKER_ORIGIN_TLS")
+    let origin_tls = match std::env::var(worker_startup::ORIGIN_TLS)
         .as_deref()
-        .unwrap_or("auto")
+        .unwrap_or(worker_startup::DEFAULT_ORIGIN_TLS)
     {
         "auto" => TlsMode::Auto,
         "rustls" => TlsMode::Rustls,
@@ -709,13 +709,13 @@ async fn run_worker(
         "ktls" => anyhow::bail!("kTLS requires TALON_WORKER_ORIGIN_IO=uring"),
         _ => anyhow::bail!("TALON_WORKER_ORIGIN_TLS must be auto, rustls, or ktls"),
     };
-    let minimum_tls: TlsVersion = std::env::var("TALON_WORKER_ORIGIN_TLS_MIN_VERSION")
-        .unwrap_or_else(|_| "1.2".into())
+    let minimum_tls: TlsVersion = std::env::var(worker_startup::ORIGIN_TLS_MIN_VERSION)
+        .unwrap_or_else(|_| worker_startup::DEFAULT_ORIGIN_TLS_MIN_VERSION.into())
         .parse()
         .map_err(anyhow::Error::msg)?;
     let endpoint_minimums: std::collections::BTreeMap<String, String> = serde_json::from_str(
-        &std::env::var("TALON_WORKER_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS")
-            .unwrap_or_else(|_| "{}".into()),
+        &std::env::var(worker_startup::ORIGIN_TLS_ENDPOINT_MIN_VERSIONS)
+            .unwrap_or_else(|_| worker_startup::DEFAULT_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS.into()),
     )?;
     if !origin_uring && (minimum_tls != TlsVersion::Tls12 || !endpoint_minimums.is_empty()) {
         anyhow::bail!("origin TLS minimum version policy requires TALON_WORKER_ORIGIN_IO=uring");
@@ -938,7 +938,7 @@ async fn run_worker(
         talon_worker::dynamic_config::DynamicConfig::new(startup_config, config_env, config_cli)
             .with_broker_endpoint(broker_endpoint);
     observability.set_config_reload_status(state.status());
-    let config_reload = if let Some(path) = std::env::var_os("TALON_WORKER_CONFIG") {
+    let config_reload = if let Some(path) = std::env::var_os(worker_startup::CONFIG) {
         let path = PathBuf::from(path);
         talon_worker::dynamic_config::reload_once(
             &path,
@@ -1079,7 +1079,7 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 }
 
 fn force_tokio_data_plane() -> bool {
-    std::env::var(FORCE_TOKIO_ENV)
+    std::env::var(worker_startup::FORCE_TOKIO_DATA_PLANE)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
@@ -1087,7 +1087,8 @@ fn force_tokio_data_plane() -> bool {
 fn validate_origin_runtime(force_tokio: bool, uring_available: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         !force_tokio && uring_available,
-        "TALON_WORKER_ORIGIN_IO=uring requires the native Monoio data plane; disable {FORCE_TOKIO_ENV} and allow io_uring, or set TALON_WORKER_ORIGIN_IO=tokio"
+        "TALON_WORKER_ORIGIN_IO=uring requires the native Monoio data plane; disable {} and allow io_uring, or set TALON_WORKER_ORIGIN_IO=tokio",
+        worker_startup::FORCE_TOKIO_DATA_PLANE
     );
     Ok(())
 }
@@ -1109,7 +1110,10 @@ async fn serve_data_plane(
     #[cfg(not(target_os = "linux"))]
     let uring_available = false;
     if force_tokio {
-        tracing::info!("{FORCE_TOKIO_ENV} is set; serving the data plane on the Tokio path");
+        tracing::info!(
+            "{} is set; serving the data plane on the Tokio path",
+            worker_startup::FORCE_TOKIO_DATA_PLANE
+        );
     } else if !uring_available {
         tracing::warn!(
             "io_uring is unavailable on this host; falling back to the Tokio \

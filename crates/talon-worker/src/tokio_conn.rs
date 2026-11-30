@@ -852,14 +852,9 @@ async fn handle_control_frame(
     Ok(())
 }
 
-/// Handle a `Put` frame: read the whole object body, write it through to the
-/// backend, and cache it (#229).
-///
-/// The frame `payload` is the small bincode [`PutRequest`] header; the raw object
-/// bytes (`body_len` of them) follow on the stream, so we read exactly that many
-/// into memory (v1 objects are single-block) and hand them to
-/// [`WorkerRuntime::write_object`], which PUTs to the origin then caches the
-/// bytes. Replies OK with the committed version, or an `ERROR` frame.
+/// Read the raw body length from the PUT header and write the object through to origin.
+/// Small bodies fit in memory. Larger bodies are staged to disk in chunks.
+/// The reply carries the committed version or an error.
 async fn handle_put(
     stream: &mut TcpStream,
     header: &FrameHeader,

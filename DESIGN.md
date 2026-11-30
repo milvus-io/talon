@@ -290,8 +290,7 @@ The last Rust client clone's drop or Java client's close cancels background I/O.
 
 `BatchLoad` groups assignments across files by worker, carrying up to 1024 block
 instructions per frame within the control-frame byte limit. Single and batch
-LOADs share a worker-wide payload budget, `load_inflight_bytes` (default 1 GiB,
-configurable through TOML or `TALON_WORKER_LOAD_INFLIGHT_BYTES`). Paged LOADs
+LOADs share the [worker-wide payload budget](docs/reference/configuration.md#load_inflight_bytes). Paged LOADs
 schedule page-aligned ranges concurrently, including within one block; ranges
 normally cover up to 4 MiB, grow to one page if necessary, and shrink to fit the
 budget. Whole-block LOADs reserve one full block. The budget must fit at least

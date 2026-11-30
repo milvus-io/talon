@@ -2,10 +2,7 @@
 //
 // Vanilla ES2020, no framework, no build step, no external runtime dependency:
 // the file ships verbatim inside the coordinator binary and runs under a strict
-// CSP (no inline handlers, no eval). #83 established the shell; #84 adds the
-// operator workflows: cluster + backend summary, a dense sortable/filterable
-// fleet table, node detail, capacity visualization, manual refresh, and
-// last-good data retention with an explicit stale indicator.
+// CSP forbids inline handlers and eval.
 "use strict";
 
 (function () {

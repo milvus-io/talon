@@ -834,7 +834,6 @@ mod tests {
 
     #[test]
     fn unknown_schema_rejected_not_panicked() {
-        // Encode with a bumped schema and confirm decode reports it cleanly.
         let env = Envelope {
             schema: 999,
             message: ControlMessage::EpochBump { epoch: 1 },

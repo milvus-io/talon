@@ -1,4 +1,4 @@
-//! Generate wire-protocol conformance vectors (#311).
+//! Generate wire-protocol conformance vectors.
 //!
 //! Emits byte-exact encodings of known messages so a non-Rust client can assert
 //! against the real implementation instead of against a prose description that

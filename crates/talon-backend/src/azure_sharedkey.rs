@@ -140,8 +140,7 @@ pub fn authorization_header(
     // stripped.
     let canonical_resource = canonicalized_resource(&req.url, account)?;
 
-    // The 20-line StringToSign (verb + standard headers + canonical headers +
-    // canonical resource). Empty standard headers are blank lines.
+    // Each absent standard header still occupies a blank line.
     let string_to_sign = format!(
         "{verb}\n\
          {content_encoding}\n\

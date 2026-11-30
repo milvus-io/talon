@@ -29,9 +29,8 @@
 //!   discarded on checkout rather than reused, so a long-lived mount does not
 //!   hold file descriptors against every peer forever, and a peer that silently
 //!   dropped an idle connection is not reused past its likely-dead window.
-//! - **Bounded.** At most `max_idle_per_addr` connections are kept idle per
-//!   address; extras are dropped on release, so the client pool cannot exhaust a
-//!   server's `ConnectionLimit`.
+//! - **Bounded idle retention.** Each peer address retains up to
+//!   `max_idle_per_addr` idle sockets. Active requests can open additional sockets.
 //! - **Every network wait has a deadline.** Connect and each request/response
 //!   exchange are bounded by [`DEFAULT_CONNECT_TIMEOUT`] /
 //!   [`DEFAULT_REQUEST_TIMEOUT`]. A peer that accepts the TCP connection and

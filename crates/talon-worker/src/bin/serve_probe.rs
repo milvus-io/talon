@@ -16,9 +16,7 @@
 //!   a saturated one. The copy path burns memory bandwidth that does not scale
 //!   with cores; `sendfile` does not.
 //!
-//! This is a manual tool for a known machine, not a CI gate — absolute times on
-//! a shared runner are noise. It is checked in so the numbers in the PR can be
-//! re-run by a reviewer rather than taken on faith.
+//! Run on a controlled machine for reproducible measurements.
 //!
 //! # Usage
 //!
@@ -34,8 +32,7 @@
 //! In `syscalls` mode the process warms the cache, then prints a `READY`
 //! marker, runs exactly `--reads` requests, and exits. Counting the whole
 //! process includes warm-up, so compare two runs at different `--reads` values
-//! and take the difference — that isolates the per-read cost from the fixed
-//! setup, which is what the tables in the PR report.
+//! and take the difference to isolate per-read costs from startup and warm-up.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

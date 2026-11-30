@@ -272,7 +272,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_LISTEN",
         key: "listen",
-        default: Some("127.0.0.1:7000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Control-plane bind address (workers/clients).",
@@ -288,7 +288,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_ADMIN_LISTEN",
         key: "admin_listen",
-        default: Some("127.0.0.1:8000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Admin HTTP bind address: metrics, health, API, UI.",
@@ -304,7 +304,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_CLUSTER_ID",
         key: "cluster_id",
-        default: Some("default"),
+        default: None,
         cli: true,
         secret: false,
         help: "Logical cluster identity.",
@@ -360,7 +360,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_STATE_BACKEND",
         key: "state_backend",
-        default: Some("memory"),
+        default: None,
         cli: true,
         secret: false,
         help: "Shared-state backend: memory | etcd | kubernetes.",
@@ -368,7 +368,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_HA_ENABLED",
         key: "ha_enabled",
-        default: Some("false"),
+        default: None,
         cli: true,
         secret: false,
         help: "Enable active-active mode; rejects the memory backend.",
@@ -376,7 +376,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_REPLICAS",
         key: "coordinator_replicas",
-        default: Some("1"),
+        default: None,
         cli: true,
         secret: false,
         help: "Expected coordinator replica count.",
@@ -384,7 +384,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_HEARTBEAT_INTERVAL_MS",
         key: "heartbeat_interval_ms",
-        default: Some("5000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Node heartbeat interval (ms).",
@@ -392,7 +392,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_UNHEALTHY_AFTER_MS",
         key: "unhealthy_after_ms",
-        default: Some("15000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Silence before a node is unhealthy and last-good membership grace (ms); must exceed heartbeat.",
@@ -400,7 +400,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_LEASE_TTL_MS",
         key: "lease_ttl_ms",
-        default: Some("30000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Node lease TTL (ms); must exceed unhealthy_after.",
@@ -408,7 +408,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_REQUEST_TIMEOUT_MS",
         key: "request_timeout_ms",
-        default: Some("3000"),
+        default: None,
         cli: true,
         secret: false,
         help: "Deadline for one authoritative backend operation (ms).",
@@ -497,7 +497,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_METADATA_PREFIX",
         key: "metadata.prefix",
-        default: Some("/talon-metadata"),
+        default: None,
         cli: false,
         secret: false,
         help: "Keyspace prefix for metadata-store records. Must stay disjoint from the \
@@ -508,7 +508,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_K8S_NAMESPACE",
         key: "kubernetes.namespace",
-        default: Some("talon"),
+        default: None,
         cli: false,
         secret: false,
         help: "Namespace holding Talon Lease objects.",

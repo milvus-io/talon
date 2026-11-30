@@ -107,13 +107,9 @@ The store accepts an update when:
 Older or duplicate updates are idempotently ignored. This prevents delayed
 heartbeats routed through different coordinators from moving status backward.
 
-Default timing:
-
-- heartbeat interval: 5 seconds;
-- unhealthy threshold: 15 seconds without an accepted update;
-- lease expiry: 30 seconds without an accepted update.
-
-All three values are configurable. Validation requires:
+The heartbeat interval, unhealthy threshold, and lease expiry are configurable.
+See the [Coordinator defaults](../reference/configuration.md#heartbeat_interval_ms).
+Validation requires:
 
 ```text
 heartbeat_interval < unhealthy_after < lease_ttl

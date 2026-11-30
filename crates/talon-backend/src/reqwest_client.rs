@@ -106,7 +106,6 @@ impl HttpClient for ReqwestClient {
                 for (k, v) in &req.headers {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
-                // Attach the request body for PUT (empty for the other verbs).
                 if !req.body.is_empty() {
                     builder = builder.body(req.body.clone());
                 }

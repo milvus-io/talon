@@ -223,9 +223,7 @@ pub trait BackendStore: Send + Sync {
     /// version the read path would resolve via [`head`](Self::head), keeping
     /// read-after-write consistent with the #163 versioning.
     ///
-    /// The default implementation refuses with [`Error::Backend`](crate::Error::Backend); real backends
-    /// (S3/GCS/Azure) override it. This keeps in-memory/test backends that only
-    /// serve reads compiling unchanged (write support, #226/#227).
+    /// Unsupported backends return [`Error::Backend`](crate::Error::Backend).
     async fn put(&self, obj: &ObjectId, body: Bytes) -> Result<Version> {
         let _ = body;
         Err(crate::Error::Backend(format!(
