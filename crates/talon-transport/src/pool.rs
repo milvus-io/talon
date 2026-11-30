@@ -5,16 +5,11 @@
 //! pool is keyed by worker address and, within each worker, maintains two
 //! independent sub-pools — one for [`Channel::Control`], one for
 //! [`Channel::Data`] — each with its own reuse set and per-worker connection
-//! cap.
-//!
-//! The pool is generic over a [`Connector`] so it is testable without real
-//! sockets: [`Pool::checkout`] hands out an idle connection or, if under the
-//! cap, opens a new one via the connector; [`Pool::checkin`] returns it for
-//! reuse. Connect failures propagate so the caller can trigger a placement
-//! refresh; nothing is leaked because every open connection is either idle in
-//! the pool or checked out to exactly one caller.
+//! cap. A checked-out connection owns its slot until it is returned for reuse
+//! or dropped.
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
 /// Which plane a connection serves.
@@ -98,59 +93,38 @@ impl<K: Connector> Pool<K> {
         &self,
         addr: &str,
         channel: Channel,
-    ) -> Result<K::Conn, CheckoutError<K::Error>> {
+    ) -> Result<PooledConnection<'_, K::Conn>, CheckoutError<K::Error>> {
         let key = (addr.to_string(), channel);
-        // First, try to reuse an idle connection under the lock.
-        {
-            let mut g = self.state.lock().unwrap();
-            let st = g.entry(key.clone()).or_insert_with(|| ChannelState {
+        let idle = {
+            let mut states = self.state.lock().unwrap();
+            let state = states.entry(key.clone()).or_insert_with(|| ChannelState {
                 idle: Vec::new(),
                 live: 0,
             });
-            if let Some(conn) = st.idle.pop() {
-                return Ok(conn);
-            }
-            if st.live >= self.config.max_per_channel {
-                return Err(CheckoutError::Exhausted);
-            }
-            // Reserve a slot before connecting so concurrent checkouts respect
-            // the cap.
-            st.live += 1;
-        }
-        // Connect outside the lock; on failure, release the reserved slot.
-        match self.connector.connect(addr, channel) {
-            Ok(conn) => Ok(conn),
-            Err(e) => {
-                let mut g = self.state.lock().unwrap();
-                if let Some(st) = g.get_mut(&key) {
-                    st.live -= 1;
+            let idle = state.idle.pop();
+            if idle.is_none() {
+                if state.live >= self.config.max_per_channel {
+                    return Err(CheckoutError::Exhausted);
                 }
-                Err(CheckoutError::Connect(e))
+                // Reserve the slot before connecting outside the lock.
+                state.live += 1;
             }
+            idle
+        };
+        let mut checkout = PooledConnection {
+            state: &self.state,
+            key,
+            connection: idle,
+            returned: false,
+        };
+        if checkout.connection.is_none() {
+            checkout.connection = Some(
+                self.connector
+                    .connect(addr, channel)
+                    .map_err(CheckoutError::Connect)?,
+            );
         }
-    }
-
-    /// Return a connection to the pool for reuse on the same worker/channel.
-    pub fn checkin(&self, addr: &str, channel: Channel, conn: K::Conn) {
-        let key = (addr.to_string(), channel);
-        let mut g = self.state.lock().unwrap();
-        let st = g.entry(key).or_insert_with(|| ChannelState {
-            idle: Vec::new(),
-            live: 0,
-        });
-        st.idle.push(conn);
-    }
-
-    /// Drop a broken connection (do not reuse), freeing its live slot.
-    ///
-    /// Call this instead of [`checkin`](Self::checkin) when a connection errored,
-    /// so the cap accounting stays correct and a replacement can be opened.
-    pub fn discard(&self, addr: &str, channel: Channel) {
-        let key = (addr.to_string(), channel);
-        let mut g = self.state.lock().unwrap();
-        if let Some(st) = g.get_mut(&key) {
-            st.live = st.live.saturating_sub(1);
-        }
+        Ok(checkout)
     }
 
     /// Number of idle (reusable) connections for a worker/channel.
@@ -164,6 +138,55 @@ impl<K: Connector> Pool<K> {
     pub fn live_count(&self, addr: &str, channel: Channel) -> usize {
         let g = self.state.lock().unwrap();
         g.get(&(addr.to_string(), channel)).map_or(0, |s| s.live)
+    }
+}
+
+/// A connection and the quota slot it occupies in its original pool.
+pub struct PooledConnection<'a, C> {
+    state: &'a Mutex<StateMap<C>>,
+    key: (String, Channel),
+    connection: Option<C>,
+    returned: bool,
+}
+
+impl<C> PooledConnection<'_, C> {
+    /// Return a healthy connection to its original worker and channel.
+    pub fn checkin(mut self) {
+        let mut states = self.state.lock().unwrap();
+        states
+            .get_mut(&self.key)
+            .unwrap()
+            .idle
+            .push(self.connection.take().unwrap());
+        self.returned = true;
+    }
+}
+
+impl<C> Deref for PooledConnection<'_, C> {
+    type Target = C;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().unwrap()
+    }
+}
+
+impl<C> DerefMut for PooledConnection<'_, C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection.as_mut().unwrap()
+    }
+}
+
+impl<C> Drop for PooledConnection<'_, C> {
+    fn drop(&mut self) {
+        if !self.returned {
+            drop(self.connection.take());
+            let mut states = self.state.lock().unwrap();
+            let state = states.get_mut(&self.key).unwrap();
+            state.live -= 1;
+            if state.live == 0 {
+                states.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -218,7 +241,7 @@ mod tests {
         // Control is still fully available -> bulk data can't starve control.
         let c0 = p.checkout("w1", Channel::Control).unwrap();
         assert_eq!(p.live_count("w1", Channel::Control), 1);
-        assert!(c0 == 2 || c0 == 3); // some fresh id
+        assert_eq!(*c0, 2);
     }
 
     #[test]
@@ -226,11 +249,12 @@ mod tests {
         let p = pool(4);
         let c = p.checkout("w1", Channel::Control).unwrap();
         assert_eq!(p.live_count("w1", Channel::Control), 1);
-        p.checkin("w1", Channel::Control, c);
+        let id = *c;
+        c.checkin();
         assert_eq!(p.idle_count("w1", Channel::Control), 1);
         // Next checkout reuses the idle connection: same id, no new open.
         let c2 = p.checkout("w1", Channel::Control).unwrap();
-        assert_eq!(c2, c);
+        assert_eq!(*c2, id);
         assert_eq!(p.idle_count("w1", Channel::Control), 0);
     }
 
@@ -240,10 +264,10 @@ mod tests {
         let _a = p.checkout("w1", Channel::Data).unwrap();
         let _b = p.checkout("w1", Channel::Data).unwrap();
         // Third exceeds the cap with none idle.
-        assert_eq!(
+        assert!(matches!(
             p.checkout("w1", Channel::Data),
             Err(CheckoutError::Exhausted)
-        );
+        ));
         // A different worker has its own budget.
         assert!(p.checkout("w2", Channel::Data).is_ok());
     }
@@ -253,24 +277,24 @@ mod tests {
         let mut connector = MockConnector::new();
         connector.fail = true;
         let p = Pool::new(connector, PoolConfig { max_per_channel: 1 });
-        assert_eq!(
+        assert!(matches!(
             p.checkout("w1", Channel::Control),
             Err(CheckoutError::Connect("connect refused"))
-        );
+        ));
         // The failed attempt must not leak a live slot.
         assert_eq!(p.live_count("w1", Channel::Control), 0);
     }
 
     #[test]
-    fn discard_frees_slot_for_a_replacement() {
+    fn dropping_checkout_frees_slot_for_a_replacement() {
         let p = pool(1);
-        let _c = p.checkout("w1", Channel::Data).unwrap();
-        assert_eq!(
+        let connection = p.checkout("w1", Channel::Data).unwrap();
+        assert!(matches!(
             p.checkout("w1", Channel::Data),
             Err(CheckoutError::Exhausted)
-        );
+        ));
         // Discard the broken connection, then a replacement can be opened.
-        p.discard("w1", Channel::Data);
+        drop(connection);
         assert_eq!(p.live_count("w1", Channel::Data), 0);
         assert!(p.checkout("w1", Channel::Data).is_ok());
     }

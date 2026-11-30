@@ -203,6 +203,10 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: admin }
             periodSeconds: 5
+            {{- if $ha }}
+            # Leave time for the coordinator's 3-second shared state deadline.
+            timeoutSeconds: 4
+            {{- end }}
             failureThreshold: 2
           resources:
             {{- toYaml .Values.coordinator.resources | nindent 12 }}

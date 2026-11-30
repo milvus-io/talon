@@ -1229,6 +1229,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unready_request_does_not_open_a_cold_namespace() {
+        use talon_transport::{data, DataErrorCode, FrameHeader, HEADER_LEN};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config();
+        let worker = open(dir.path(), &config, Arc::default());
+        let runtime = worker.default_runtime();
+        let obs = Arc::new(
+            crate::WorkerObservability::new(
+                "test".into(),
+                talon_core::NodeInfo {
+                    id: talon_core::NodeId::new("worker"),
+                    role: talon_core::NodeRole::Worker,
+                    address: "localhost:7001".into(),
+                },
+                "localhost:8001".into(),
+                config.capacity_bytes,
+                runtime.index.clone(),
+                runtime.inflight.clone(),
+            )
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_worker = worker.clone();
+        let server_obs = obs.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            crate::tokio_conn::handle_conn(stream, server_worker, server_obs)
+                .await
+                .unwrap();
+        });
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = data::encode_namespace_request(
+            7,
+            &data::NamespaceScopedRange {
+                namespace: NamespaceId::named("cold"),
+                request: request(),
+            },
+        )
+        .unwrap();
+        for ready in [false, true] {
+            obs.readiness().set_backend_ready(ready);
+            obs.readiness().set_store_ready(ready);
+            obs.readiness().set_control_registered(ready);
+            stream.write_all(&request).await.unwrap();
+            let mut header = [0; HEADER_LEN];
+            stream.read_exact(&mut header).await.unwrap();
+            let header = FrameHeader::decode(&header).unwrap();
+            assert_eq!(header.request_id, 7);
+            let mut reply = vec![0; header.length as usize];
+            stream.read_exact(&mut reply).await.unwrap();
+            if !ready {
+                assert_eq!(
+                    data::decode_error_payload(&reply).code,
+                    DataErrorCode::Unavailable
+                );
+            }
+            assert_eq!(
+                worker
+                    .namespace_runtimes()
+                    .iter()
+                    .any(|runtime| runtime.namespace().effective_name() == "cold"),
+                ready
+            );
+        }
+        drop(stream);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn compact_exact_pin_and_eviction_preserve_ordinary_block_policy() {
         let dir = tempfile::tempdir().unwrap();
         let config = WorkerConfig {

@@ -38,7 +38,7 @@ struct Settings {
     bind: SocketAddr,
     mode: GatewayMode,
     origin_auth: OriginAuthMode,
-    coordinator: String,
+    coordinator: Option<String>,
     block_size: u32,
     transfer_chunk_bytes: u32,
     placement_ttl_ms: u64,
@@ -123,7 +123,6 @@ impl Settings {
                 ));
             }
         }
-        let coordinator = required(&mut get, "TALON_COORDINATOR_ADDR")?;
         let block_size = parse_or(
             value(&mut get, "TALON_GATEWAY_BLOCK_SIZE"),
             "268435456",
@@ -163,6 +162,10 @@ impl Settings {
                     "TALON_GATEWAY_ROUTE must be cache, cache-only, or origin",
                 ))
             }
+        };
+        let coordinator = match route {
+            GatewayRoute::Origin => None,
+            _ => Some(required(&mut get, "TALON_COORDINATOR_ADDR")?),
         };
         let incoming_path_style = parse_bool(
             value(&mut get, "TALON_GATEWAY_PATH_STYLE").as_deref(),
@@ -407,12 +410,13 @@ impl ZoneReadObserver for ZoneReadMetrics {
 
 fn cache_reader(
     settings: &Settings,
+    coordinator: CoordinatorClient,
     zone: Option<String>,
     metrics: &GatewayMetrics,
 ) -> Arc<BlockReader> {
     Arc::new(
         BlockReader::new(
-            CoordinatorClient::new(&settings.coordinator),
+            coordinator,
             Arc::new(PlacementCache::new(settings.placement_ttl_ms)),
             settings.replicas,
         )
@@ -503,7 +507,7 @@ fn prepare_s3_origin(settings: &Settings) -> MainResult<S3Origin> {
 fn azure_adapter(
     settings: &Settings,
     origin: Arc<AzureBackend>,
-    cache: Arc<BlockReader>,
+    cache: Option<Arc<BlockReader>>,
 ) -> MainResult<Arc<dyn GatewayAdapter>> {
     if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
         return Err(invalid(
@@ -528,11 +532,11 @@ fn azure_adapter(
     config.max_block_bindings = settings.azure_max_block_bindings;
     config.block_binding_ttl =
         std::time::Duration::from_millis(settings.azure_block_binding_ttl_ms);
-    Ok(Arc::new(AzureBlobAdapter::new(
-        config,
-        cache as Arc<dyn AzureCache>,
-        origin,
-    )?))
+    let adapter = match cache {
+        Some(cache) => AzureBlobAdapter::new(config, cache as Arc<dyn AzureCache>, origin)?,
+        None => AzureBlobAdapter::origin_only(config, origin)?,
+    };
+    Ok(Arc::new(adapter))
 }
 
 /// The statically configured S3 origin keys, `None` when the environment
@@ -563,7 +567,7 @@ fn static_s3_credentials(settings: &Settings) -> MainResult<Option<S3Credentials
 fn s3_adapter(
     settings: &Settings,
     origin: Arc<S3Backend>,
-    cache: Arc<BlockReader>,
+    cache: Option<Arc<BlockReader>>,
 ) -> MainResult<Arc<dyn GatewayAdapter>> {
     if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
         return Err(invalid(
@@ -593,11 +597,11 @@ fn s3_adapter(
     config.default_route = settings.route;
     config.max_multipart_uploads = settings.s3_max_multipart_uploads;
     config.multipart_state_ttl = std::time::Duration::from_millis(settings.s3_multipart_ttl_ms);
-    Ok(Arc::new(S3Adapter::new(
-        config,
-        cache as Arc<dyn S3Cache>,
-        origin,
-    )?))
+    let adapter = match cache {
+        Some(cache) => S3Adapter::new(config, cache as Arc<dyn S3Cache>, origin)?,
+        None => S3Adapter::origin_only(config, origin)?,
+    };
+    Ok(Arc::new(adapter))
 }
 
 #[derive(Deserialize)]
@@ -990,14 +994,24 @@ async fn run() -> MainResult<()> {
     let credentials_observer: Arc<dyn CredentialsObserver> =
         Arc::new(OriginCredentialsObserver(metrics.clone()));
     let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
-    let resolved_zone = talon_backend::resolve_zone().await;
-    info!(
-        zone = ?resolved_zone.zone,
-        source = resolved_zone.source,
-        zone_affinity = settings.zone_affinity,
-        "deployment zone resolved"
-    );
-    let cache = cache_reader(&settings, resolved_zone.zone, &metrics);
+    let coordinator = settings.coordinator.as_deref().map(CoordinatorClient::new);
+    let cache = if let Some(coordinator) = &coordinator {
+        let resolved_zone = talon_backend::resolve_zone().await;
+        info!(
+            zone = ?resolved_zone.zone,
+            source = resolved_zone.source,
+            zone_affinity = settings.zone_affinity,
+            "deployment zone resolved"
+        );
+        Some(cache_reader(
+            &settings,
+            coordinator.clone(),
+            resolved_zone.zone,
+            &metrics,
+        ))
+    } else {
+        None
+    };
     let adapter = match settings.protocol.as_str() {
         "azure" => {
             if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
@@ -1014,7 +1028,7 @@ async fn run() -> MainResult<()> {
                 .await
                 .map_err(invalid)?;
             info!(source, "origin Azure credentials resolved");
-            azure_adapter(&settings, Arc::new(origin), Arc::clone(&cache))?
+            azure_adapter(&settings, Arc::new(origin), cache.clone())?
         }
         "s3" => {
             if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
@@ -1031,7 +1045,7 @@ async fn run() -> MainResult<()> {
                 .await
                 .map_err(invalid)?;
             info!(source, "origin S3 credentials resolved");
-            s3_adapter(&settings, Arc::new(origin), Arc::clone(&cache))?
+            s3_adapter(&settings, Arc::new(origin), cache.clone())?
         }
         _ => unreachable!("validated protocol"),
     };
@@ -1057,6 +1071,21 @@ async fn run() -> MainResult<()> {
         );
     }
     let listener = TcpListener::bind(settings.bind).await?;
+    let dependency_monitor = if settings.route == GatewayRoute::CacheOnly {
+        runtime.readiness().set_dependencies_ready(false);
+        let client = coordinator.expect("cache-only route has a coordinator");
+        let readiness = runtime.readiness().clone();
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                readiness.set_dependencies_ready(cache_dependencies_ready(&client).await);
+            }
+        }))
+    } else {
+        None
+    };
     info!(
         bind = %settings.bind,
         protocol = %settings.protocol,
@@ -1064,11 +1093,27 @@ async fn run() -> MainResult<()> {
         route = ?settings.route,
         "starting object-store gateway"
     );
-    match settings.tls {
-        Some(tls) => serve_tls(listener, runtime, tls, shutdown_signal()).await?,
-        None => serve(listener, runtime, shutdown_signal()).await?,
+    let result: MainResult<()> = match settings.tls {
+        Some(tls) => serve_tls(listener, runtime, tls, shutdown_signal())
+            .await
+            .map_err(Into::into),
+        None => serve(listener, runtime, shutdown_signal())
+            .await
+            .map_err(Into::into),
+    };
+    if let Some(monitor) = dependency_monitor {
+        monitor.abort();
     }
-    Ok(())
+    result
+}
+
+async fn cache_dependencies_ready(coordinator: &CoordinatorClient) -> bool {
+    use std::time::Duration;
+
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), coordinator.membership()).await,
+        Ok(Ok(nodes)) if nodes.iter().any(|node| !node.address.is_empty())
+    )
 }
 
 #[cfg(test)]
@@ -1311,7 +1356,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(trusted.origin_auth, OriginAuthMode::TrustedPassthrough);
-        assert!(s3_adapter(&trusted, test_s3_backend(), test_cache(&trusted)).is_err());
+        assert!(s3_adapter(&trusted, test_s3_backend(), Some(test_cache(&trusted))).is_err());
 
         assert!(settings(&[
             ("TALON_COORDINATOR_ADDR", "coordinator:7411"),
@@ -1333,9 +1378,19 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn only_cache_routes_require_a_coordinator() {
+        let origin = settings(&[("TALON_GATEWAY_ROUTE", "origin")]).unwrap();
+        assert!(origin.coordinator.is_none());
+        assert!(s3_adapter(&origin, test_s3_backend(), None).is_ok());
+        for route in ["cache", "cache-only"] {
+            assert!(settings(&[("TALON_GATEWAY_ROUTE", route)]).is_err());
+        }
+    }
+
     fn test_cache(settings: &Settings) -> Arc<BlockReader> {
         Arc::new(BlockReader::new(
-            CoordinatorClient::new(&settings.coordinator),
+            CoordinatorClient::new(settings.coordinator.as_deref().unwrap()),
             Arc::new(PlacementCache::new(settings.placement_ttl_ms)),
             1,
         ))
@@ -1470,7 +1525,7 @@ mod tests {
                 talon_backend::AzureCredentials::SharedKey("c2VjcmV0".into()),
                 Arc::new(ReqwestClient::new())
             )),
-            test_cache(&no_account)
+            Some(test_cache(&no_account))
         )
         .is_err());
 

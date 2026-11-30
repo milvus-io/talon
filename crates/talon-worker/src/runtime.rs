@@ -834,55 +834,58 @@ impl WorkerRuntime {
                         runtime.record_l2_hit();
                         return Ok(ServeOutcome::Sendfile(handle));
                     }
-                    let (admission, flight) = runtime.inflight.admit_traced(key.clone());
-                    if let Some(_guard) = admission {
-                        // The preceding leader may have published between lookup and admission.
-                        if let Some(handle) = small.get_range(&unit, 0, request.len).await? {
-                            runtime.record_l2_hit();
-                            return Ok(ServeOutcome::Sendfile(handle));
+                    let admission = runtime.inflight.admit_traced(key.clone());
+                    let flight = match admission {
+                        Err(flight) => flight,
+                        Ok(_guard) => {
+                            // The preceding leader may have published between lookup and admission.
+                            if let Some(handle) = small.get_range(&unit, 0, request.len).await? {
+                                runtime.record_l2_hit();
+                                return Ok(ServeOutcome::Sendfile(handle));
+                            }
+                            runtime.metrics.record_cache_miss();
+                            let started = Instant::now();
+                            let fetched = runtime
+                                .backend()?
+                                .fetch_range_if_match(
+                                    &request.object,
+                                    request.offset,
+                                    request.len,
+                                    (block.version.as_str() != UNCHECKED_VERSION)
+                                        .then_some(&block.version),
+                                )
+                                .await;
+                            let bytes = match fetched {
+                                Ok(bytes) => {
+                                    runtime.metrics.record_backend_fetch_success(
+                                        bytes.len() as u64,
+                                        started.elapsed(),
+                                    );
+                                    bytes
+                                }
+                                Err(error) => {
+                                    runtime
+                                        .metrics
+                                        .record_backend_fetch_error(started.elapsed());
+                                    return Err(error.into());
+                                }
+                            };
+                            anyhow::ensure!(
+                                bytes.len() as u64 == request.len,
+                                "short exact range fetch"
+                            );
+                            let state = runtime.page_lifecycle.block(&block);
+                            let gate = state.lock().await;
+                            small.put(&unit, bytes.clone()).await?;
+                            small.track_access(&unit)?;
+                            let _pin = runtime.lru.pin_guard(unit.clone());
+                            drop(gate);
+                            drop(state);
+                            runtime.enforce_capacity().await;
+                            return Ok(ServeOutcome::Bytes(bytes));
                         }
-                        runtime.metrics.record_cache_miss();
-                        let started = Instant::now();
-                        let fetched = runtime
-                            .backend()?
-                            .fetch_range_if_match(
-                                &request.object,
-                                request.offset,
-                                request.len,
-                                (block.version.as_str() != UNCHECKED_VERSION)
-                                    .then_some(&block.version),
-                            )
-                            .await;
-                        let bytes = match fetched {
-                            Ok(bytes) => {
-                                runtime.metrics.record_backend_fetch_success(
-                                    bytes.len() as u64,
-                                    started.elapsed(),
-                                );
-                                bytes
-                            }
-                            Err(error) => {
-                                runtime
-                                    .metrics
-                                    .record_backend_fetch_error(started.elapsed());
-                                return Err(error.into());
-                            }
-                        };
-                        anyhow::ensure!(
-                            bytes.len() as u64 == request.len,
-                            "short exact range fetch"
-                        );
-                        let state = runtime.page_lifecycle.block(&block);
-                        let gate = state.lock().await;
-                        small.put(&unit, bytes.clone()).await?;
-                        small.track_access(&unit)?;
-                        let _pin = runtime.lru.pin_guard(unit.clone());
-                        drop(gate);
-                        drop(state);
-                        runtime.enforce_capacity().await;
-                        return Ok(ServeOutcome::Bytes(bytes));
-                    }
-                    talon_telemetry::wait_for(&flight, runtime.inflight.wait(&key)).await;
+                    };
+                    flight.wait().await;
                 }
             })
             .await
@@ -1445,46 +1448,49 @@ impl WorkerRuntime {
                             return Ok(bytes);
                         }
                     }
-                    let (admission, flight) = runtime.inflight.admit_traced(key.clone());
-                    if let Some(_guard) = admission {
-                        runtime.metrics.record_cache_miss();
-                        let started = Instant::now();
-                        let result = runtime
-                            .backend()?
-                            .fetch_range_if_match(
-                                &request.object,
-                                0,
-                                object_len,
-                                (block.version.as_str() != UNCHECKED_VERSION)
-                                    .then_some(&block.version),
-                            )
-                            .await;
-                        let bytes = match result {
-                            Ok(bytes) => {
-                                runtime.metrics.record_backend_fetch_success(
-                                    bytes.len() as u64,
-                                    started.elapsed(),
-                                );
-                                bytes
+                    let admission = runtime.inflight.admit_traced(key.clone());
+                    let flight = match admission {
+                        Err(flight) => flight,
+                        Ok(_guard) => {
+                            runtime.metrics.record_cache_miss();
+                            let started = Instant::now();
+                            let result = runtime
+                                .backend()?
+                                .fetch_range_if_match(
+                                    &request.object,
+                                    0,
+                                    object_len,
+                                    (block.version.as_str() != UNCHECKED_VERSION)
+                                        .then_some(&block.version),
+                                )
+                                .await;
+                            let bytes = match result {
+                                Ok(bytes) => {
+                                    runtime.metrics.record_backend_fetch_success(
+                                        bytes.len() as u64,
+                                        started.elapsed(),
+                                    );
+                                    bytes
+                                }
+                                Err(e) => {
+                                    runtime
+                                        .metrics
+                                        .record_backend_fetch_error(started.elapsed());
+                                    return Err(e.into());
+                                }
+                            };
+                            anyhow::ensure!(
+                                bytes.len() as u64 == object_len,
+                                "short small object fetch"
+                            );
+                            runtime.commit_cached_block(&block, bytes.clone()).await?;
+                            if warm_only {
+                                return Ok(bytes::Bytes::new());
                             }
-                            Err(e) => {
-                                runtime
-                                    .metrics
-                                    .record_backend_fetch_error(started.elapsed());
-                                return Err(e.into());
-                            }
-                        };
-                        anyhow::ensure!(
-                            bytes.len() as u64 == object_len,
-                            "short small object fetch"
-                        );
-                        runtime.commit_cached_block(&block, bytes.clone()).await?;
-                        if warm_only {
-                            return Ok(bytes::Bytes::new());
+                            return runtime.range_from_fetched(&block, bytes, offset, len);
                         }
-                        return runtime.range_from_fetched(&block, bytes, offset, len);
-                    }
-                    talon_telemetry::wait_for(&flight, runtime.inflight.wait(&key)).await;
+                    };
+                    flight.wait().await;
                 }
             })
             .await
@@ -1571,14 +1577,15 @@ impl WorkerRuntime {
             }
 
             let key = LoadKey::Page(block.clone(), page);
-            let (admission, flight) = self.inflight.admit_traced(key);
-            if let Some(guard) = admission {
-                leader_run.push((slot, page, guard));
-            } else {
-                if !leader_run.is_empty() {
-                    leader_runs.push(std::mem::take(&mut leader_run));
+            let admission = self.inflight.admit_traced(key);
+            match admission {
+                Ok(guard) => leader_run.push((slot, page, guard)),
+                Err(flight) => {
+                    if !leader_run.is_empty() {
+                        leader_runs.push(std::mem::take(&mut leader_run));
+                    }
+                    followers.push((slot, page, flight));
                 }
-                followers.push((slot, page, flight));
             }
         }
         if !leader_run.is_empty() {
@@ -1633,8 +1640,7 @@ impl WorkerRuntime {
         // the existing same-page de-duplication behavior. If its leader failed,
         // retry that page directly, just as the prior per-page path did.
         for (slot, page, flight) in followers {
-            let key = LoadKey::Page(block.clone(), page);
-            talon_telemetry::wait_for(&flight, self.inflight.wait(&key)).await;
+            flight.wait().await;
             let entry = match self.cached_page(block, page, block_len).await? {
                 Some(bytes) => (bytes, true),
                 None => (
@@ -2064,9 +2070,9 @@ impl WorkerRuntime {
         len: u64,
     ) -> anyhow::Result<bytes::Bytes> {
         let key = LoadKey::Whole(block.clone());
-        let (admission, flight) = self.inflight.admit_traced(key.clone());
+        let admission = self.inflight.admit_traced(key.clone());
         match admission {
-            Some(guard) => {
+            Ok(guard) => {
                 // Leader: fetch and commit; the guard wakes waiters on drop
                 // (including on cancellation/panic).
                 let result = self.fetch_and_commit(request, block, true).await;
@@ -2074,28 +2080,28 @@ impl WorkerRuntime {
                 let bytes = result?;
                 self.range_from_fetched(block, bytes, offset, len)
             }
-            None => {
+            Err(flight) => {
                 // A peer is already fetching this block; wait for it and serve
                 // from cache rather than issuing a duplicate backend fetch.
-                talon_telemetry::wait_for(&flight, self.inflight.wait(&key)).await;
+                flight.wait().await;
                 if let Some(bytes) = self.cached_block_range(block, offset, len).await? {
                     return Ok(bytes);
                 }
                 // The leader's load failed (marker cleared, block still absent).
                 // Try to become the leader ourselves.
-                let (admission, flight) = self.inflight.admit_traced(key.clone());
+                let admission = self.inflight.admit_traced(key.clone());
                 match admission {
-                    Some(guard) => {
+                    Ok(guard) => {
                         let result = self.fetch_and_commit(request, block, true).await;
                         drop(guard);
                         let bytes = result?;
                         self.range_from_fetched(block, bytes, offset, len)
                     }
-                    None => {
+                    Err(flight) => {
                         // Another peer already restarted the load; wait once
                         // more, then, if still absent, fetch without holding
                         // admission to avoid an unbounded wait loop.
-                        talon_telemetry::wait_for(&flight, self.inflight.wait(&key)).await;
+                        flight.wait().await;
                         if let Some(bytes) = self.cached_block_range(block, offset, len).await? {
                             return Ok(bytes);
                         }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -137,95 +137,65 @@ impl Args {
     }
 }
 
-/// Connect the optional metadata store and derive what this cluster advertises.
-///
-/// A failure to reach a *configured* store is not fatal. ADR 0003 §6:
-///
-/// > TMS unavailability degrades TMS-backed features; it must not affect the
-/// > read path. Reads, cache hits and misses, placement lookups, and
-/// > write-through writes are unaffected. None consults TMS.
-///
-/// So an unreachable store still advertises its capabilities, with
-/// `store_reachable` false. Refusing to start would turn a metadata outage into
-/// a cache outage, which is the opposite of what §6 requires.
-async fn build_capabilities(
-    config: &CoordinatorConfig,
-) -> (
-    ClusterCapabilities,
-    Option<Arc<dyn talon_metadata::MetadataStore>>,
-) {
+/// Configured capabilities are visible while the metadata connection is being established.
+fn configured_capabilities(config: &CoordinatorConfig) -> ClusterCapabilities {
     #[cfg(feature = "etcd")]
-    {
-        let Some(metadata) = config.metadata.as_ref() else {
-            return (ClusterCapabilities::none(), None);
+    if config.metadata.is_some() {
+        return ClusterCapabilities {
+            advertised: talon_metadata::CapabilitySet::none()
+                .with(talon_metadata::Capability::HardLinks),
+            revision: talon_metadata::CapabilityRevision::new(1),
+            store_reachable: false,
         };
-        let store_config = talon_metadata::EtcdMetadataConfig {
+    }
+    let _ = config;
+    ClusterCapabilities::none()
+}
+
+type MetadataHandle = Arc<OnceLock<Arc<dyn MetadataStore>>>;
+
+fn spawn_metadata_monitor(
+    config: &CoordinatorConfig,
+    observability: Arc<CoordinatorObservability>,
+    handle: MetadataHandle,
+) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(feature = "etcd")]
+    if let Some(metadata) = &config.metadata {
+        let metadata = talon_metadata::EtcdMetadataConfig {
             endpoints: metadata.endpoints.clone(),
             prefix: metadata.prefix.clone(),
         };
-        match talon_metadata::EtcdMetadataStore::connect(&store_config).await {
-            Ok(store) => {
-                let advertised = store.capabilities();
-                let health = store.check_ready().await;
-                let store_reachable = health.as_ref().map(|h| h.ready).unwrap_or(false);
-                if store_reachable {
-                    tracing::info!(
-                        capabilities = %advertised,
-                        prefix = %metadata.prefix,
-                        "metadata store connected"
-                    );
-                } else {
-                    // Distinct from the "not configured" path below, as §6
-                    // requires: an operator must be able to tell an outage from
-                    // a deployment choice.
-                    tracing::warn!(
-                        capabilities = %advertised,
-                        prefix = %metadata.prefix,
-                        "metadata store configured but not ready; \
-                         TMS-backed features will fail closed"
-                    );
+        let interval = Duration::from_millis(config.state.heartbeat_interval_ms);
+        let timeout = Duration::from_millis(config.state.request_timeout_ms);
+        return Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if handle.get().is_none() {
+                    match tokio::time::timeout(
+                        timeout,
+                        talon_metadata::EtcdMetadataStore::connect(&metadata),
+                    )
+                    .await
+                    {
+                        Ok(Ok(store)) => {
+                            let _ = handle.set(Arc::new(store));
+                        }
+                        Ok(Err(error)) => tracing::warn!(%error, "metadata connection failed"),
+                        Err(_) => tracing::warn!("metadata connection timed out"),
+                    }
                 }
-                (
-                    ClusterCapabilities {
-                        advertised,
-                        revision: talon_metadata::CapabilityRevision::new(1),
-                        store_reachable,
-                    },
-                    Some(Arc::new(store) as Arc<dyn talon_metadata::MetadataStore>),
-                )
+                if let Some(store) = handle.get() {
+                    observability
+                        .refresh_metadata_reachability(store.as_ref())
+                        .await;
+                }
             }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    prefix = %metadata.prefix,
-                    "metadata store configured but unreachable; \
-                     TMS-backed features will fail closed"
-                );
-                // The capabilities an etcd-backed store would offer, reported as
-                // unreachable rather than absent. Dropping them here would make
-                // this indistinguishable from an unconfigured cluster and send
-                // clients the wrong errno (§4).
-                // No handle: the connection never succeeded, so there is
-                // nothing to sample. Reachability stays false until a restart,
-                // which is honest -- a store that was never reachable cannot be
-                // observed to recover through a handle that does not exist.
-                (
-                    ClusterCapabilities {
-                        advertised: talon_metadata::CapabilitySet::none()
-                            .with(talon_metadata::Capability::HardLinks),
-                        revision: talon_metadata::CapabilityRevision::new(1),
-                        store_reachable: false,
-                    },
-                    None,
-                )
-            }
-        }
+        }));
     }
-    #[cfg(not(feature = "etcd"))]
-    {
-        let _ = config;
-        (ClusterCapabilities::none(), None)
-    }
+    let _ = (config, observability, handle);
+    None
 }
 
 struct IdleWorkerConnection {
@@ -865,8 +835,7 @@ async fn run() -> anyhow::Result<()> {
         address: config.listen.clone(),
         role: NodeRole::Coordinator,
     };
-    let (capabilities, metadata_store) = build_capabilities(&config).await;
-    let mut observability = CoordinatorObservability::new(
+    let observability = CoordinatorObservability::new(
         config.cluster_id.clone(),
         node,
         config.admin_advertise.clone(),
@@ -874,10 +843,7 @@ async fn run() -> anyhow::Result<()> {
         store,
     )?
     .with_state_failure_grace(Duration::from_millis(config.state.unhealthy_after_ms))
-    .with_capabilities(capabilities);
-    if let Some(metadata_store) = metadata_store.clone() {
-        observability = observability.with_metadata_store(metadata_store);
-    }
+    .with_capabilities(configured_capabilities(&config));
     let observability = Arc::new(observability);
     observability.check_ready().await?;
     let state = Coordinator::new(
@@ -937,6 +903,9 @@ async fn run() -> anyhow::Result<()> {
         Duration::from_millis(config.state.heartbeat_interval_ms),
     );
 
+    let metadata = MetadataHandle::default();
+    let metadata_monitor =
+        spawn_metadata_monitor(&config, Arc::clone(&observability), Arc::clone(&metadata));
     let mut revision_propagation = None;
     let mut control_server = None;
     let secure_control_enabled = config.control_tls.is_some();
@@ -956,8 +925,10 @@ async fn run() -> anyhow::Result<()> {
         )?;
         let listener = TcpListener::bind(control_listen).await?;
         tracing::info!(listen = %control_listen, "coordinator serving worker mTLS control plane");
-        if let (Some(metadata), Some(policy)) =
-            (metadata_store.clone(), config.namespace_policy.clone())
+        if let Some(policy) = config
+            .namespace_policy
+            .clone()
+            .filter(|_| metadata_monitor.is_some())
         {
             revision_propagation = Some(spawn_revision_propagation(
                 Arc::clone(&observability),
@@ -1029,6 +1000,10 @@ async fn run() -> anyhow::Result<()> {
         let _ = membership_reconcile.await;
         instance_publication.abort();
         let _ = instance_publication.await;
+        if let Some(task) = metadata_monitor {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(task) = revision_propagation {
             task.abort();
             let _ = task.await;
@@ -1221,7 +1196,7 @@ fn spawn_self_heartbeat(
 
 fn spawn_revision_propagation(
     observability: Arc<CoordinatorObservability>,
-    metadata: Arc<dyn MetadataStore>,
+    metadata: MetadataHandle,
     channel: ControlTlsChannel,
     policy: ObjectNamespacePolicy,
     interval: Duration,
@@ -1231,9 +1206,11 @@ fn spawn_revision_propagation(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            let Some(store) = metadata.get() else {
+                continue;
+            };
             if let Err(error) =
-                propagate_mapping_revisions(&observability, metadata.as_ref(), &channel, &policy)
-                    .await
+                propagate_mapping_revisions(&observability, store.as_ref(), &channel, &policy).await
             {
                 tracing::warn!(%error, "mapping revision propagation pass failed closed");
             }

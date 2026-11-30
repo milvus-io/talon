@@ -429,7 +429,7 @@ impl AzureOrigin for AzureBackend {
 /// Azure protocol adapter over a Talon cache and scoped origin identity.
 pub struct AzureBlobAdapter {
     config: AzureAdapterConfig,
-    cache: Arc<dyn AzureCache>,
+    cache: Option<Arc<dyn AzureCache>>,
     origin: Arc<dyn AzureOrigin>,
     blocks: BlockRegistry,
 }
@@ -439,6 +439,25 @@ impl AzureBlobAdapter {
     pub fn new(
         config: AzureAdapterConfig,
         cache: Arc<dyn AzureCache>,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        Self::build(config, Some(cache), origin)
+    }
+
+    /// Construct an adapter for an origin route without a placement client.
+    pub fn origin_only(
+        config: AzureAdapterConfig,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        if config.default_route != GatewayRoute::Origin {
+            return Err("an adapter without a cache requires the origin route".into());
+        }
+        Self::build(config, None, origin)
+    }
+
+    fn build(
+        config: AzureAdapterConfig,
+        cache: Option<Arc<dyn AzureCache>>,
         origin: Arc<dyn AzureOrigin>,
     ) -> Result<Self, String> {
         config.validate().map_err(|error| error.message)?;
@@ -3045,7 +3064,9 @@ impl AzureBlobAdapter {
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
             self.blocks.remove(&object);
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3109,7 +3130,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_buffered_response(
             response,
@@ -3142,7 +3165,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&destination);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&destination);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3173,7 +3198,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3198,7 +3225,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() || response.status == 404 {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3302,15 +3331,19 @@ impl AzureBlobAdapter {
                 .await;
         }
 
-        let mut cache = match self.cache.stream(AzureCacheRequest {
-            object: &object,
-            version: &version,
-            object_size: size,
-            offset,
-            len,
-            block_size: self.config.block_size,
-            chunk_size: self.config.transfer_chunk_bytes,
-        }) {
+        let mut cache = match self
+            .cache
+            .as_ref()
+            .expect("cache route has a cache client")
+            .stream(AzureCacheRequest {
+                object: &object,
+                version: &version,
+                object_size: size,
+                offset,
+                len,
+                block_size: self.config.block_size,
+                chunk_size: self.config.transfer_chunk_bytes,
+            }) {
             Ok(cache) => cache,
             Err(error) if error.fallback_eligible() && route == GatewayRoute::Cache => {
                 return self

@@ -248,16 +248,19 @@ impl WorkerRuntime {
             if self.load_range_cached(block, 0, len, len) {
                 return Ok(());
             }
-            let (admission, flight) = self.inflight.admit_traced(key.clone());
-            if let Some(_guard) = admission {
-                self.metrics.record_cache_miss();
-                let bytes = self.fetch_and_commit(request, block, true).await?;
-                anyhow::ensure!(bytes.len() as u64 == len, "short load for {block}");
-                // Prewarm L2 directly; no response assembly or L1 slices retain
-                // the origin allocation after the payload reservation is returned.
-                return Ok(());
-            }
-            talon_telemetry::wait_for(&flight, self.inflight.wait(&key)).await;
+            let admission = self.inflight.admit_traced(key.clone());
+            let flight = match admission {
+                Err(flight) => flight,
+                Ok(_guard) => {
+                    self.metrics.record_cache_miss();
+                    let bytes = self.fetch_and_commit(request, block, true).await?;
+                    anyhow::ensure!(bytes.len() as u64 == len, "short load for {block}");
+                    // Prewarm L2 directly; no response assembly or L1 slices retain
+                    // the origin allocation after the payload reservation is returned.
+                    return Ok(());
+                }
+            };
+            flight.wait().await;
         }
     }
 
