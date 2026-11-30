@@ -389,13 +389,19 @@ fn frozen_snapshot_preserves_pages_and_pending_transaction_ids() {
     assert_eq!(entries[0].allocated, vec![(Some(PageIndex(0)), 4096)]);
     assert_eq!(entries[0].meta.disk_id, DiskId::new(2, 0).ok());
     assert_eq!(
-        restored.live.pending.read().unwrap()[&4].disk_id,
+        restored.live.pending.read().unwrap().transactions[&4].disk_id,
         DiskId::new(2, 0).ok()
     );
     restored
         .apply(6, Record::Resolve { transaction: 4 })
         .unwrap();
-    assert!(restored.live.pending.read().unwrap().is_empty());
+    assert!(restored
+        .live
+        .pending
+        .read()
+        .unwrap()
+        .transactions
+        .is_empty());
     assert!(restored.entries("paged").unwrap().unwrap().is_empty());
     assert_eq!(
         state.entries("paged").unwrap().unwrap()[0].allocated,
@@ -448,6 +454,245 @@ async fn sibling_begins_share_the_same_disk_id_before_either_completes() {
             .unwrap()
             .as_ref(),
         b"kept"
+    );
+    let rebound = catalog
+        .begin("paged", &key, Operation::Put { page: 0, len: 16 })
+        .await
+        .unwrap();
+    assert_eq!(rebound.disk_id, disk_id);
+}
+
+#[test]
+fn pending_overlap_index_is_restored_and_cleared_by_transaction() {
+    let id = block(0);
+    let begin = |store: &str, operation| Record::Begin {
+        intent: model::Intent {
+            store: store.into(),
+            block: id.clone(),
+            operation,
+            shard: Some(0),
+            disk_id: None,
+        },
+    };
+    let put = |page| begin("paged", Operation::Put { page, len: 16 });
+    let mut state = State::default();
+    state
+        .apply(
+            1,
+            Record::WholeStore {
+                path: "whole".into(),
+                page_size: 0,
+            },
+        )
+        .unwrap();
+    state
+        .apply(
+            2,
+            Record::PagedStore {
+                path: "paged".into(),
+                page_size: 4,
+            },
+        )
+        .unwrap();
+    state
+        .apply(3, begin("whole", Operation::PutWhole { len: 16 }))
+        .unwrap();
+    state.apply(4, put(0)).unwrap();
+    state.apply(5, put(1)).unwrap();
+    let mut restored = State::default();
+    for bytes in state.snapshot().unwrap() {
+        restored
+            .restore(State::decode_snapshot(&bytes.unwrap()).unwrap())
+            .unwrap();
+    }
+    assert!(restored.live.pending.read().unwrap().contains_whole(&id));
+    assert!(restored.apply(6, put(0)).is_err());
+    assert!(restored
+        .apply(6, begin("paged", Operation::DeleteBlock))
+        .is_err());
+    assert!(restored
+        .apply(6, begin("whole", Operation::DeleteBlock))
+        .is_err());
+    restored
+        .apply(6, Record::Resolve { transaction: 4 })
+        .unwrap();
+    restored.apply(7, put(0)).unwrap();
+    assert_eq!(
+        restored.live.pending.read().unwrap().transactions[&7].disk_id,
+        DiskId::new(4, 0).ok()
+    );
+    restored
+        .apply(
+            8,
+            Record::Complete {
+                transaction: 3,
+                allocated: 4096,
+            },
+        )
+        .unwrap();
+    assert!(!restored.live.pending.read().unwrap().contains_whole(&id));
+    restored
+        .apply(9, Record::Resolve { transaction: 5 })
+        .unwrap();
+    restored
+        .apply(10, Record::Resolve { transaction: 7 })
+        .unwrap();
+    restored
+        .apply(11, begin("paged", Operation::DeleteBlock))
+        .unwrap();
+    assert!(restored.apply(12, put(2)).is_err());
+    restored
+        .apply(12, Record::Resolve { transaction: 11 })
+        .unwrap();
+    restored.apply(13, put(2)).unwrap();
+    assert_eq!(
+        restored.live.pending.read().unwrap().transactions[&13].disk_id,
+        DiskId::new(13, 0).ok()
+    );
+}
+
+#[test]
+fn catalog_publishes_before_retiring_pending_intent() {
+    let mut state = State::default();
+    let id = block(0);
+    state
+        .apply(
+            1,
+            Record::WholeStore {
+                path: "whole".into(),
+                page_size: 0,
+            },
+        )
+        .unwrap();
+    state
+        .apply(
+            2,
+            Record::Begin {
+                intent: model::Intent {
+                    store: "whole".into(),
+                    block: id.clone(),
+                    operation: Operation::PutWhole { len: 16 },
+                    shard: Some(0),
+                    disk_id: None,
+                },
+            },
+        )
+        .unwrap();
+    let live = state.live.clone();
+    let pending = live.pending.read().unwrap();
+    let published = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            state
+                .apply(
+                    3,
+                    Record::Complete {
+                        transaction: 2,
+                        allocated: 4096,
+                    },
+                )
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let published = loop {
+            if live.disk_id(StoreKind::Whole, &id).is_some() {
+                break pending.contains_whole(&id);
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        drop(pending);
+        published
+    });
+    assert!(published);
+    assert!(!live.pending.read().unwrap().contains_whole(&id));
+}
+
+#[tokio::test]
+async fn catalog_fill_pins_both_policies_and_preserves_newer_read_age() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = open(root.path());
+    let paged = store(&catalog);
+    let index = Arc::new(catalog.index(4));
+    let policy = index.restore_lru();
+    let lifecycle = crate::page_lifecycle::PageLifecycle::with_index(index, true);
+    let id = block(0);
+    let page = PageIndex(0);
+    let state = lifecycle.block(&id);
+    let _gate = state.lock().await;
+    paged
+        .commit_page(&id, page, 16, Bytes::from_static(b"page"))
+        .await
+        .unwrap();
+    let reader = state.acquire(page).unwrap();
+    reader.record_access(100);
+    let (read, pin) = state.pin_catalog_fill(page, Some(50));
+    assert!(read.is_some() && pin.is_some());
+    assert!(state.candidate(page).is_none());
+    assert!(policy.block_candidates(&id).is_empty());
+    drop((read, pin));
+    assert!(state.candidate(page).is_none());
+    drop(reader);
+    let candidate = state.candidate(page).unwrap();
+    assert!(!state.claim(&candidate, 150, Some(60)));
+    assert_eq!(policy.block_candidates(&id).len(), 1);
+}
+
+#[test]
+#[ignore = "requires native io_uring"]
+fn native_catalog_pages_commit_concurrently_and_refill_after_directory_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = open(root.path());
+    catalog.register("paged", 4).unwrap();
+    let paged = Arc::new(
+        PagedBlockStore::open(root.path().join("paged"), 4)
+            .unwrap()
+            .with_catalog(catalog.clone(), "paged".into())
+            .with_uring(true)
+            .unwrap(),
+    );
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = tokio.enter();
+    monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let ring = talon_uring::LocalRing::enter();
+            let id = block(0);
+            let data = Bytes::from_static(b"page");
+            let (first, sibling) = tokio::join!(
+                paged.commit_page(&id, PageIndex(0), 16, data.clone()),
+                paged.commit_page(&id, PageIndex(1), 16, data.clone()),
+            );
+            first.unwrap();
+            sibling.unwrap();
+            let dir = paged.catalog_dir_for(&id).unwrap();
+            assert_eq!(std::fs::read(dir.join("0.page")).unwrap(), data);
+            assert_eq!(std::fs::read(dir.join("1.page")).unwrap(), data);
+            paged.evict_page_async(&id, PageIndex(0)).await.unwrap();
+            assert!(dir.exists());
+            paged.evict_page_async(&id, PageIndex(1)).await.unwrap();
+            assert!(!dir.exists());
+            paged
+                .commit_page(&id, PageIndex(0), 16, data.clone())
+                .await
+                .unwrap();
+            let replacement = paged.catalog_dir_for(&id).unwrap();
+            assert_ne!(replacement, dir);
+            assert_eq!(std::fs::read(replacement.join("0.page")).unwrap(), data);
+            catalog.checkpoint().await.unwrap();
+            ring.drain().await;
+        });
+    drop((paged, catalog));
+    assert_eq!(
+        open(root.path()).recover("paged").unwrap().unwrap().len(),
+        1
     );
 }
 
@@ -669,7 +914,13 @@ fn many_pending_intents_reconcile_inside_tokio_startup() {
                 let catalog = open(root.path());
                 assert!(catalog
                     .journal
-                    .query_blocking(|state| Ok(state.live.pending.read().unwrap().is_empty()))
+                    .query_blocking(|state| Ok(state
+                        .live
+                        .pending
+                        .read()
+                        .unwrap()
+                        .transactions
+                        .is_empty()))
                     .unwrap());
                 assert!(catalog.recover(path).unwrap().unwrap().is_empty());
             });

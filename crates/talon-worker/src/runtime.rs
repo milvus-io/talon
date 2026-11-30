@@ -2011,15 +2011,20 @@ impl WorkerRuntime {
                             );
                         }
                         let now = runtime.page_access_time();
-                        state.register(page, now, now.unwrap_or_default(), true);
-                        let unit = CacheUnit::Page(id.clone(), page);
+                        let (_read, _pin) = if runtime.index.uses_catalog() {
+                            state.pin_catalog_fill(page, now)
+                        } else {
+                            state.register(page, now, now.unwrap_or_default(), true);
+                            (
+                                state.acquire(page),
+                                runtime.lru.pin_guard(CacheUnit::Page(id.clone(), page)),
+                            )
+                        };
                         if !warm_only && runtime.l1.is_enabled() {
                             runtime.admit_l1_page(&id, page, bytes.into_bytes());
                         }
                         // Keep pressure handling owned by the worker too: cancellation
                         // must not leave a completed admission above capacity.
-                        let _read = state.acquire(page);
-                        let _pin = runtime.lru.pin_guard(unit);
                         drop(_gate);
                         let superseded = runtime.lru.superseded_candidates(&id);
                         runtime.unlink_units(superseded, 2).await;
@@ -2564,7 +2569,14 @@ impl WorkerRuntime {
                         }
                         talon_telemetry::record("talon.cache.committed_bytes", len);
                         // Pin before releasing the gate used by candidate validation.
-                        let _pin = runtime.lru.pin_guard(unit);
+                        let _pin = if !independent && runtime.index.uses_catalog() {
+                            runtime
+                                .index
+                                .compact_pin_guard(&unit)
+                                .map(crate::eviction::LruPin::compact)
+                        } else {
+                            runtime.lru.pin_guard(unit)
+                        };
                         drop(gate);
                         drop(state);
                         let superseded = runtime.lru.superseded_candidates(&id);
