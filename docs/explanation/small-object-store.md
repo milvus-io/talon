@@ -61,41 +61,42 @@ read invalidated a GC observation. Idle eviction applies to packed whole objects
 and exact ranges, including when paged L2 is disabled. Idle eviction and stale GC
 scan segment rows in bounded batches with independent cursors.
 
-The access-checkpoint interval flushes only dirty keys to `small/access.log`;
-graceful shutdown performs the same flush.
+Periodic checkpoints append dirty ages to `small/access.log`. The first flush
+and a log reaching `max(1 MiB, base snapshot size / 2)` rebuild
+`small/access.checkpoint` from current residents. Recovery also requests a
+rebuild when a live row lacks an age or needed clock repair.
 
-`small/access.checkpoint` is a full base snapshot. The first flush, migration
-from `TLSA0001`, or a log reaching `max(1 MiB, base snapshot size / 2)` rebuilds it
-from current residents. The compact policy reads and writes the existing formats
-in bounded batches, deriving each encoded key from the index when it is saved.
-Recovery also requests a base
-checkpoint when a resident key has no saved age, or an age needed clock repair,
-so repeated restarts do not keep granting that key a fresh idle window.
-Deleted identities disappear
-at compaction; until then recovery ignores them. Each delta contains the full
-encoded cache-unit key and a Unix-millisecond access time, with length and checksum
-framing (20 bytes plus the encoded key). There is no persistent item-ID map.
+Namespace Small Stores write compact snapshots (`TLSA0003`) and delta logs
+(`TLSL0002`). Checksummed frames group 32-bit payload offsets and Unix-millisecond
+timestamps by segment ID. A snapshot has a footer. Recovery applies ages to
+live rows inside durable segment prefixes. With a published compact base,
+relocation syncs translated destination ages before publishing Replace in the
+metadata journal. Periodic deltas leave the relocating source's dirty bits
+for Replace to transfer, and serialize only each append group with relocation.
+Scanning and byte pacing run outside that serialization. Without a base,
+relocation carries the ages in memory for the first full checkpoint.
+The keyed format uses `TLSA0002` and `TLSL0001`, with read support for
+`TLSA0001` snapshots. Switching access formats refreshes advisory idle windows.
 
-The compact checkpoint walks dirty bitmap groups. A flush resets markers before
-sampling so concurrent hits are either included or remain pending for a later
-checkpoint. Write failures request a new base snapshot from live recency.
+Snapshot publication syncs and renames the temporary file, then directory-syncs
+the new snapshot before replacing the log with its new-generation header.
+Recovery ignores a log from a different generation. Verified log damage
+keeps the validated ages and requires a full rewrite before another append.
+A base validation failure or a read I/O error starts fresh idle windows.
+The next full publication chooses a generation distinct from the existing log
+before replacing it. Startup and failed writes reclaim temporary access files.
+Allocation accounting includes those files and samples every synced delta group.
+A later flush retries a failed allocation sample even if it has no dirty rows.
 
-Snapshot publication uses temporary-file sync, rename and directory sync, then
-publishes an empty log for the same generation. A crash between these steps
-leaves a valid new snapshot and an old-generation log, which recovery ignores.
-Normal appends use one file sync per batch and share the background disk budget;
-accepted flushes finish even if their caller is cancelled. The format uses
-`TLSA0002` for snapshots and `TLSL0001` for logs. Older readers reject the new
-advisory snapshot and start fresh idle windows; they cannot consume its deltas.
-
-Recovery validates the base and log before applying ages, only to objects
-within recovered durable segment prefixes, including relocated objects. A torn
-final log frame retains the valid prefix and requests compaction before the
-next append. Checksum/format corruption grants fresh idle intervals with a
-warning; access metadata never establishes residency or makes payload recovery
-fail. Future timestamps are clamped to startup time after clock rollback.
-Downtime counts toward idle age, and a crash can lose unflushed accesses, so
-expiry remains approximate. Ordinary whole admissions preserve paged residency during active fills;
+Shutdown interrupts periodic byte and I/O waits and preserves the previous
+snapshot if a rewrite has yet to publish. After sealing payloads, shutdown
+attempts only incremental access flushes. Across namespaces, shutdown shares
+a one-second deadline for scanning and new I/O admission, with a 16 MiB cap per
+Small Store. Submitted groups finish writing and syncing under their grants.
+The same process can rebuild the base from live recency after an interrupted
+flush. Restart restores the durable prefix and can omit recent hits after a
+crash or a bounded graceful shutdown. Future timestamps are clamped to
+startup time after clock rollback. Downtime counts toward idle age. Ordinary whole admissions preserve paged residency during active fills;
 conflicting small and ordinary admissions are rejected under the block gate.
 
 Each namespace and credential scope owns its own store under its existing cache
@@ -212,10 +213,13 @@ committed data fail recovery closed. Removing a partial WAL tail is recovery
 repair. Payload tail truncation also occurs only during exclusive startup recovery,
 before any readers or writers can retain that file.
 
-Snapshots written before durable-prefix support remain readable: sealed segments
-derive their durable end from their length, and unsealed segments have no durable
-prefix. Older binaries cannot read the new flush/recovery records or snapshots;
-downgrades require a new empty cache root.
+Metadata snapshots use an allocator record, per-segment headers, and bounded
+packed-row batches with key-prefix dictionaries. This format breaks
+compatibility with earlier Small Store metadata snapshots. Opening an
+incompatible snapshot returns `InvalidData`. Use an empty cache root to upgrade
+or downgrade across the format boundary. Workers configured with
+`reset_incompatible_cache` can clear an incompatible cache and reopen it empty.
+Journal WAL record encoding is unchanged by the packed snapshot format.
 
 The engine and metadata writer both retain metadata proportional to resident
 objects. Keys are compact binary identities, but the writer's checkpoint state
@@ -227,19 +231,18 @@ not constant-time startup or a disk-only index.
 
 Before serving, the worker attaches access tokens to ordinary index entries and
 bulk-builds their shared LRU membership and block indexes. Packed rows contribute
-their resident charges through one shared lookup traversal that accumulates the
-totals for each append stream. Recovery restores persisted
-Small Store ages directly to those rows. Large ordinary caches use at most
+resident charges while startup builds the lookup and accumulates the totals
+for each append stream. Recovery restores persisted Small Store ages directly
+to those rows. Large ordinary caches use at most
 three CPU threads (including the initializing thread), and small namespaces stay
 serial. Paged lifecycle initialization skips whole objects.
 
 Small-store startup constructs locators while validating each recoverable payload's
-length. It reserves each ring's key directory from the recovered record counts
-and bulk-collects segment offset tables. Cross-ring uniqueness uses a temporary
-vector of fingerprints and borrowed key bytes collected during that same pass;
-sorting compares the full bytes on fingerprint collisions. No separate global
-key HashSet is built. All validation finishes before orphan payload cleanup or
-abandoned-segment resolution, and no runtime is published on failure.
+length. It reserves one namespace-wide key lookup from the recovered record counts
+and bulk-collects segment offset tables. Inserting recovered keys into the
+shared lookup checks cross-ring uniqueness, compares full keys on hash
+collisions, and computes per-ring resident charges. Validation finishes before
+orphan payload cleanup, abandoned-segment resolution, and runtime publication.
 
 The LRU's block membership and its idle/ownership scan queues share an immutable
 identity from an existing cache unit, instead of copying its path and version
@@ -334,17 +337,24 @@ mutations on that data stream without invalidating its previously durable prefix
 
 ## Snapshots and log reclamation
 
-At 64 MiB of log growth, or an explicit maintenance/shutdown checkpoint, the
-stream drains preceding writes and syncs them, creates the next log generation,
-and publishes CURRENT with the old snapshot and both log generations before
-acknowledging any append in the new log. It captures metadata at that boundary.
+At 64 MiB of log growth, or an explicit maintenance checkpoint, the
+stream drains preceding writes and captures metadata at that cut. The writer
+then syncs the current WAL before rotating it or preparing a mirrored tail.
+Ordinary rotation publishes CURRENT with the old snapshot and the added WAL before
+accepting appends into the new WAL. At 64 retained WALs, appends continue in the
+current WAL and are mirrored to a staged tail. After syncing both tails, the writer
+publishes CURRENT selecting the new snapshot and its post-cut tail together.
 Segment metadata maps use copy-on-write while a separate CPU thread encodes the
 frozen state into a bounded chunk channel, without a full encoded snapshot
 buffer. One snapshot can be in progress per stream; the shared service permits
 at most two encoders/writers at once while other streams keep appending. Its asynchronous
-write and fsync overlap appends to the new log; snapshot encoding does not run on
+write and fsync overlap WAL appends. The CPU thread keeps snapshot encoding off
 the log reactor. The first mutation of a shared segment map may copy that map,
-so snapshotting still has CPU/memory cost.
+so snapshotting still has CPU/memory cost. Small Store opens defer checkpoints
+until the recovered catalog has been activated and payloads reconciled. On
+shutdown the worker stops metadata snapshots, then attempts to durably seal
+every active data stream before the final access and catalog checkpoints.
+The resulting WAL remains replayable when the metadata snapshot was cancelled.
 
 Publication writes and syncs the snapshot, syncs the metadata directory, atomically
 replaces `metadata/CURRENT` with the new snapshot and tail set, and syncs its

@@ -55,6 +55,7 @@ pub trait Machine: Send + 'static {
     fn snapshot(&self) -> io::Result<Self::Snapshot>;
     fn decode_snapshot(bytes: &[u8]) -> io::Result<Self::SnapshotRecord>;
     fn restore(&mut self, record: Self::SnapshotRecord) -> io::Result<()>;
+    fn finish_snapshot_restore(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 // Startup-only blocking methods.
@@ -69,9 +70,23 @@ handle.query_blocking(|machine: &M| -> io::Result<R>) -> io::Result<R>;
 handle.append(record, Ack) -> io::Result<Lsn>;
 handle.query(|machine: &M| -> io::Result<R>) -> io::Result<R>;
 handle.checkpoint() -> io::Result<()>;
+handle.start_checkpoints();
+handle.stop_checkpoints();
 handle.poison();
 handle.allocated_bytes() -> u64;
 ```
+
+`StreamOptions::defer_checkpoints` holds automatic and explicit checkpoints
+while startup appends and queries continue. `Handle::start_checkpoints()` wakes
+the writer as soon as the adapter is ready. `Handle::stop_checkpoints()` is
+one-way. It interrupts checkpoint waits, stops new snapshot admission, and
+cancels pacing and I/O admission for snapshots and garbage collection. Durable
+appends can continue. Once publication starts, the writer finishes switching to
+the WAL selected by CURRENT even if a waiting caller receives `Interrupted`.
+A terminal writer failure requires reopen and takes precedence over an explicit
+checkpoint stop.
+Recovery calls `Machine::finish_snapshot_restore()` after validating the
+snapshot frame count and before replaying the WAL.
 
 Startup synchronous bridges wrap their entire future in
 `tokio::task::unconstrained` before `futures::executor::block_on`. A caller
@@ -123,14 +138,34 @@ an explicit bounded list of logs to replay. Rotation creates and syncs the next
 log, then durably publishes the old snapshot plus old and new log recovery set
 before allowing acknowledgements in the new log. One snapshot per stream can
 be in progress, with at most two snapshot encoders/writers active per service.
-Streams waiting for a snapshot slot continue accepting log appends. Its frozen state corresponds exactly to the rotation boundary.
-Encoding streams bounded chunks from a CPU thread while new appends continue.
+Streams waiting for a snapshot slot continue accepting log appends. Each cut
+freezes state at a WAL file boundary. Encoding streams bounded chunks from a
+CPU thread while new appends go into the new WAL. If a snapshot is interrupted,
+recovery replays every retained WAL against the last published snapshot.
+The active WAL's validated length after reopen is the byte count used for the
+next automatic checkpoint.
+
+At the 64-WAL limit, appends continue on the published WAL and are mirrored into
+a temporary WAL starting at the cut. Durable acknowledgements still depend on
+the published WAL. After snapshot encoding and its maintenance waits finish,
+the writer drains already accepted I/O and syncs both WALs. It then publishes
+the snapshot and mirrored tail together in CURRENT. Replay starts at byte zero
+of whichever tail CURRENT selects. An interrupted cut leaves the old recovery
+set available without consuming another generation slot.
 
 Publication syncs the new snapshot and its directory, then atomically replaces
 and directory-syncs CURRENT with the new snapshot and tail log set. Only then
-can obsolete files be deleted. Exact pending cleanup paths must remain
-recoverable across interruption of cleanup. Journal recovery and cleanup use
-these explicit names; they do not discover generations by listing directories.
+can obsolete files be deleted. Appends can proceed while cleanup waits for the
+deletion budget. Exact pending cleanup paths must remain recoverable across
+interruption of cleanup. Journal recovery and cleanup use explicit names.
+
+The intermediate PR build at `6d275a05` could publish a snapshot whose selected
+WAL still started with records covered by the snapshot. Upgrading that cache
+fails the strict LSN check. With `reset_incompatible_cache` enabled, the Worker
+resets the cache. With the setting disabled, startup fails closed. New
+checkpoints keep the baseline CURRENT and frame formats and can be read by the
+baseline journal with a compatible state machine. The packed Small Store
+snapshot has its own compatibility boundary.
 
 Checksum and adapter decoding run in a bounded parallel recovery pipeline;
 framing and state application retain file order. The CPU budget includes the
@@ -157,6 +192,9 @@ TTI checkpoints, capacity eviction and garbage-ratio policy. Insert requests
 `Durable` after their required data/directory ordering. Flush records a recoverable
 prefix without sealing the active segment. Snapshots retain its durable end and
 any pending tail; startup trims the tail before durably finalizing the prefix.
+Small Store starts checkpoints after catalog activation and payload
+reconciliation. Shutdown stops snapshots, attempts every stream's durable
+payload seal, then flushes bounded access deltas before the catalog checkpoint.
 Small objects are not also recorded in
 the paged catalog. Each adapter decides which state is safe to recover.
 

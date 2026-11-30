@@ -50,7 +50,7 @@ async fn clocks_are_allocated_only_when_enabled_and_restore_persisted_ages() {
             .unwrap();
         assert!(store.access(&id(2)).unwrap().last_access() > 0);
         store.maintain(true).await.unwrap();
-        store.checkpoint_access(None).await.unwrap();
+        store.checkpoint_access(None, None).await.unwrap();
     }
     let (store, policy) = untracked(root.path());
     assert_eq!(store.access(&id(1)).unwrap().last_access(), 0);
@@ -96,7 +96,7 @@ async fn put(store: &Arc<SmallObjectStore>, id: &BlockId) -> AccessHandle {
     store.access(id).unwrap()
 }
 async fn flush(store: &Arc<SmallObjectStore>) {
-    store.checkpoint_access(None).await.unwrap();
+    store.checkpoint_access(None, None).await.unwrap();
 }
 fn log(root: &Path) -> HashMap<CacheUnit, u64> {
     let bytes = std::fs::read(root.join(LOG)).unwrap();
@@ -121,12 +121,839 @@ fn open_compact(root: &Path) -> (Arc<SmallObjectStore>, Arc<Lru>) {
 }
 
 fn compact_age(store: &SmallObjectStore, key: &BlockId) -> u64 {
+    store.compact_access_age(key)
+}
+
+fn set_compact_age(store: &SmallObjectStore, key: &BlockId, age: u64) {
     let catalog = store.journal.model.0.read().unwrap();
     let slot = catalog
         .find(&key.view(), super::super::lookup::VISIBLE)
         .unwrap();
-    let (recency, time) = catalog.recency_at(slot).unwrap();
-    recency.time(time.load(Ordering::Relaxed))
+    catalog
+        .recency_at(slot)
+        .unwrap()
+        .1
+        .store(age, Ordering::Relaxed);
+}
+
+#[tokio::test]
+async fn compact_access_does_not_persist_ages_for_unacknowledged_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("metadata/journal.00000000000000000001");
+    let key = id(1);
+    let cold = access_millis() - 30_000;
+    let (lost_address, durable_wal_len) = {
+        let (store, _) = open_compact(dir.path());
+        let durable_wal_len = std::fs::metadata(&wal).unwrap().len();
+        store.put(&key, Bytes::from_static(b"old")).await.unwrap();
+        let loc = store.lookup_entry(&key).unwrap().unwrap();
+        set_compact_age(&store, &key, cold);
+        // Model application precedes the durable ack. Simulate that window.
+        store
+            .journal
+            .append(
+                journal::Event::Flush {
+                    segment: loc.segment,
+                    durable_end: loc.offset + loc.stored_len(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        flush(&store).await;
+        assert_eq!(
+            std::fs::metadata(dir.path().join(FILE)).unwrap().len(),
+            HEADER + 12
+        );
+        store.track_access(&key).unwrap();
+        flush(&store).await;
+        assert!(compact::read_log(dir.path()).is_empty());
+        ((loc.segment, loc.offset), durable_wal_len)
+    };
+
+    talon_journal::JournalService::wait_for_retiring(dir.path()).unwrap();
+    // Model power loss of both the WAL tail and the new payload directory
+    // entries, while the independently synced access files survive.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(durable_wal_len)
+        .unwrap();
+    for shard in std::fs::read_dir(dir.path().join("data")).unwrap() {
+        std::fs::remove_dir_all(shard.unwrap().path()).unwrap();
+    }
+    let replacement = id(2);
+    {
+        let (store, _) = open_compact(dir.path());
+        assert!(!store.contains(&key));
+        store
+            .put(&replacement, Bytes::from_static(b"new"))
+            .await
+            .unwrap();
+        let loc = store.lookup_entry(&replacement).unwrap().unwrap();
+        assert_eq!((loc.segment, loc.offset), lost_address);
+        store.maintain(true).await.unwrap();
+    }
+    let (store, _) = open_compact(dir.path());
+    assert!(compact_age(&store, &replacement) > cold);
+}
+
+#[tokio::test]
+async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_failure() {
+    use std::io::Write;
+
+    for scenario in [
+        "torn",
+        "missing",
+        "stale",
+        "open-failure",
+        "sync-failure",
+        "missing-sync-failure",
+        "allocation-retry",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = id(3);
+        let cold = access_millis() - 30_000;
+        let log = dir.path().join(LOG);
+        let source;
+        {
+            let (store, policy) = open_compact(dir.path());
+            for n in 0..6 {
+                store
+                    .put(&id(n), Bytes::from(vec![n as u8; 48 << 10]))
+                    .await
+                    .unwrap();
+            }
+            store.maintain(true).await.unwrap();
+            source = store.lookup_entry(&key).unwrap().unwrap().segment;
+            set_compact_age(&store, &key, cold);
+            flush(&store).await;
+            for n in 0..3 {
+                store.delete(&id(n)).await.unwrap();
+                policy.remove(&CacheUnit::Whole(id(n)));
+            }
+        }
+        match scenario {
+            "torn" => {
+                let mut tail = [0; 96];
+                tail[..4].copy_from_slice(&120_u32.to_le_bytes());
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log)
+                    .unwrap()
+                    .write_all(&tail)
+                    .unwrap();
+            }
+            "missing" | "missing-sync-failure" => std::fs::remove_file(&log).unwrap(),
+            "stale" => {
+                let mut bytes = std::fs::read(&log).unwrap();
+                bytes[8..16].copy_from_slice(&99u64.to_le_bytes());
+                std::fs::write(&log, bytes).unwrap();
+            }
+            _ => {}
+        }
+        let (store, _) = open_compact(dir.path());
+        assert_eq!(compact_age(&store, &key), cold, "{scenario}");
+        if scenario == "torn" {
+            let unchanged = std::fs::read(&log).unwrap();
+            let journal_position = || {
+                (
+                    store.journal.next.load(Ordering::Relaxed),
+                    store.journal.model.0.read().unwrap().applied_lsn,
+                )
+            };
+            let before = journal_position();
+            let budget = crate::background::BackgroundBudget::new(&Default::default());
+            assert!(!store
+                .maintain_with_budget(false, Some(budget.clone()))
+                .await
+                .unwrap());
+            assert_eq!(budget.charged_bytes(), 0);
+            assert_eq!(journal_position(), before);
+            assert!(store.streams()[0]
+                .state
+                .lock()
+                .await
+                .compaction_deletes
+                .is_none());
+            assert_eq!(std::fs::read(&log).unwrap(), unchanged);
+            assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
+
+            // Routine maintenance ranks by age. The older, partially live
+            // source must not prevent reclaiming this younger empty segment.
+            let younger = store.lookup_entry(&id(5)).unwrap().unwrap().segment;
+            assert!(younger > source);
+            store.delete(&id(5)).await.unwrap();
+            assert!(store.maintain(false).await.unwrap());
+            let stream = &store.streams()[0];
+            assert!(!stream.state.lock().await.segments.contains_key(&younger));
+            assert_eq!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
+            assert_eq!(std::fs::read(&log).unwrap(), unchanged);
+            flush(&store).await;
+        }
+        if scenario.ends_with("failure") {
+            let saved = log.with_extension("saved");
+            if scenario == "open-failure" {
+                std::fs::rename(&log, &saved).unwrap();
+            } else {
+                store
+                    .journal
+                    .control
+                    .fail_access_sync
+                    .store(true, Ordering::Relaxed);
+            }
+            assert!(!store.maintain(false).await.unwrap(), "{scenario}");
+            assert_eq!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
+            assert_eq!(compact_age(&store, &key), cold, "{scenario}");
+            if scenario == "missing-sync-failure" {
+                let disk = store.journal.access.disk.lock().unwrap();
+                assert_eq!(disk.log_bytes, Some(HEADER));
+            }
+            if scenario == "open-failure" {
+                std::fs::rename(saved, &log).unwrap();
+            } else {
+                let other = id(4);
+                assert_eq!(store.lookup_entry(&other).unwrap().unwrap().segment, source);
+                store.delete(&other).await.unwrap();
+            }
+        }
+        if scenario == "allocation-retry" {
+            store
+                .journal
+                .access
+                .fail_allocated
+                .store(true, Ordering::Relaxed);
+        }
+        assert!(store.maintain(false).await.unwrap(), "{scenario}");
+        assert_ne!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
+        assert!(!compact::read_log(dir.path()).is_empty(), "{scenario}");
+        assert!(
+            store
+                .journal
+                .access
+                .disk
+                .lock()
+                .unwrap()
+                .log_bytes
+                .is_some(),
+            "{scenario}"
+        );
+        if scenario == "allocation-retry" {
+            let access = &store.journal.access;
+            assert!(access.allocation_dirty.load(Ordering::Relaxed));
+            let translated = std::fs::read(&log).unwrap();
+            flush(&store).await;
+            assert_eq!(std::fs::read(&log).unwrap(), translated);
+            assert!(!access.allocation_dirty.load(Ordering::Relaxed));
+            assert_eq!(access.allocated_bytes(), allocated(dir.path()).unwrap());
+        }
+        drop(store);
+
+        // Reopening must select the destination and its translated ages.
+        let (reopened, _) = open_compact(dir.path());
+        assert_ne!(
+            reopened.lookup_entry(&key).unwrap().unwrap().segment,
+            source
+        );
+        assert_eq!(compact_age(&reopened, &key), cold, "{scenario}");
+        assert!(
+            reopened
+                .journal
+                .access
+                .disk
+                .lock()
+                .unwrap()
+                .log_bytes
+                .is_some(),
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn access_temporary_files_count_toward_allocation_and_are_reclaimed_on_open() {
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut blocks = 0;
+        for name in [SNAPSHOT_TEMP, LOG_TEMP] {
+            let path = root.join(name);
+            std::fs::write(&path, vec![1; 65536]).unwrap();
+            blocks += std::fs::metadata(&path).unwrap().blocks();
+        }
+        assert_eq!(allocated(root).unwrap(), blocks * 512);
+        let store = if compact {
+            open_compact(root).0
+        } else {
+            open(root)
+        };
+        assert!(!root.join(SNAPSHOT_TEMP).exists());
+        assert!(!root.join(LOG_TEMP).exists());
+        assert_eq!(store.journal.access.allocated_bytes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn compact_generation_rollover_never_revives_the_preceding_log() {
+    for generation in [u64::MAX - 1, u64::MAX] {
+        for has_base in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let key = id(1);
+            {
+                let (store, _) = open_compact(root);
+                store
+                    .put(&key, Bytes::from_static(b"payload"))
+                    .await
+                    .unwrap();
+                store.maintain(true).await.unwrap();
+                flush(&store).await;
+                store.track_access(&key).unwrap();
+                flush(&store).await;
+            }
+            let old_log = root.join(LOG);
+            let mut bytes = std::fs::read(&old_log).unwrap();
+            bytes[8..HEADER as usize].copy_from_slice(&generation.to_le_bytes());
+            std::fs::write(&old_log, &bytes).unwrap();
+            let base = root.join(FILE);
+            if has_base {
+                let mut snapshot = std::fs::read(&base).unwrap();
+                snapshot[8..HEADER as usize].copy_from_slice(&generation.to_le_bytes());
+                std::fs::write(&base, snapshot).unwrap();
+            } else {
+                std::fs::remove_file(&base).unwrap();
+            }
+
+            let (store, _) = open_compact(root);
+            assert_eq!(store.journal.access.has_base(), has_base);
+            let cold = access_millis() - 20_000;
+            set_compact_age(&store, &key, cold);
+            store.journal.access.disk.lock().unwrap().full = true;
+            let expected = generation.checked_add(1).unwrap_or(1);
+            // Stop after publishing the base but before replacing the old log.
+            std::fs::create_dir(root.join(LOG_TEMP)).unwrap();
+            assert!(store.checkpoint_access(None, None).await.is_err());
+            assert_eq!(
+                store.journal.access.disk.lock().unwrap().generation,
+                expected
+            );
+            assert_eq!(std::fs::read(&old_log).unwrap(), bytes);
+            std::fs::remove_dir(root.join(LOG_TEMP)).unwrap();
+            drop(store);
+
+            let (reopened, _) = open_compact(root);
+            assert_eq!(compact_age(&reopened, &key), cold);
+            reopened.journal.access.disk.lock().unwrap().full = true;
+            flush(&reopened).await;
+            let next = expected.checked_add(1).unwrap_or(1);
+            assert_eq!(
+                reopened.journal.access.disk.lock().unwrap().generation,
+                next
+            );
+            assert!(compact::read_log(root).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_log_read_errors_start_fresh_without_editing_the_unverified_log() {
+    use std::io::Read;
+
+    struct ReadFault {
+        data: std::io::Cursor<Vec<u8>>,
+        remaining: usize,
+    }
+    impl Read for ReadFault {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                // Even an I/O error with this kind is distinct from a
+                // checksum or length failure that the decoder observed.
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let limit = buffer.len().min(self.remaining);
+            let n = self.data.read(&mut buffer[..limit])?;
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (store, _) = open_compact(root);
+    let first = id(1);
+    let second = id(2);
+    let cold = access_millis() - 30_000;
+    for key in [&first, &second] {
+        store
+            .put(key, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        set_compact_age(&store, key, cold);
+    }
+    store.maintain(true).await.unwrap();
+    flush(&store).await;
+    set_compact_age(&store, &first, cold + 100);
+    store.track_access(&first).unwrap();
+    flush(&store).await;
+    let first_age = compact_age(&store, &first);
+    let first_end = std::fs::metadata(root.join(LOG)).unwrap().len() as usize;
+    store.track_access(&second).unwrap();
+    flush(&store).await;
+    let good_log = std::fs::read(root.join(LOG)).unwrap();
+    drop(store);
+
+    for at in [0, first_end + 1] {
+        let (store, _) = open_compact(root);
+        store.restore_compact_access_with_log(|_| {
+            Ok(Some(ReadFault {
+                data: std::io::Cursor::new(good_log.clone()),
+                remaining: at,
+            }))
+        });
+        assert_eq!(
+            compact_age(&store, &first),
+            store
+                .journal
+                .model
+                .0
+                .read()
+                .unwrap()
+                .recency
+                .as_ref()
+                .unwrap()
+                .started
+        );
+        assert!(!store.journal.access.has_base());
+        assert_eq!(store.journal.access.relocation_bytes(2), 0);
+        assert_eq!(std::fs::read(root.join(LOG)).unwrap(), good_log);
+    }
+
+    let mut damaged = good_log;
+    damaged[first_end + 4] ^= 1; // checksum, after the first verified frame
+    std::fs::write(root.join(LOG), &damaged).unwrap();
+    let (store, _) = open_compact(root);
+    assert_eq!(compact_age(&store, &first), first_age);
+    assert_eq!(compact_age(&store, &second), cold);
+    assert!(store.journal.access.has_base());
+    assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
+    assert_eq!(std::fs::read(root.join(LOG)).unwrap(), damaged);
+    flush(&store).await;
+    assert!(compact::read_log(root).is_empty());
+}
+
+#[tokio::test]
+async fn compact_generation_reset_retries_header_io_lazily() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = id(1);
+    {
+        let (store, _) = open_compact(root);
+        store
+            .put(&key, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        store.maintain(true).await.unwrap();
+        flush(&store).await;
+    }
+    let prior_base = std::fs::read(root.join(FILE)).unwrap();
+    let log = root.join(LOG);
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap(); // opening succeeds, reading fails
+    let (store, _) = open_compact(root);
+    assert!(!store.journal.access.has_base());
+    assert!(store.checkpoint_access(None, None).await.is_err());
+    assert_eq!(std::fs::read(root.join(FILE)).unwrap(), prior_base);
+    assert!(log.is_dir());
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::write(&log, header(b"TLSL0002", u64::MAX)).unwrap();
+    flush(&store).await;
+    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 1);
+    assert!(compact::read_log(root).is_empty());
+}
+
+#[tokio::test]
+async fn clean_compact_delta_retries_a_failed_allocation_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_compact(dir.path());
+    let access = &store.journal.access;
+    access.fail_allocated.store(true, Ordering::Relaxed);
+    assert_eq!(
+        store
+            .checkpoint_access(None, None)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "injected access stat failure"
+    );
+    let state = *access.disk.lock().unwrap();
+    assert!(!state.full);
+    let actual = allocated(dir.path()).unwrap();
+    assert!(actual > access.allocated_bytes());
+    flush(&store).await;
+    assert_eq!(access.allocated_bytes(), actual);
+    assert_eq!(access.disk.lock().unwrap().generation, state.generation);
+    assert_eq!(access.disk.lock().unwrap().log_bytes, state.log_bytes);
+}
+
+#[tokio::test]
+async fn stopped_delta_exits_while_the_log_writer_is_still_held() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_compact(dir.path());
+    let key = id(1);
+    store
+        .put(&key, Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+    store.maintain(true).await.unwrap();
+    flush(&store).await;
+    store.track_access(&key).unwrap();
+    let access = &store.journal.access;
+    // A previous stat failure leaves a sample pending for the flush wrapper.
+    access.allocation_dirty.store(true, Ordering::Relaxed);
+    let _writer = access.log_write.lock().await;
+    let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
+        background_io_concurrency: 1,
+        background_io_max_mb_per_sec: 0,
+        ..Default::default()
+    });
+    let (stop, stopped) = watch::channel(false);
+    let handle = store.clone();
+    let grant = budget.clone();
+    let checkpoint =
+        tokio::spawn(async move { handle.checkpoint_access(Some(grant), Some(&stopped)).await });
+    let wait = Duration::from_secs(2);
+    tokio::time::timeout(wait, async {
+        while budget.available_io() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send_replace(true);
+    let error = tokio::time::timeout(wait, checkpoint)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(access.allocation_dirty.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn compact_shutdown_saves_a_clean_delta_and_bounds_io_admission() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_compact(dir.path());
+    let key = id(1);
+    store
+        .put(&key, Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+    store.maintain(true).await.unwrap();
+    set_compact_age(&store, &key, access_millis() - 20_000);
+    flush(&store).await;
+    assert!(!store.journal.access.disk.lock().unwrap().full);
+    store.track_access(&key).unwrap();
+    let age = compact_age(&store, &key);
+    let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
+        background_io_concurrency: 1,
+        background_io_max_mb_per_sec: 0,
+        ..Default::default()
+    });
+    store
+        .checkpoint_access_on_shutdown(
+            Some(budget.clone()),
+            TokioInstant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let state = *store.journal.access.disk.lock().unwrap();
+    assert!(!state.full);
+    assert_eq!(budget.charged_bytes(), state.log_bytes.unwrap() - HEADER);
+    assert_eq!(compact::read_log(dir.path())[0].2, age);
+
+    store.track_access(&key).unwrap();
+    let _io = budget.io().await;
+    let error = store
+        .checkpoint_access_on_shutdown(
+            Some(budget.clone()),
+            TokioInstant::now() + Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let stopped = *store.journal.access.disk.lock().unwrap();
+    assert!(stopped.full);
+    assert_eq!(stopped.log_bytes, state.log_bytes);
+    assert_eq!(compact::read_log(dir.path()).len(), 1);
+    drop(store);
+    let (reopened, _) = open_compact(dir.path());
+    assert_eq!(compact_age(&reopened, &key), age);
+}
+
+#[tokio::test]
+async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_compact(dir.path());
+    let rows = 24_000;
+    let first = id(0);
+    let last = id(rows - 1);
+    let cold = access_millis() - 30_000;
+    for n in rows..rows + 6 {
+        store
+            .put(&id(n), Bytes::from(vec![0; 48 << 10]))
+            .await
+            .unwrap();
+    }
+    for n in 0..rows {
+        store.put(&id(n), Bytes::from_static(b"x")).await.unwrap();
+    }
+    store.maintain(true).await.unwrap();
+    let touch_all = || {
+        for n in 0..rows {
+            store.track_access(&id(n)).unwrap();
+        }
+    };
+    let assert_prefix = || {
+        let state = *store.journal.access.disk.lock().unwrap();
+        let persisted = compact::read_log(dir.path());
+        assert!(state.full);
+        assert_eq!(
+            state.log_bytes.unwrap(),
+            std::fs::metadata(dir.path().join(LOG)).unwrap().len()
+        );
+        assert!(!persisted.is_empty());
+        assert!(persisted.len() < rows);
+        state.log_bytes.unwrap() - HEADER
+    };
+    flush(&store).await;
+    touch_all();
+    let cap = (WRITE_BYTES + 8 * 1024) as u64;
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
+    let error = store
+        .flush_access(
+            None,
+            Flush::Shutdown {
+                deadline,
+                bytes: cap,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let prefix = assert_prefix();
+    assert!(prefix <= cap);
+
+    set_compact_age(&store, &first, cold);
+    set_compact_age(&store, &last, cold);
+    flush(&store).await;
+    assert_eq!(
+        store.journal.access.disk.lock().unwrap().log_bytes,
+        Some(HEADER)
+    );
+    touch_all();
+    store
+        .journal
+        .control
+        .fail_delta_group
+        .store(2, Ordering::Relaxed);
+    assert_eq!(
+        store
+            .checkpoint_access(None, None)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "injected access delta group sync failure"
+    );
+    let synced_delta = assert_prefix();
+    assert_eq!(
+        store
+            .journal
+            .control
+            .fail_delta_group
+            .load(Ordering::Relaxed),
+        0
+    );
+    set_compact_age(&store, &first, cold);
+    set_compact_age(&store, &last, cold);
+    flush(&store).await;
+
+    let survivor = id(rows + 3);
+    let source = store.lookup_entry(&survivor).unwrap().unwrap().segment;
+    for n in rows..rows + 3 {
+        store.delete(&id(n)).await.unwrap();
+    }
+    touch_all();
+    let first_address = store.lookup_entry(&first).unwrap().unwrap();
+    let first_age = compact_age(&store, &first);
+    let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
+        background_io_concurrency: 1,
+        background_io_max_mb_per_sec: 1,
+        ..Default::default()
+    });
+    let held = budget.io().await;
+    let mut scheduler = crate::background::BackgroundScheduler::new(1);
+    let stop = scheduler.stop_signal();
+    let (done, mut finished) = tokio::sync::oneshot::channel();
+    let mut done = Some(done);
+    scheduler.register("compact_access_test", Duration::from_secs(60), {
+        let store = store.clone();
+        let budget = budget.clone();
+        move || {
+            let store = store.clone();
+            let budget = budget.clone();
+            let stop = stop.clone();
+            let done = done.take().unwrap();
+            async move {
+                done.send(store.checkpoint_access(Some(budget), Some(&stop)).await)
+                    .unwrap();
+            }
+        }
+    });
+    let scheduler = scheduler.start();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while budget.charged_bytes() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let first_group = budget.charged_bytes();
+    // Queue the next group behind a reservation. The first group's credit
+    // was reserved before it and can finish as soon as the slot is released.
+    let reservation = 1 << 30;
+    let mut credit = std::pin::pin!(budget.bytes(reservation));
+    assert!(futures::poll!(credit.as_mut()).is_pending());
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while budget.charged_bytes() <= first_group + reservation as u64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        finished.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let competing_io = futures::FutureExt::now_or_never(budget.io())
+        .expect("competing maintenance can acquire the slot during the next pacing wait");
+    assert_eq!(assert_prefix(), first_group);
+    assert_eq!(synced_delta, first_group);
+    assert!(compact::read_log(dir.path()).contains(&(
+        first_address.segment,
+        first_address.offset as u32,
+        first_age,
+    )));
+    // Same pressure entry point used by foreground capacity enforcement.
+    // Force a nonempty rewrite, including translated access-log rows.
+    assert_eq!(
+        store.journal.access.allocated_bytes(),
+        allocated(dir.path()).unwrap()
+    );
+    let before = store.stats().unwrap().allocated_bytes;
+    let reclaimed =
+        tokio::time::timeout(Duration::from_secs(3), store.reclaim_with_budget(1, None))
+            .await
+            .unwrap();
+    assert!(reclaimed.unwrap());
+    assert!(store.stats().unwrap().allocated_bytes < before);
+    assert_ne!(
+        store.lookup_entry(&survivor).unwrap().unwrap().segment,
+        source
+    );
+    let after_reclaim = assert_prefix();
+    assert!(after_reclaim > first_group);
+    scheduler.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), scheduler.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(
+        finished.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(assert_prefix(), after_reclaim);
+    drop(competing_io);
+    assert_eq!(budget.available_io(), 1);
+    drop(store);
+    let (reopened, _) = open_compact(dir.path());
+    assert_eq!(compact_age(&reopened, &first), first_age);
+    assert_eq!(compact_age(&reopened, &last), cold);
+}
+
+#[tokio::test]
+async fn compact_access_ignores_removed_addresses_and_merges_valid_log_prefix() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let retired = id(1);
+    let live = id(2);
+    let cold = access_millis() - 30_000;
+    let updated;
+    {
+        let (store, _) = open_compact(dir.path());
+        for key in [&retired, &live] {
+            store
+                .put(key, Bytes::from_static(b"payload"))
+                .await
+                .unwrap();
+            set_compact_age(&store, key, cold);
+        }
+        store.maintain(true).await.unwrap();
+        flush(&store).await;
+        let old = store.lookup_entry(&retired).unwrap().unwrap().segment;
+        store.delete(&retired).await.unwrap();
+        store
+            .put(&retired, Bytes::from_static(b"replacement"))
+            .await
+            .unwrap();
+        store.maintain(true).await.unwrap();
+        assert_ne!(store.lookup_entry(&retired).unwrap().unwrap().segment, old);
+        store.track_access(&live).unwrap();
+        updated = compact_age(&store, &live);
+        flush(&store).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(LOG))
+            .unwrap()
+            .write_all(&[1, 2])
+            .unwrap();
+    }
+    let (store, _) = open_compact(dir.path());
+    assert_eq!(compact_age(&store, &live), updated);
+    assert!(compact_age(&store, &retired) > cold);
+    assert!(store.journal.access.disk.lock().unwrap().full);
+}
+
+#[tokio::test]
+async fn compact_access_resets_a_snapshot_truncated_at_a_frame_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = id(1);
+    let cold = access_millis() - 30_000;
+    {
+        let (store, _) = open_compact(dir.path());
+        store
+            .put(&key, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        store.maintain(true).await.unwrap();
+        set_compact_age(&store, &key, cold);
+        flush(&store).await;
+    }
+    let checkpoint = dir.path().join(FILE);
+    let mut bytes = std::fs::read(&checkpoint).unwrap();
+    bytes.truncate(bytes.len() - 12);
+    std::fs::write(checkpoint, bytes).unwrap();
+    let (store, _) = open_compact(dir.path());
+    assert!(store.contains(&key));
+    assert!(compact_age(&store, &key) > cold);
+    assert!(store.journal.access.disk.lock().unwrap().full);
 }
 
 #[tokio::test]
@@ -185,7 +1012,7 @@ async fn compact_read_updates_the_matched_row_without_a_policy_ticket() {
 }
 
 #[tokio::test]
-async fn compact_access_replays_legacy_ages_and_rechecks_idle_candidates() {
+async fn compact_access_resets_legacy_ages_and_rechecks_idle_candidates() {
     let dir = tempfile::tempdir().unwrap();
     let key = id(1);
     let cold = access_millis() - 30_000;
@@ -199,7 +1026,8 @@ async fn compact_access_replays_legacy_ages_and_rechecks_idle_candidates() {
     }
 
     let (store, _) = open_compact(dir.path());
-    assert_eq!(compact_age(&store, &key), cold);
+    assert!(compact_age(&store, &key) > cold);
+    set_compact_age(&store, &key, cold);
     flush(&store).await;
     let now = access_millis();
     let mut candidates =
@@ -214,9 +1042,10 @@ async fn compact_access_replays_legacy_ages_and_rechecks_idle_candidates() {
     let touched = compact_age(&store, &key);
     assert!(touched >= now);
     flush(&store).await;
+    let loc = store.lookup_entry(&key).unwrap().unwrap();
     assert_eq!(
-        log(dir.path()),
-        HashMap::from([(CacheUnit::Whole(key.clone()), touched)])
+        compact::read_log(dir.path()),
+        [(loc.segment, loc.offset as u32, touched)]
     );
     drop(store);
 
@@ -233,6 +1062,64 @@ async fn compact_access_replays_legacy_ages_and_rechecks_idle_candidates() {
         .unwrap());
     assert!(!store.contains(&key));
     assert_eq!(policy.len(), 0);
+}
+
+#[tokio::test]
+async fn compact_access_relocation_keeps_only_source_dirty_updates_pending() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, policy) = open_compact(dir.path());
+    for n in 0..6 {
+        store
+            .put(&id(n), Bytes::from(vec![n as u8; 48 << 10]))
+            .await
+            .unwrap();
+    }
+    store.maintain(true).await.unwrap();
+    for n in 0..3 {
+        store.delete(&id(n)).await.unwrap();
+        policy.remove(&CacheUnit::Whole(id(n)));
+    }
+    let touched = id(3);
+    let clean = id(4);
+    let cold = access_millis() - 30_000;
+    set_compact_age(&store, &touched, cold);
+    set_compact_age(&store, &clean, cold);
+    flush(&store).await;
+
+    let pause = Arc::new(crate::small_store::tests::AppendPause::default());
+    *store.streams()[0].relocation_pause.lock().unwrap() = Some(pause.clone());
+    let compacting = {
+        let store = store.clone();
+        tokio::spawn(async move { store.maintain(false).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+        .await
+        .unwrap();
+    let translated = compact::read_log(dir.path());
+    assert_eq!(translated.len(), 2);
+    store.track_access(&touched).unwrap();
+    let hot = compact_age(&store, &touched);
+    assert!(hot > cold);
+    // The sampled source is still published, but its newer hit must remain
+    // dirty until Replace transfers it to the new address.
+    tokio::time::timeout(Duration::from_secs(2), flush(&store))
+        .await
+        .unwrap();
+    assert_eq!(compact::read_log(dir.path()), translated);
+    pause.resume.notify_one();
+    assert!(compacting.await.unwrap());
+    flush(&store).await;
+
+    let moved = store.lookup_entry(&touched).unwrap().unwrap();
+    let log = compact::read_log(dir.path());
+    assert_eq!(&log[..translated.len()], translated);
+    assert_eq!(
+        &log[translated.len()..],
+        &[(moved.segment, moved.offset as u32, hot)]
+    );
+    assert_eq!(compact_age(&store, &clean), cold);
 }
 
 #[tokio::test]
@@ -262,9 +1149,9 @@ async fn compact_access_keeps_ages_through_row_compaction_and_relocation() {
         .unwrap();
     assert_eq!(&data[..], &[3; 8]);
     flush(&store).await;
-    store.access_disk.lock().unwrap().log_bytes = MIN_COMPACT_BYTES;
+    store.journal.access.disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
     flush(&store).await;
-    assert!(log(dir.path()).is_empty());
+    assert!(compact::read_log(dir.path()).is_empty());
     drop(store);
     let (store, _) = open_compact(dir.path());
     assert_eq!(compact_age(&store, &key), age);
@@ -345,7 +1232,7 @@ async fn full_access_checkpoint_and_relocation_share_the_publication_boundary() 
             store.delete(&id(n)).await.unwrap();
             policy.remove(&CacheUnit::Whole(id(n)));
         }
-        store.access_disk.lock().unwrap().full = true;
+        store.journal.access.disk.lock().unwrap().full = true;
 
         let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
             background_io_concurrency: 1,
@@ -366,7 +1253,7 @@ async fn full_access_checkpoint_and_relocation_share_the_publication_boundary() 
         let checkpointing = || {
             let store = store.clone();
             let budget = budget.clone();
-            tokio::spawn(async move { store.checkpoint_access(Some(budget)).await.unwrap() })
+            tokio::spawn(async move { store.checkpoint_access(Some(budget), None).await.unwrap() })
         };
         let source_is_journaled = || {
             store
@@ -471,6 +1358,7 @@ async fn compact_delta_visits_only_dirty_rows_after_row_compaction() {
             .await
             .unwrap();
     }
+    store.streams()[0].flush().await.unwrap();
     flush(&store).await;
 
     let pending = || {
@@ -506,11 +1394,11 @@ async fn compact_delta_visits_only_dirty_rows_after_row_compaction() {
 
     flush(&store).await;
     assert!(pending().is_empty());
-    let expected = [64, 129]
-        .into_iter()
-        .map(|n| (CacheUnit::Whole(id(n)), compact_age(&store, &id(n))))
-        .collect();
-    assert_eq!(log(dir.path()), expected);
+    let expected = [64, 129].map(|n| {
+        let loc = store.lookup_entry(&id(n)).unwrap().unwrap();
+        (loc.segment, loc.offset as u32, compact_age(&store, &id(n)))
+    });
+    assert_eq!(compact::read_log(dir.path()), expected);
 }
 
 #[tokio::test]
@@ -525,7 +1413,7 @@ async fn compact_full_checkpoint_retries_after_sampling_with_one_io_permit() {
     let flush_with_budget = || async {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            store.checkpoint_access(Some(budget.clone())),
+            store.checkpoint_access(Some(budget.clone()), None),
         )
         .await
         .expect("a full checkpoint must make progress with a single I/O permit")
@@ -548,12 +1436,12 @@ async fn compact_full_checkpoint_retries_after_sampling_with_one_io_permit() {
     assert!(store.get(&key).await.unwrap().is_some());
     let touched = compact_age(&store, &key);
 
-    store.access_disk.lock().unwrap().full = true;
+    store.journal.access.disk.lock().unwrap().full = true;
     // Fail after the full snapshot sampled the dirty rows and replaced FILE.
     let log_temp = dir.path().join("access.log.tmp");
     std::fs::create_dir(&log_temp).unwrap();
     assert!(flush_with_budget().await.is_err());
-    assert!(store.access_disk.lock().unwrap().full);
+    assert!(store.journal.access.disk.lock().unwrap().full);
     std::fs::remove_dir(log_temp).unwrap();
     flush_with_budget().await.unwrap();
     drop(store);
@@ -653,7 +1541,7 @@ async fn sparse_hits_append_once_and_clean_flush_does_not_rewrite() {
     flush(&store).await;
     assert_eq!(std::fs::read(dir.path().join(LOG)).unwrap(), bytes);
     assert_eq!(
-        store.access_bytes.load(Ordering::Relaxed),
+        store.journal.access.allocated_bytes(),
         allocated(dir.path()).unwrap()
     );
     let last = access.last_access();
@@ -729,10 +1617,10 @@ async fn failed_append_retries_as_full_checkpoint() {
     flush(&store).await;
     access.touch();
     std::fs::remove_file(dir.path().join(LOG)).unwrap();
-    assert!(store.checkpoint_access(None).await.is_err());
-    assert!(store.access_disk.lock().unwrap().full);
+    assert!(store.checkpoint_access(None, None).await.is_err());
+    assert!(store.journal.access.disk.lock().unwrap().full);
     flush(&store).await;
-    assert_eq!(store.access_disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
     assert!(log(dir.path()).is_empty());
 }
 
@@ -747,16 +1635,16 @@ async fn published_snapshot_ignores_previous_generation_log_after_restart() {
     access.touch();
     flush(&store).await;
     let old_log = std::fs::read(dir.path().join(LOG)).unwrap();
-    store.access_disk.lock().unwrap().full = true;
+    store.journal.access.disk.lock().unwrap().full = true;
     // Fail after durable snapshot replacement, before the new log exists.
     std::fs::create_dir(dir.path().join("access.log.tmp")).unwrap();
-    assert!(store.checkpoint_access(None).await.is_err());
+    assert!(store.checkpoint_access(None, None).await.is_err());
     assert_eq!(std::fs::read(dir.path().join(LOG)).unwrap(), old_log);
     let last = access.last_access();
     drop(store);
     let store = open(dir.path());
     assert_eq!(store.access(&id(0)).unwrap().last_access(), last);
-    assert!(store.access_disk.lock().unwrap().full);
+    assert!(store.journal.access.disk.lock().unwrap().full);
     std::fs::remove_dir(dir.path().join("access.log.tmp")).unwrap();
     flush(&store).await;
 }
@@ -807,9 +1695,9 @@ async fn legacy_snapshot_migrates_and_log_threshold_compacts() {
     store.access(&id(0)).unwrap().touch();
     flush(&store).await;
     assert_eq!(log(dir.path()).len(), 1);
-    store.access_disk.lock().unwrap().log_bytes = MIN_COMPACT_BYTES;
+    store.journal.access.disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
     flush(&store).await;
-    assert_eq!(store.access_disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
     assert!(log(dir.path()).is_empty());
 }
 
@@ -828,17 +1716,17 @@ async fn log_compaction_requires_one_mib_and_half_the_snapshot_size() {
         flush(&store).await;
         let baseline = std::fs::read(dir.path().join(FILE)).unwrap();
         {
-            let mut state = store.access_disk.lock().unwrap();
+            let mut state = store.journal.access.disk.lock().unwrap();
             state.snapshot_bytes = snapshot_bytes;
-            state.log_bytes = threshold - 1;
+            state.log_bytes = Some(threshold - 1);
         }
         flush(&store).await;
-        assert_eq!(store.access_disk.lock().unwrap().generation, 1);
+        assert_eq!(store.journal.access.disk.lock().unwrap().generation, 1);
         assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), baseline);
 
-        store.access_disk.lock().unwrap().log_bytes = threshold;
+        store.journal.access.disk.lock().unwrap().log_bytes = Some(threshold);
         flush(&store).await;
-        assert_eq!(store.access_disk.lock().unwrap().generation, 2);
+        assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
         assert_eq!(
             std::fs::metadata(dir.path().join(LOG)).unwrap().len(),
             HEADER
@@ -857,7 +1745,7 @@ async fn dirty_budget_overflow_falls_back_without_losing_live_ages() {
     assert!(store.access_dirty.overflow.load(Ordering::Acquire));
     assert!(store.access_dirty.pending.lock().unwrap().keys.is_empty());
     flush(&store).await;
-    assert_eq!(store.access_disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
     access.touch();
     flush(&store).await;
     assert_eq!(
@@ -894,7 +1782,7 @@ async fn torn_append_preserves_base_and_complete_deltas_then_repairs() {
             store.access(&id(1)).unwrap().last_access(),
             hot.last_access()
         );
-        assert!(store.access_disk.lock().unwrap().full);
+        assert!(store.journal.access.disk.lock().unwrap().full);
         flush(&store).await;
         assert!(log(dir.path()).is_empty());
     }
@@ -967,7 +1855,7 @@ async fn newly_recovered_key_without_age_is_saved_without_a_read() {
     drop(store);
     let store = open(dir.path());
     let recovered_age = store.access(&id(1)).unwrap().last_access();
-    assert!(store.access_disk.lock().unwrap().full);
+    assert!(store.journal.access.disk.lock().unwrap().full);
     flush(&store).await;
     let mut ages = HashMap::new();
     decode(

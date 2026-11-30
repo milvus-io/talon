@@ -242,7 +242,6 @@ impl WorkerRuntime {
             l1_page_size_bytes,
             metrics,
             true,
-            false,
         )
     }
 
@@ -260,21 +259,17 @@ impl WorkerRuntime {
         l1_page_size_bytes: u64,
         metrics: WorkerMetrics,
         track_blocks: bool,
-        compact_small_recency: bool,
     ) -> Self {
         let lru_started = Instant::now();
         index.prepare_runtime_recovery();
         let mut units = Vec::new();
         let mut blocks = index.len();
         if let Some(small) = &small {
-            let track_small_blocks = track_blocks && !compact_small_recency;
+            let track_small_blocks = track_blocks && !small.has_recency();
             if track_small_blocks {
                 blocks += small.len();
             }
             small.restore_policy_units(&index, &mut units, track_small_blocks);
-            if compact_small_recency {
-                small.init_recency();
-            }
         }
         let lru = Arc::new(Lru::from_runtime(
             index.clone(),
@@ -2873,13 +2868,17 @@ impl WorkerRuntime {
         }
     }
 
-    async fn checkpoint_small_access(&self) {
+    async fn checkpoint_small_access(&self, stop: Option<&tokio::sync::watch::Receiver<bool>>) {
         if let Some(small) = self.small.as_ref() {
             if let Err(error) = small
-                .checkpoint_access(self.background_budget.clone())
+                .checkpoint_access(self.background_budget.clone(), stop)
                 .await
             {
-                tracing::warn!(%error, "small object access checkpoint failed");
+                if error.kind() != std::io::ErrorKind::Interrupted
+                    || !stop.is_some_and(|stop| *stop.borrow())
+                {
+                    tracing::warn!(%error, "small object access checkpoint failed");
+                }
             }
         }
     }

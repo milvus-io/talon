@@ -1,6 +1,7 @@
 //! Last-drop never joins an I/O thread on a serving reactor. Startup-only
 //! reopen waits for a retiring writer, before touching that cache's files.
 use super::*;
+use std::future::Future;
 use std::sync::Weak;
 use std::sync::{Condvar, OnceLock};
 
@@ -37,6 +38,12 @@ pub(crate) fn wait_for_retiring(root: &Path) -> io::Result<()> {
 #[derive(Default)]
 pub(crate) struct Life {
     closing: AtomicBool,
+    failed: AtomicBool,
+    failure: tokio::sync::Notify,
+    checkpoints_started: AtomicBool,
+    checkpoint_start: tokio::sync::Notify,
+    checkpoints_stopped: AtomicBool,
+    maintenance_end: tokio::sync::Notify,
     done: Mutex<bool>,
     changed: Condvar,
 }
@@ -80,8 +87,59 @@ impl Life {
             previous.wait();
         }
     }
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.failure.notify_waiters();
+        self.maintenance_end.notify_waiters();
+    }
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+    pub async fn failure(&self) {
+        let notified = self.failure.notified();
+        if !self.failed() {
+            notified.await;
+        }
+    }
     pub fn close(&self) {
         self.closing.store(true, Ordering::Release);
+        self.maintenance_end.notify_waiters();
+    }
+    pub fn start_checkpoints(&self) {
+        self.checkpoints_started.store(true, Ordering::Release);
+        self.checkpoint_start.notify_waiters();
+    }
+    pub fn checkpoints_started(&self) -> bool {
+        self.checkpoints_started.load(Ordering::Acquire)
+    }
+    pub async fn checkpoint_start(&self) {
+        let notified = self.checkpoint_start.notified();
+        if !self.checkpoints_started() {
+            notified.await;
+        }
+    }
+    pub fn stop_checkpoints(&self) {
+        self.checkpoints_stopped.store(true, Ordering::Release);
+        self.maintenance_end.notify_waiters();
+    }
+    pub fn checkpoints_stopped(&self) -> bool {
+        self.checkpoints_stopped.load(Ordering::Acquire)
+    }
+    pub fn maintenance_stopped(&self) -> bool {
+        self.failed() || self.checkpoints_stopped() || self.closing.load(Ordering::Acquire)
+    }
+    async fn maintenance_end(&self) {
+        let notified = self.maintenance_end.notified();
+        if !self.maintenance_stopped() {
+            notified.await;
+        }
+    }
+    pub async fn until_maintenance_end<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.maintenance_end() => None,
+            result = work => Some(result),
+        }
     }
     fn wait(&self) {
         let mut done = self.done.lock().unwrap();

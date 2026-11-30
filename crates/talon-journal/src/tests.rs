@@ -10,9 +10,13 @@ pub(crate) struct Control {
     pub write_pause: Mutex<Option<Arc<Pause>>>,
     pub sync_pause: Mutex<Option<Arc<Pause>>>,
     pub snapshot_finalize_pause: Mutex<Option<Arc<Pause>>>,
+    pub handoff_pause: Mutex<Option<Arc<Pause>>>,
+    pub handoff_published_pause: Mutex<Option<Arc<Pause>>>,
     pub writes: AtomicUsize,
     pub syncs: AtomicUsize,
     pub fail_sync: AtomicBool,
+    pub fail_discard: AtomicBool,
+    pub checkpoint_registered: tokio::sync::Notify,
 }
 pub(crate) async fn pause(slot: &Mutex<Option<Arc<Pause>>>) {
     let pause = slot.lock().unwrap().take();
@@ -34,7 +38,7 @@ pub(crate) fn crash(stage: &str) {
     }
 }
 #[derive(Clone, Default)]
-struct TestState<const AFTER_SYNC: bool>(BTreeMap<u64, u64>, Option<Arc<AtomicUsize>>);
+struct TestState<const AFTER_SYNC: bool>(BTreeMap<u64, u64>, Option<Arc<AtomicUsize>>, bool);
 type State = TestState<false>;
 
 impl<const AFTER_SYNC: bool> Machine for TestState<AFTER_SYNC> {
@@ -82,6 +86,12 @@ impl<const AFTER_SYNC: bool> Machine for TestState<AFTER_SYNC> {
     }
     fn restore(&mut self, r: Self::SnapshotRecord) -> io::Result<()> {
         self.apply(0, r)
+    }
+    fn finish_snapshot_restore(&mut self) -> io::Result<()> {
+        if self.2 && !self.0.is_empty() {
+            return Err(invalid("incomplete test snapshot"));
+        }
+        Ok(())
     }
 }
 fn service(root: &Path) -> Arc<JournalService> {
@@ -252,6 +262,27 @@ async fn cancelled_request_retains_service_admission_until_io_completes() {
     assert_eq!(s.admission.count.available_permits(), 1);
     assert_eq!(s.admission.bytes.available_permits(), 48);
 }
+
+#[tokio::test]
+async fn written_append_and_query_release_admission_before_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    let (max_requests, max_bytes) = (s.options.max_requests, s.options.max_bytes);
+    a.append((1, 1), Ack::Written).await.unwrap();
+    assert_eq!(s.admission.count.available_permits(), max_requests);
+    assert_eq!(s.admission.bytes.available_permits(), max_bytes);
+
+    let admission = s.admission.clone();
+    a.query(move |_| {
+        assert_eq!(admission.count.available_permits(), max_requests);
+        assert_eq!(admission.bytes.available_permits(), max_bytes);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn queries_do_not_expose_state_after_failed_sync() {
     let dir = tempfile::tempdir().unwrap();
@@ -267,6 +298,7 @@ async fn append_projection_uses_the_append_sync() {
     let dir = tempfile::tempdir().unwrap();
     let service =
         JournalService::open(dir.path().to_owned(), Arc::new(()), Options::default()).unwrap();
+    let (max_requests, max_bytes) = (service.options.max_requests, service.options.max_bytes);
     for (name, fail) in [("success", false), ("failure", true)] {
         let handle = stream(&service, name);
         let pause = Arc::new(Pause::default());
@@ -275,11 +307,14 @@ async fn append_projection_uses_the_append_sync() {
         let append = {
             let handle = handle.clone();
             let published = published.clone();
+            let admission = service.admission.clone();
             tokio::spawn(async move {
                 handle
                     .append_with((7, 11), move |state, lsn| {
                         let value = state.0[&7];
                         move || {
+                            assert_eq!(admission.count.available_permits(), max_requests);
+                            assert_eq!(admission.bytes.available_permits(), max_bytes);
                             published.store(true, Ordering::Release);
                             (lsn, value)
                         }
@@ -318,7 +353,7 @@ async fn shared_machine_applies_only_after_successful_sync() {
         let handle = service
             .open_stream(
                 name.into(),
-                TestState::<true>(BTreeMap::new(), Some(applied.clone())),
+                TestState::<true>(BTreeMap::new(), Some(applied.clone()), false),
                 StreamOptions::default(),
             )
             .unwrap();
@@ -417,8 +452,24 @@ async fn crash_child() {
     };
     let s = service(Path::new(&root));
     let a = stream(&s, "a");
-    a.append((1, 1), Ack::Durable).await.unwrap();
     let stage = std::env::var("TALON_JOURNAL_CHILD_STAGE").unwrap();
+    if let Some(stage) = stage.strip_prefix("saturated_") {
+        let pause = Arc::new(Pause::default());
+        *a.inner.control.snapshot_finalize_pause.lock().unwrap() = Some(pause.clone());
+        let handle = a.clone();
+        let checkpoint = tokio::spawn(async move { handle.checkpoint().await });
+        pause.entered.notified().await;
+        let n = 2 * disk::MAX_GENERATIONS as u64 - 1;
+        assert_eq!(a.append((n, n), Ack::Durable).await.unwrap(), n);
+        std::env::set_var("TALON_JOURNAL_CRASH_STAGE", stage);
+        if stage == "staging" {
+            crash(stage);
+        }
+        pause.resume.notify_one();
+        checkpoint.await.unwrap().unwrap();
+        unreachable!();
+    }
+    a.append((1, 1), Ack::Durable).await.unwrap();
     if stage == "queued_append" {
         let pause = Arc::new(Pause::default());
         *a.inner.control.write_pause.lock().unwrap() = Some(pause.clone());
@@ -439,6 +490,32 @@ async fn crash_child() {
         crash(&stage);
         unreachable!();
     }
+    if stage == "retried_snapshot_current" {
+        let budget = Arc::new(BlockSnapshotBytes::default());
+        a.set_maintenance(budget.clone());
+        let checkpoint = tokio::spawn({
+            let a = a.clone();
+            async move { a.checkpoint().await }
+        });
+        budget.0.notified().await;
+        a.append((2, 2), Ack::Durable).await.unwrap();
+        a.stop_checkpoints();
+        checkpoint.await.unwrap().unwrap_err();
+        drop(a);
+        let a = stream(&s, "a");
+        let pause = Arc::new(Pause::default());
+        *a.inner.control.snapshot_finalize_pause.lock().unwrap() = Some(pause.clone());
+        let checkpoint = tokio::spawn({
+            let a = a.clone();
+            async move { a.checkpoint().await }
+        });
+        pause.entered.notified().await;
+        a.append((1, 0), Ack::Durable).await.unwrap();
+        std::env::set_var("TALON_JOURNAL_CRASH_STAGE", "snapshot_current");
+        pause.resume.notify_one();
+        checkpoint.await.unwrap().unwrap();
+        unreachable!();
+    }
     a.checkpoint().await.unwrap();
     a.append((2, 2), Ack::Durable).await.unwrap();
     a.append((1, 0), Ack::Durable).await.unwrap();
@@ -452,30 +529,11 @@ fn process_loss_at_write_and_checkpoint_boundaries() {
         "rotate",
         "snapshot_file",
         "snapshot_current",
+        "retried_snapshot_current",
         "cleanup",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let ready = dir.path().join("ready");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::crash_child", "--nocapture"])
-            .env("TALON_JOURNAL_CHILD_ROOT", dir.path())
-            .env("TALON_JOURNAL_CHILD_STAGE", stage)
-            .env("TALON_JOURNAL_CRASH_READY", &ready)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let start = std::time::Instant::now();
-        while !ready.exists() && start.elapsed() < Duration::from_secs(10) {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let reached = ready.exists();
-        let _ = child.kill();
-        child.wait().unwrap();
-        assert!(reached, "{stage}");
+        kill_at_checkpoint_stage(dir.path(), stage);
         let s = service(dir.path());
         let a = stream(&s, "a");
         assert_eq!(
@@ -487,6 +545,30 @@ fn process_loss_at_write_and_checkpoint_boundaries() {
             }])
         );
     }
+}
+
+fn kill_at_checkpoint_stage(root: &Path, stage: &str) {
+    let ready = root.join("ready");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::crash_child", "--nocapture"])
+        .env("TALON_JOURNAL_CHILD_ROOT", root)
+        .env("TALON_JOURNAL_CHILD_STAGE", stage)
+        .env("TALON_JOURNAL_CRASH_READY", &ready)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !ready.exists() && start.elapsed() < Duration::from_secs(10) {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reached = ready.exists();
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(reached, "{stage}");
 }
 
 struct BlockSnapshot {
@@ -513,6 +595,439 @@ impl Maintenance for BlockSnapshot {
     }
     fn delete(&self) -> futures::future::LocalBoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+}
+
+#[derive(Default)]
+struct BlockSnapshotBytes(tokio::sync::Notify);
+
+impl Maintenance for BlockSnapshotBytes {
+    fn bytes(&self, _: usize) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+    fn io(&self) -> LocalBoxFuture<'_, Box<dyn Send>> {
+        Box::pin(async { Box::new(()) as Box<dyn Send> })
+    }
+    fn delete(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn shutdown_cancels_throttled_snapshot_and_replays_both_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path());
+    let budget = Arc::new(BlockSnapshotBytes::default());
+    let a = s
+        .open_stream_with_maintenance(
+            "a".into(),
+            State::default(),
+            StreamOptions {
+                checkpoint_bytes: 96,
+                ..Default::default()
+            },
+            Some(budget.clone()),
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    a.append((2, 22), Ack::Durable).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), budget.0.notified())
+        .await
+        .unwrap();
+    let root = dir.path().join("a");
+    assert!(root.join("snapshot.tmp").exists());
+    a.append((3, 33), Ack::Written).await.unwrap();
+    drop(a);
+    drop(s);
+    let path = dir.path().to_owned();
+    // Waiting directly observes the retiring writer before reopen can remove
+    // temporary files itself. The budget will never release its bytes.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || JournalService::wait_for_retiring(&path)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(!root.join("snapshot.tmp").exists());
+    assert!(!root.join("snapshot.00000000000000000002").exists());
+    assert!(root.join("journal.00000000000000000001").exists());
+    assert!(root.join("journal.00000000000000000002").exists());
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert_eq!(
+        a.query(|m| Ok(m.0.clone())).await.unwrap(),
+        BTreeMap::from([(1, 11), (2, 22), (3, 33)])
+    );
+}
+
+async fn cancel_rotations(dir: &Path, cycles: u64) {
+    let root = dir.join("a");
+    for n in 1..=cycles {
+        let s = service(dir);
+        let budget = Arc::new(BlockSnapshotBytes::default());
+        let a = s
+            .open_stream_with_maintenance(
+                "a".into(),
+                State::default(),
+                StreamOptions::default(),
+                Some(budget.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            a.append((2 * n - 1, n), Ack::Durable).await.unwrap(),
+            2 * n - 1
+        );
+        let checkpoint = tokio::spawn({
+            let a = a.clone();
+            async move { a.checkpoint().await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), budget.0.notified())
+            .await
+            .unwrap();
+        assert_eq!(a.append((2 * n, n), Ack::Durable).await.unwrap(), 2 * n);
+        a.stop_checkpoints();
+        assert_eq!(
+            checkpoint.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        drop(a);
+        drop(s);
+        JournalService::wait_for_retiring(dir).unwrap();
+        let last = (n + 1).min(disk::MAX_GENERATIONS as u64);
+        assert!(
+            root.join(format!("journal.{last:020}"))
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(!root.join("journal.tmp").exists());
+        assert!(!root.join("snapshot.tmp").exists());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_rotations_keep_all_wal_until_a_new_cut_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a");
+    let cycles = disk::MAX_GENERATIONS as u64 + 6;
+    cancel_rotations(dir.path(), cycles).await;
+    let last_generation = disk::MAX_GENERATIONS as u64;
+    for generation in 1..=last_generation {
+        assert!(
+            root.join(format!("journal.{generation:020}"))
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+    }
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    let pause = Arc::new(Pause::default());
+    *a.inner.control.snapshot_finalize_pause.lock().unwrap() = Some(pause.clone());
+    let checkpoint = tokio::spawn({
+        let a = a.clone();
+        async move { a.checkpoint().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+        .await
+        .unwrap();
+    let tail_lsn = 2 * cycles + 1;
+    assert_eq!(
+        a.append((tail_lsn, tail_lsn), Ack::Durable).await.unwrap(),
+        tail_lsn
+    );
+    pause.resume.notify_one();
+    checkpoint.await.unwrap().unwrap();
+    assert_eq!(
+        a.append((tail_lsn + 1, tail_lsn + 1), Ack::Durable)
+            .await
+            .unwrap(),
+        tail_lsn + 1
+    );
+    for generation in 1..=last_generation {
+        assert!(!root.join(format!("journal.{generation:020}")).exists());
+    }
+    let tail = root.join(format!("journal.{:020}", last_generation + 1));
+    assert_eq!(
+        frame::decode(std::fs::read(tail).unwrap(), State::decode).unwrap(),
+        vec![
+            (tail_lsn, (tail_lsn, tail_lsn)),
+            (tail_lsn + 1, (tail_lsn + 1, tail_lsn + 1))
+        ]
+    );
+    drop(a);
+    drop(s);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let s = service(dir.path());
+    let applied = Arc::new(AtomicUsize::new(0));
+    let a = s
+        .open_stream(
+            "a".into(),
+            TestState::<false>(BTreeMap::new(), Some(applied.clone()), false),
+            StreamOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(applied.load(Ordering::Relaxed), (tail_lsn + 1) as usize);
+    assert_eq!(
+        a.query(|m| Ok(m.0.clone())).await.unwrap(),
+        (1..tail_lsn)
+            .map(|n| (n, n.div_ceil(2)))
+            .chain([(tail_lsn, tail_lsn), (tail_lsn + 1, tail_lsn + 1)])
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn saturated_checkpoint_recovers_at_each_publication_boundary() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cycles = disk::MAX_GENERATIONS as u64 - 1;
+    cancel_rotations(fixture.path(), cycles).await;
+    let lsn = 2 * cycles + 1;
+    let last = disk::MAX_GENERATIONS as u64;
+    for stage in [
+        "saturated_staging",
+        "saturated_snapshot_file",
+        "saturated_snapshot_current",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a");
+        std::fs::create_dir(&root).unwrap();
+        for entry in std::fs::read_dir(fixture.path().join("a")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), root.join(entry.file_name())).unwrap();
+        }
+        kill_at_checkpoint_stage(dir.path(), stage);
+        let s = service(dir.path());
+        let a = stream(&s, "a");
+        assert_eq!(
+            a.query(|m| Ok(m.0.clone())).await.unwrap(),
+            (1..lsn)
+                .map(|n| (n, n.div_ceil(2)))
+                .chain([(lsn, lsn)])
+                .collect(),
+            "{stage}"
+        );
+        assert!(!root.join("journal.tmp").exists());
+        assert!(!root.join("snapshot.tmp").exists());
+        let published = stage == "saturated_snapshot_current";
+        assert_eq!(
+            root.join(format!("journal.{:020}", last + 1)).exists(),
+            published
+        );
+        assert_eq!(
+            root.join(format!("snapshot.{:020}", last + 1)).exists(),
+            published
+        );
+        assert_eq!(
+            root.join(format!("journal.{last:020}")).exists(),
+            !published
+        );
+        assert_eq!(
+            a.append((lsn + 1, lsn + 1), Ack::Durable).await.unwrap(),
+            lsn + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn saturated_checkpoint_stop_keeps_appends_live_on_both_sides_of_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a");
+    let cycles = disk::MAX_GENERATIONS as u64 - 1;
+    cancel_rotations(dir.path(), cycles).await;
+    let lsn = 2 * cycles + 1;
+    let s = JournalService::open(
+        dir.path().into(),
+        Arc::new(()),
+        Options {
+            max_requests: 1,
+            require_native: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = stream(&s, "a");
+    let pause = Arc::new(Pause::default());
+    *a.inner.control.handoff_pause.lock().unwrap() = Some(pause.clone());
+    let gate = Arc::new(Semaphore::new(1));
+    let permit = gate.clone().acquire_owned().await.unwrap();
+    let policy = Arc::new(BlockSnapshot::new(gate.clone()));
+    a.set_maintenance(policy.clone());
+    let handle = a.clone();
+    let checkpoint = tokio::spawn(async move { handle.checkpoint().await });
+    let wait = Duration::from_secs(2);
+    tokio::time::timeout(wait, policy.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(wait, a.append((lsn, lsn), Ack::Durable))
+            .await
+            .unwrap()
+            .unwrap(),
+        lsn
+    );
+    drop(permit);
+    tokio::time::timeout(wait, pause.entered.notified())
+        .await
+        .unwrap();
+    let current = std::fs::read(root.join("CURRENT")).unwrap();
+    let mirror = root.join("journal.tmp");
+    let mirrored = std::fs::read(&mirror).unwrap();
+    assert!(!mirrored.is_empty());
+    a.inner.control.fail_discard.store(true, Ordering::Relaxed);
+    a.stop_checkpoints();
+    assert_eq!(
+        tokio::time::timeout(wait, checkpoint)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(
+        tokio::time::timeout(wait, a.append((lsn + 1, lsn + 1), Ack::Durable))
+            .await
+            .unwrap()
+            .unwrap(),
+        lsn + 1
+    );
+    assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), current);
+    assert_eq!(std::fs::read(&mirror).unwrap(), mirrored);
+    assert!(root.join("snapshot.tmp").is_file());
+    use std::os::unix::fs::MetadataExt;
+    let allocated: u64 = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
+        .sum();
+    assert_eq!(a.allocated_bytes(), allocated);
+    drop(a);
+    drop(s);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert!(!mirror.exists());
+    assert!(!root.join("snapshot.tmp").exists());
+    assert_eq!(
+        a.query(move |m| Ok(m.0[&(lsn + 1)])).await.unwrap(),
+        lsn + 1
+    );
+    let pause = Arc::new(Pause::default());
+    *a.inner.control.handoff_published_pause.lock().unwrap() = Some(pause.clone());
+    let handle = a.clone();
+    let checkpoint = tokio::spawn(async move { handle.checkpoint().await });
+    tokio::time::timeout(wait, pause.entered.notified())
+        .await
+        .unwrap();
+    assert_ne!(std::fs::read(root.join("CURRENT")).unwrap(), current);
+    a.stop_checkpoints();
+    assert_eq!(
+        tokio::time::timeout(wait, checkpoint)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(
+        tokio::time::timeout(wait, a.append((lsn + 2, lsn + 2), Ack::Durable))
+            .await
+            .unwrap()
+            .unwrap(),
+        lsn + 2
+    );
+    drop(a);
+    drop(s);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert_eq!(
+        a.query(|m| Ok(m.0.clone())).await.unwrap(),
+        (1..lsn)
+            .map(|n| (n, n.div_ceil(2)))
+            .chain((lsn..=lsn + 2).map(|n| (n, n)))
+            .collect()
+    );
+}
+
+#[derive(Default)]
+struct BlockSnapshotDelete(tokio::sync::Notify);
+
+impl Maintenance for BlockSnapshotDelete {
+    fn bytes(&self, _: usize) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn io(&self) -> LocalBoxFuture<'_, Box<dyn Send>> {
+        Box::pin(async { Box::new(()) as Box<dyn Send> })
+    }
+    fn delete(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn shutdown_leaves_published_garbage_when_delete_is_throttled() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path());
+    let budget = Arc::new(BlockSnapshotDelete::default());
+    let a = s
+        .open_stream_with_maintenance(
+            "a".into(),
+            State::default(),
+            StreamOptions::default(),
+            Some(budget.clone()),
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    let checkpoint = tokio::spawn({
+        let a = a.clone();
+        async move { a.checkpoint().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), budget.0.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), a.append((2, 22), Ack::Durable))
+            .await
+            .unwrap()
+            .unwrap(),
+        2
+    );
+    a.stop_checkpoints();
+    checkpoint.await.unwrap().unwrap_err();
+    drop(a);
+    drop(s);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let root = dir.path().join("a");
+    for old in [
+        "journal.00000000000000000001",
+        "snapshot.00000000000000000001",
+    ] {
+        assert!(root.join(old).exists());
+    }
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert_eq!(
+        a.query(|m| Ok(m.0.clone())).await.unwrap(),
+        BTreeMap::from([(1, 11), (2, 22)])
+    );
+    for old in [
+        "journal.00000000000000000001",
+        "snapshot.00000000000000000001",
+    ] {
+        assert!(!root.join(old).exists());
     }
 }
 #[tokio::test]
@@ -758,6 +1273,180 @@ async fn recovered_tail_uses_initial_maintenance_for_automatic_snapshot() {
         BTreeMap::from([(2, 2)])
     );
 }
+
+#[tokio::test]
+async fn poison_retires_an_idle_writer_with_a_registered_deferred_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    let sibling = stream(&service, "b");
+    let a = service
+        .open_stream(
+            "a".into(),
+            State::default(),
+            StreamOptions {
+                defer_checkpoints: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    let handle = a.clone();
+    let checkpoint = tokio::spawn(async move { handle.checkpoint().await });
+    let wait = Duration::from_secs(2);
+    tokio::time::timeout(wait, a.inner.control.checkpoint_registered.notified())
+        .await
+        .unwrap();
+    a.poison();
+    let error = tokio::time::timeout(wait, checkpoint)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), stopped().to_string());
+    tokio::time::timeout(wait, a.inner.send.as_ref().unwrap().closed())
+        .await
+        .unwrap();
+    // Reopen while the failed handle is still alive.
+    let reopened = stream(&service, "a");
+    assert_eq!(reopened.query(|m| Ok(m.0[&1])).await.unwrap(), 11);
+    assert_eq!(sibling.append((2, 22), Ack::Durable).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn deferral_keeps_requests_live_and_start_wakes_an_idle_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    let a = service
+        .open_stream(
+            "a".into(),
+            State::default(),
+            StreamOptions {
+                defer_checkpoints: true,
+                checkpoint_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    let request = a.clone();
+    let checkpoint = tokio::spawn(async move { request.checkpoint().await });
+    tokio::task::yield_now().await;
+    assert_eq!(a.append((2, 22), Ack::Durable).await.unwrap(), 2);
+    assert_eq!(a.query(|m| Ok(m.0.len())).await.unwrap(), 2);
+    assert_eq!(std::fs::read_dir(dir.path().join("a")).unwrap().count(), 3);
+    assert!(!checkpoint.is_finished());
+    a.start_checkpoints();
+    tokio::time::timeout(Duration::from_secs(2), checkpoint)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(dir.path().join("a/snapshot.00000000000000000002").exists());
+}
+
+#[tokio::test]
+async fn open_propagates_snapshot_final_validation_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = service(dir.path());
+    let a = stream(&journal, "a");
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    a.checkpoint().await.unwrap();
+    drop(a);
+    drop(journal);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+
+    let journal = service(dir.path());
+    let error = journal
+        .open_stream(
+            "a".into(),
+            TestState::<false>(BTreeMap::new(), None, true),
+            StreamOptions::default(),
+        )
+        .err()
+        .expect("invalid complete snapshot");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "incomplete test snapshot");
+}
+
+async fn leave_pending_rotation(root: &Path) {
+    let journal = service(root);
+    let budget = Arc::new(BlockSnapshotBytes::default());
+    let a = journal
+        .open_stream_with_maintenance(
+            "a".into(),
+            State::default(),
+            StreamOptions::default(),
+            Some(budget.clone()),
+        )
+        .unwrap();
+    a.append((1, 11), Ack::Durable).await.unwrap();
+    let request = a.clone();
+    let checkpoint = tokio::spawn(async move { request.checkpoint().await });
+    tokio::time::timeout(Duration::from_secs(2), budget.0.notified())
+        .await
+        .unwrap();
+    for n in 2..=4 {
+        a.append((n, n * 11), Ack::Durable).await.unwrap();
+    }
+    a.stop_checkpoints();
+    assert_eq!(
+        checkpoint.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    drop(a);
+    drop(journal);
+    JournalService::wait_for_retiring(root).unwrap();
+}
+
+#[tokio::test]
+async fn reopened_wal_only_counts_bytes_after_the_published_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_pending_rotation(dir.path()).await;
+    let journal = service(dir.path());
+    let a = stream(&journal, "a");
+    a.checkpoint().await.unwrap();
+    assert_eq!(a.append((5, 55), Ack::Durable).await.unwrap(), 5);
+    drop(a);
+    drop(journal);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+
+    let journal = service(dir.path());
+    let a = journal
+        .open_stream(
+            "a".into(),
+            State::default(),
+            StreamOptions {
+                defer_checkpoints: true,
+                checkpoint_bytes: (2 * (frame::HEADER + 16)) as u64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let next = Arc::new(Pause::default());
+    *a.inner.control.snapshot_finalize_pause.lock().unwrap() = Some(next.clone());
+    a.start_checkpoints();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), next.entered.notified())
+            .await
+            .is_err(),
+        "published WAL bytes triggered another automatic snapshot"
+    );
+    let root = dir.path().join("a");
+    assert_eq!(
+        std::fs::metadata(root.join("journal.00000000000000000003"))
+            .unwrap()
+            .len(),
+        (frame::HEADER + 16) as u64
+    );
+    assert!(!root.join("journal.00000000000000000004").exists());
+    assert_eq!(a.append((6, 66), Ack::Durable).await.unwrap(), 6);
+    tokio::time::timeout(Duration::from_secs(2), next.entered.notified())
+        .await
+        .unwrap();
+    assert!(root.join("journal.00000000000000000004").exists());
+    next.resume.notify_one();
+}
+
 #[tokio::test]
 async fn automatic_snapshot_overlaps_tail_writes_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
@@ -831,6 +1520,7 @@ impl Machine for PanicSnapshot {
 async fn encoder_panic_never_publishes_a_partial_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let s = service(dir.path());
+    let b = stream(&s, "b");
     let a = s
         .open_stream(
             "a".into(),
@@ -839,8 +1529,23 @@ async fn encoder_panic_never_publishes_a_partial_snapshot() {
         )
         .unwrap();
     a.append((1, 1), Ack::Durable).await.unwrap();
-    assert!(a.checkpoint().await.is_err());
+    assert_eq!(
+        a.checkpoint().await.unwrap_err().to_string(),
+        stopped().to_string()
+    );
+    a.stop_checkpoints();
+    a.start_checkpoints();
+    assert_eq!(
+        a.checkpoint().await.unwrap_err().to_string(),
+        stopped().to_string()
+    );
+    assert_eq!(b.append((2, 2), Ack::Durable).await.unwrap(), 1);
+    assert_eq!(
+        b.query(|m| Ok(m.0.clone())).await.unwrap(),
+        BTreeMap::from([(2, 2)])
+    );
     drop(a);
+    drop(b);
     drop(s);
     let s = service(dir.path());
     let a = stream(&s, "a");
@@ -849,6 +1554,32 @@ async fn encoder_panic_never_publishes_a_partial_snapshot() {
         BTreeMap::from([(1, 1)])
     );
 }
+#[tokio::test]
+async fn terminal_sync_failure_takes_precedence_over_explicit_checkpoint_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    a.stop_checkpoints();
+    a.start_checkpoints();
+    assert_eq!(
+        a.checkpoint().await.unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    a.append((1, 1), Ack::Durable).await.unwrap();
+    a.inner.control.fail_sync.store(true, Ordering::Relaxed);
+    assert_eq!(
+        a.append((2, 2), Ack::Durable)
+            .await
+            .unwrap_err()
+            .to_string(),
+        stopped().to_string()
+    );
+    assert_eq!(
+        a.checkpoint().await.unwrap_err().to_string(),
+        stopped().to_string()
+    );
+}
+
 #[tokio::test]
 async fn service_lease_and_reopen_wait_for_cancelled_inflight_write() {
     struct Lease(Arc<AtomicBool>);
