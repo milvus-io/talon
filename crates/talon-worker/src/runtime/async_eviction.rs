@@ -423,6 +423,7 @@ mod tests {
                 r.lru.touch(&unit(n, paged));
             }
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.2,
                 ..Default::default()
             };
@@ -449,6 +450,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let mut r = runtime(root.path(), paged, 48);
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.4,
                 background_io_concurrency: 1,
                 background_delete_max_per_sec: 25,
@@ -491,6 +493,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let mut r = runtime(root.path(), paged, 32);
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
+                async_eviction_low_watermark: 0.8,
                 background_io_concurrency: 1,
                 background_delete_max_per_sec: 0,
                 ..Default::default()
@@ -541,6 +545,8 @@ mod tests {
             let mut cycle = EvictionCycle::new(
                 10 * disk_unit(),
                 &WorkerConfig {
+                    async_eviction_high_watermark: 0.9,
+                    async_eviction_low_watermark: 0.8,
                     ownership_gc_enabled: false,
                     ..Default::default()
                 },
@@ -581,6 +587,7 @@ mod tests {
                 .map(|n| r.lru.pin_guard(unit(n, paged)).unwrap())
                 .collect();
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.7,
                 ..Default::default()
             };
@@ -607,6 +614,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let config = WorkerConfig {
+            async_eviction_high_watermark: 0.9,
             async_eviction_low_watermark: 0.25,
             ..Default::default()
         };
@@ -635,6 +643,7 @@ mod tests {
         }
         let config = WorkerConfig {
             async_eviction_enabled: true,
+            async_eviction_high_watermark: 0.9,
             async_eviction_low_watermark: 0.2,
             background_delete_batch_size: 1,
             background_task_concurrency: 1,

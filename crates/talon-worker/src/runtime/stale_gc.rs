@@ -589,6 +589,14 @@ pub(super) mod tests {
         assert_eq!(DEFAULT_STALE_GC_POLICY.positive_head_ms, 86_400_000);
     }
 
+    #[test]
+    fn default_stale_gc_round_interval_is_one_hour() {
+        assert_eq!(
+            DEFAULT_STALE_GC_POLICY.round_interval,
+            Duration::from_secs(3600)
+        );
+    }
+
     fn cold_now() -> u64 {
         access_millis() + TEST_POLICY.idle_after_ms + 1
     }
@@ -1043,6 +1051,9 @@ pub(super) mod tests {
         use talon_core::{NodeId, NodeInfo, NodeRole};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        const SETUP_DEADLINE: Duration = Duration::from_secs(3);
+        const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let status = Arc::new(AtomicUsize::new(403));
@@ -1108,10 +1119,14 @@ pub(super) mod tests {
             )
             .unwrap(),
         );
-        let handler =
-            crate::uring_conn::RingConnHandler::new(Worker::standalone(worker.clone()), obs);
+        obs.readiness().set_backend_ready(true);
+        obs.readiness().set_control_registered(true);
+        let handler = crate::uring_conn::RingConnHandler::new(
+            Worker::standalone(worker.clone()),
+            obs.clone(),
+        );
         let stop = Arc::new(AtomicBool::new(false));
-        // Stop even if an assertion unwinds, so a failed test cannot leave rings running.
+        // Request ring shutdown even if an assertion unwinds.
         struct Stop(Arc<AtomicBool>);
         impl Drop for Stop {
             fn drop(&mut self) {
@@ -1121,54 +1136,60 @@ pub(super) mod tests {
         let _stop = Stop(stop.clone());
         let stop_rings = stop.clone();
         let tokio = tokio::runtime::Handle::current();
-        let rings = tokio::task::spawn_blocking(move || {
-            crate::uring_serve::serve_with_shutdown(
+        let (ring_result, rings) = tokio::sync::oneshot::channel();
+        // Tokio waits for blocking tasks during runtime teardown, even after a test timeout.
+        std::thread::spawn(move || {
+            let result = crate::uring_serve::serve_with_shutdown(
                 "127.0.0.1:0".into(),
                 2,
                 ConnectionAdmission::new(8, WorkerMetrics::new(0)),
                 handler,
                 tokio,
                 stop_rings,
-            )
+            );
+            let _ = ring_result.send(result);
         });
         assert!(!talon_uring::on_ring());
+        tokio::time::timeout(SETUP_DEADLINE, async {
+            while !obs.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native HEAD dispatcher never became ready");
+
         for code in [403, 0] {
             status.store(code, Ordering::SeqCst);
             let mut gc = collector();
-            tokio::time::timeout(Duration::from_secs(3), gc.run_round_at(&worker, cold_now()))
-                .await
-                .unwrap();
-            assert_eq!(observed.recv().await, Some("head"));
+            tokio::time::timeout(SETUP_DEADLINE, async {
+                gc.run_round_at(&worker, cold_now()).await;
+                assert_eq!(observed.recv().await, Some("head"));
+            })
+            .await
+            .expect("HEAD round did not finish");
             assert_eq!(worker.logical_resident_bytes(), 32);
         }
         status.store(1, Ordering::SeqCst);
-        {
-            let mut gc = collector();
-            let work = gc.run_round_at(&worker, cold_now());
-            tokio::pin!(work);
-            tokio::select! {
-                event = observed.recv() => assert_eq!(event, Some("head")),
-                _ = &mut work => panic!("stalled HEAD unexpectedly completed"),
-                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("HEAD never arrived"),
-            }
-            assert!(tokio::time::timeout(Duration::from_millis(20), work)
-                .await
-                .is_err());
-        }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), observed.recv())
-                .await
-                .unwrap(),
-            Some("cancelled")
-        );
+        let mut gc = collector();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(TEST_POLICY.head_timeout + SETUP_DEADLINE, async {
+            gc.run_round_at(&worker, cold_now()).await;
+            assert_eq!(observed.recv().await, Some("head"));
+            assert_eq!(observed.recv().await, Some("cancelled"));
+        })
+        .await
+        .expect("HEAD timeout did not cancel the HTTP request");
+        assert!(started.elapsed() >= TEST_POLICY.head_timeout);
         assert_eq!(worker.logical_resident_bytes(), 32);
 
         status.store(404, Ordering::SeqCst);
         let mut gc = collector();
-        tokio::time::timeout(Duration::from_secs(3), gc.run_round_at(&worker, cold_now()))
-            .await
-            .unwrap();
-        assert_eq!(observed.recv().await, Some("head"));
+        tokio::time::timeout(SETUP_DEADLINE, async {
+            gc.run_round_at(&worker, cold_now()).await;
+            assert_eq!(observed.recv().await, Some("head"));
+        })
+        .await
+        .expect("404 HEAD round did not finish");
         assert_eq!(worker.logical_resident_bytes(), 0);
         assert!(worker.index.get(&block(0)).is_none());
         assert!(worker.store.scan_allocated().unwrap().is_empty());
@@ -1176,29 +1197,29 @@ pub(super) mod tests {
         fill(&worker, &block(0), false).await;
         status.store(1, Ordering::SeqCst);
         let mut gc = collector();
+        let shutdown_head_timeout = SETUP_DEADLINE + SHUTDOWN_DEADLINE + Duration::from_secs(4);
+        gc.policy.head_timeout = shutdown_head_timeout;
         let work = gc.run_round_at(&worker, cold_now());
         tokio::pin!(work);
+        let started = tokio::time::Instant::now();
         tokio::select! {
             event = observed.recv() => assert_eq!(event, Some("head")),
             _ = &mut work => panic!("stalled HEAD unexpectedly completed"),
-            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("HEAD never arrived"),
+            _ = tokio::time::sleep(SETUP_DEADLINE) => panic!("HEAD never arrived"),
         }
         stop.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(3), work)
-            .await
-            .unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), observed.recv())
-                .await
-                .unwrap(),
-            Some("cancelled")
+        tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+            work.await;
+            assert_eq!(observed.recv().await, Some("cancelled"));
+            rings.await.unwrap().unwrap();
+        })
+        .await
+        .expect("ring shutdown did not cancel the HTTP request and finish");
+        assert!(
+            started.elapsed() < shutdown_head_timeout,
+            "shutdown completed after the HEAD timeout"
         );
         assert_eq!(worker.logical_resident_bytes(), 32);
-        tokio::time::timeout(Duration::from_secs(3), rings)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
         server.abort();
     }
 
