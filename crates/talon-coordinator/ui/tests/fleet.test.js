@@ -1,10 +1,5 @@
-// Pure-logic unit tests for the fleet dashboard helpers.
-//
-// Run locally with Node (no dependencies):  node ui/tests/fleet.test.js
-//
-// CI has no browser/Node JS runtime, so the Rust suite statically guards these
-// helpers' presence and CSP-safety (see src/ui.rs); this file exercises their
-// behavior for local development and review.
+// CI runs these fleet UI tests on Node 22. From the repository root, run
+// node crates/talon-coordinator/ui/tests/fleet.test.js
 "use strict";
 
 const assert = require("assert");

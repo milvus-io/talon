@@ -242,6 +242,7 @@ mod tests {
             0,
             WorkerMetrics::new(capacity),
         )
+        .with_test_maintenance()
     }
 
     fn block(n: u64) -> BlockId {
@@ -285,7 +286,11 @@ mod tests {
             l2_page_size_bytes: if paged { 16 } else { 0 },
             page_tti_hours: 0,
             backend: Some("s3".into()),
+            async_eviction_enabled: true,
+            async_eviction_high_watermark: 0.9,
             async_eviction_low_watermark: low_watermark,
+            stale_gc_enabled: false,
+            ownership_gc_enabled: false,
             ..Default::default()
         };
         let lock = Arc::new(crate::page_access_store::CacheRootLock::acquire(root).unwrap());
@@ -418,6 +423,7 @@ mod tests {
                 r.lru.touch(&unit(n, paged));
             }
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.2,
                 ..Default::default()
             };
@@ -444,6 +450,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let mut r = runtime(root.path(), paged, 48);
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.4,
                 background_io_concurrency: 1,
                 background_delete_max_per_sec: 25,
@@ -486,6 +493,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let mut r = runtime(root.path(), paged, 32);
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
+                async_eviction_low_watermark: 0.8,
                 background_io_concurrency: 1,
                 background_delete_max_per_sec: 0,
                 ..Default::default()
@@ -536,6 +545,8 @@ mod tests {
             let mut cycle = EvictionCycle::new(
                 10 * disk_unit(),
                 &WorkerConfig {
+                    async_eviction_high_watermark: 0.9,
+                    async_eviction_low_watermark: 0.8,
                     ownership_gc_enabled: false,
                     ..Default::default()
                 },
@@ -576,6 +587,7 @@ mod tests {
                 .map(|n| r.lru.pin_guard(unit(n, paged)).unwrap())
                 .collect();
             let config = WorkerConfig {
+                async_eviction_high_watermark: 0.9,
                 async_eviction_low_watermark: 0.7,
                 ..Default::default()
             };
@@ -602,6 +614,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let config = WorkerConfig {
+            async_eviction_high_watermark: 0.9,
             async_eviction_low_watermark: 0.25,
             ..Default::default()
         };
@@ -630,6 +643,7 @@ mod tests {
         }
         let config = WorkerConfig {
             async_eviction_enabled: true,
+            async_eviction_high_watermark: 0.9,
             async_eviction_low_watermark: 0.2,
             background_delete_batch_size: 1,
             background_task_concurrency: 1,
@@ -650,7 +664,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovered_cache_is_reclaimed_by_default_and_service_stops() {
+    async fn recovered_cache_is_reclaimed_at_configured_watermarks_and_service_stops() {
+        let minutes = 2;
+        let interval = Duration::from_secs(minutes * 60);
         let root = tempfile::tempdir().unwrap();
         let r = runtime(root.path(), false, 160);
         for n in 0..9 {
@@ -659,7 +675,13 @@ mod tests {
         drop(r);
         let r = Arc::new(runtime(root.path(), false, 160));
         let config = WorkerConfig {
+            async_eviction_enabled: true,
+            async_eviction_low_watermark: 0.8,
+            async_eviction_high_watermark: 0.9,
+            async_eviction_check_interval_minutes: minutes,
             ownership_gc_enabled: false,
+            stale_gc_enabled: false,
+            background_io_max_mb_per_sec: 0,
             ..Default::default()
         };
         let service =
@@ -675,7 +697,7 @@ mod tests {
         fill(&r, 10, false).await;
         tokio::task::yield_now().await;
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::advance(interval - Duration::from_secs(1)).await;
         tokio::time::resume();
         tokio::task::yield_now().await;
         assert_eq!(
@@ -697,7 +719,7 @@ mod tests {
         r.drain_page_mutations().await;
         fill(&r, 13, false).await;
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(interval + Duration::from_secs(1)).await;
         tokio::time::resume();
         tokio::task::yield_now().await;
         assert_eq!(r.resident_bytes(), 9 * disk_unit());
@@ -705,8 +727,7 @@ mod tests {
             Worker::standalone(r.clone()),
             &WorkerConfig {
                 async_eviction_enabled: false,
-                ownership_gc_enabled: false,
-                ..Default::default()
+                ..config
             },
         );
         tokio::time::sleep(Duration::from_millis(20)).await;

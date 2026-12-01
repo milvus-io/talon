@@ -20,6 +20,14 @@ impl WorkerBackground {
     /// Start maintenance using validated configuration.
     /// Ownership cleanup requires the resolved persistent identity in `config.node_id`.
     pub fn start(worker: Arc<Worker>, config: &WorkerConfig) -> Self {
+        Self::start_with_stale_policy(worker, config, super::stale_gc::DEFAULT_STALE_GC_POLICY)
+    }
+
+    pub(super) fn start_with_stale_policy(
+        worker: Arc<Worker>,
+        config: &WorkerConfig,
+        policy: super::stale_gc::StaleGcPolicy,
+    ) -> Self {
         let runtime = worker.default_runtime();
         let mut scheduler = BackgroundScheduler::new(config.background_task_concurrency)
             .with_metrics(runtime.metrics.registry.clone());
@@ -151,7 +159,6 @@ impl WorkerBackground {
                 HashMap::new(),
             )));
             let config = Arc::new(config.clone());
-            let policy = super::stale_gc::DEFAULT_STALE_GC_POLICY;
             let heads = Arc::new(crate::background::Rate::new(
                 config.stale_gc_head_max_per_sec,
             ));

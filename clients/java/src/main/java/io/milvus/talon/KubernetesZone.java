@@ -24,6 +24,7 @@ import javax.net.ssl.TrustManagerFactory;
 /** Startup-only Node lookup, matching talon-backend's Worker/Gateway resolver. */
 final class KubernetesZone {
     private static final Path SERVICE_ACCOUNT = Path.of("/var/run/secrets/kubernetes.io/serviceaccount");
+    private static final Duration REQUEST_BUDGET = Duration.ofSeconds(5);
     private static final System.Logger LOG = System.getLogger(KubernetesZone.class.getName());
 
     private KubernetesZone() { }
@@ -33,6 +34,10 @@ final class KubernetesZone {
     }
 
     static String resolve(Function<String, String> env, Path credentials) {
+        return resolve(env, credentials, REQUEST_BUDGET);
+    }
+
+    static String resolve(Function<String, String> env, Path credentials, Duration budget) {
         String host = env.apply("KUBERNETES_SERVICE_HOST");
         String node = env.apply("TALON_NODE_NAME");
         if (host == null || host.isBlank() || node == null || node.isBlank()) return null;
@@ -58,9 +63,9 @@ final class KubernetesZone {
             HttpClient client = HttpClient.newBuilder().sslContext(tls)
                     .connectTimeout(Duration.ofSeconds(2))
                     .followRedirects(HttpClient.Redirect.NEVER).build();
-            HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+            HttpRequest request = HttpRequest.newBuilder(uri).timeout(budget)
                     .header("Authorization", "Bearer " + token).GET().build();
-            HttpResponse<String> response = request(client, request);
+            HttpResponse<String> response = request(client, request, budget);
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 LOG.log(System.Logger.Level.WARNING, "zone lookup returned HTTP {0}; zone remains unknown", response.statusCode());
                 return null;
@@ -76,12 +81,12 @@ final class KubernetesZone {
         return null;
     }
 
-    private static HttpResponse<String> request(HttpClient client, HttpRequest request)
+    private static HttpResponse<String> request(HttpClient client, HttpRequest request, Duration budget)
             throws IOException, InterruptedException {
         var pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
         try {
             // Bound the complete response, including a stalled or trickling body.
-            return pending.get(5, TimeUnit.SECONDS);
+            return pending.get(budget.toNanos(), TimeUnit.NANOSECONDS);
         } catch (ExecutionException | TimeoutException error) {
             pending.cancel(true);
             throw new IOException("Node lookup failed", error);

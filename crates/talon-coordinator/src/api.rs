@@ -867,10 +867,4 @@ mod tests {
         assert_eq!(body["openapi"], "3.0.3");
         assert!(body["paths"]["/api/v1/cluster"].is_object());
     }
-
-    #[test]
-    fn openapi_constant_parses() {
-        let doc: serde_json::Value = serde_json::from_str(OPENAPI_JSON).unwrap();
-        assert!(doc["paths"].is_object());
-    }
 }

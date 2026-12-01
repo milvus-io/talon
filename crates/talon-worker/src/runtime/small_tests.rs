@@ -120,7 +120,8 @@ fn runtime_with_tracking(
         1024,
         WorkerMetrics::new(capacity),
         tracking,
-    );
+    )
+    .with_test_maintenance();
     (backend, worker)
 }
 fn request() -> RangeRequest {
@@ -1132,59 +1133,71 @@ async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail
 }
 
 #[tokio::test]
-async fn small_tti_background_and_shutdown_checkpoint_without_paged_cache() {
-    for tti_ms in [0, 3_600_000] {
+async fn small_tti_periodic_and_shutdown_checkpoint_without_paged_cache() {
+    for page_tti_hours in [0, 1] {
         let dir = tempfile::tempdir().unwrap();
-        let (_, mut w) = runtime(dir.path(), false, false);
-        w = w
-            .with_page_gc(crate::page_gc::PageGcConfig {
-                tti_ms,
-                checkpoint_interval_ms: 1,
-                ..Default::default()
-            })
-            .unwrap();
+        let config = WorkerConfig {
+            page_tti_hours,
+            // The first pass is eligible immediately. The next scheduler tick
+            // is more than 14 seconds later, after both test deadlines.
+            page_access_checkpoint_interval_minutes: 60,
+            page_gc_interval_minutes: 10,
+            stale_gc_enabled: false,
+            ownership_gc_enabled: false,
+            async_eviction_enabled: false,
+            background_io_max_mb_per_sec: 0,
+            ..Default::default()
+        };
+        let open = || {
+            runtime(dir.path(), false, false)
+                .1
+                .with_page_gc(crate::page_gc::PageGcConfig::from(&config))
+                .unwrap()
+        };
+        let w = Arc::new(open());
         w.write_object(&object(), data()).await.unwrap();
         let block = id(&w);
-        w.small
-            .as_ref()
-            .unwrap()
-            .access(&block)
-            .unwrap()
-            .restore(crate::eviction::access_millis() - 60_000);
-        let w = Arc::new(w);
-        let service = WorkerBackground::start(
-            Worker::standalone(w.clone()),
-            &WorkerConfig {
-                page_tti_hours: tti_ms / 3_600_000,
-                stale_gc_enabled: false,
-                ownership_gc_enabled: false,
-                async_eviction_enabled: false,
-                background_io_max_mb_per_sec: 0,
-                ..Default::default()
-            },
+        let small = w.small.as_ref().unwrap();
+        let initial = crate::eviction::access_millis() - 60_000;
+        small.access(&block).unwrap().restore(initial);
+
+        let completed = w.metrics.registry.counter(
+            "talon_worker_background_task_completed_total",
+            "Completed background batches by task.",
+            talon_core::metrics::labels(&[("task", "access_checkpoint")]),
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !dir.path().join("small/access.checkpoint").exists() {
+        let service = WorkerBackground::start(Worker::standalone(w.clone()), &config);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed.get() == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
-        // A real access after the periodic checkpoint must be flushed on shutdown.
-        let access = w.small.as_ref().unwrap().access(&block).unwrap();
+        .expect("periodic access checkpoint did not complete");
+        assert!(dir.path().join("small/access.checkpoint").is_file());
+        assert!(dir.path().join("small/access.log").is_file());
+
+        let access = small.access(&block).unwrap();
         access.touch();
         let touched = access.last_access();
-        service.shutdown().await;
+        assert!(touched > initial);
+        tokio::time::timeout(Duration::from_secs(5), service.shutdown())
+            .await
+            .expect("Worker background shutdown did not complete");
+        assert_eq!(completed.get(), 1);
         drop(w);
-        let (_, w) = runtime(dir.path(), false, false);
+
+        let reopened = open();
         assert_eq!(
-            w.small
+            reopened
+                .small
                 .as_ref()
                 .unwrap()
                 .access(&block)
                 .unwrap()
                 .last_access(),
-            touched
+            touched,
+            "shutdown access timestamp for page_tti_hours={page_tti_hours}"
         );
     }
 }
