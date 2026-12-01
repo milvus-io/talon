@@ -100,7 +100,8 @@ impl NamespaceRuntimes {
         Ok(())
     }
     pub(super) fn publish_settings(&self, config: talon_core::dynamic_config::WorkerDynamicConfig) {
-        let workers = self.workers.write().unwrap();
+        // Keep runtime insertion and its initial gauge refresh outside this update.
+        let workers = self.workers.read().unwrap();
         self.background_budget.update(&config);
         self.dynamic_settings.store(Some(Arc::new(config)));
         for runtime in workers.values() {
@@ -1459,6 +1460,106 @@ azure_account = "brokeraccount"
                 Some("worker configuration validation failed")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn watched_reload_rejects_an_oversized_namespace_map() {
+        use crate::dynamic_config::DynamicConfig;
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = open(dir.path(), &config(), Arc::default());
+        let mut state = DynamicConfig::new(
+            WorkerConfig::default(),
+            Default::default(),
+            Default::default(),
+        );
+        assert!(state.apply_runtime("", &root));
+        let applied = state.status().applied_hash.unwrap();
+
+        let mut text = "[namespaces]\n".to_owned();
+        for index in 0..4097 {
+            writeln!(text, "n{index} = {{}}").unwrap();
+        }
+        assert!(!state.apply_runtime(&text, &root));
+        let status = state.status();
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("worker configuration validation failed")
+        );
+        assert_eq!(status.applied_hash.as_deref(), Some(applied.as_str()));
+    }
+
+    #[tokio::test]
+    async fn watched_reload_resolves_single_watermark_overrides() {
+        use crate::dynamic_config::DynamicConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let root = open(dir.path(), &cfg, Arc::default());
+        let mut standalone = DynamicConfig::default();
+        let mut watched = DynamicConfig::new(cfg, Default::default(), Default::default());
+        let text = "async_eviction_high_watermark = 0.95";
+        assert!(!standalone.apply_runtime(text, &root));
+        assert!(standalone.status().applied_hash.is_none());
+        assert!(watched.apply_runtime(text, &root));
+        let tuning = watched.status().config.unwrap();
+        assert_eq!(tuning.async_eviction_high_watermark, Some(0.95));
+        assert_eq!(
+            tuning.async_eviction_low_watermark,
+            Some(WorkerConfig::default().async_eviction_low_watermark)
+        );
+    }
+
+    #[tokio::test]
+    async fn watched_policy_treats_reordered_and_duplicate_grants_as_unchanged() {
+        use crate::dynamic_config::DynamicConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.toml");
+        let write_policy = |grants: &str| {
+            std::fs::write(
+                &policy,
+                format!("version = 1\n[[workers]]\nnode_id = 'worker-a'\ngrants = [{grants}]"),
+            )
+            .unwrap();
+        };
+        write_policy("'s3/bucket/a', 's3/bucket/b'");
+        let env = talon_core::WorkerConfigPatch {
+            namespace_policy_path: Some(policy.clone()),
+            ..Default::default()
+        };
+        let startup =
+            WorkerConfig::resolve(Default::default(), env.clone(), Default::default()).unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let root = open(&cache, &config(), Arc::default());
+        let mut state = DynamicConfig::new(startup, env, Default::default());
+        assert!(state.apply_runtime("", &root));
+        let applied = state.status().applied_hash.unwrap();
+
+        write_policy("'s3/bucket/b', 's3/bucket/a'");
+        assert!(state.apply_runtime("", &root));
+        assert!(!state.status().restart_required);
+        assert_eq!(
+            state.status().applied_hash.as_deref(),
+            Some(applied.as_str())
+        );
+
+        write_policy("'s3/bucket/b', 's3/bucket/a', 's3/bucket/b'");
+        assert!(state.apply_runtime("", &root));
+        assert!(state.status().pending_restart_fields.is_empty());
+        assert_eq!(
+            state.status().applied_hash.as_deref(),
+            Some(applied.as_str())
+        );
+
+        write_policy("'s3/bucket/a'");
+        assert!(state.apply_runtime("", &root));
+        let status = state.status();
+        assert!(status.restart_required);
+        assert_eq!(status.pending_restart_fields, ["namespace_policy"]);
+        assert!(status.applied_hash.is_none());
     }
 
     #[tokio::test]

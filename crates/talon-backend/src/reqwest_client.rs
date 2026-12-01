@@ -18,7 +18,8 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::http::{
-    HttpClient, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse, Method,
+    HttpClient, HttpMutationError, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse,
+    Method,
 };
 
 /// Cap on establishing a TCP+TLS connection. Independent of transfer size, so a
@@ -75,6 +76,12 @@ impl Default for ReqwestClient {
 #[async_trait]
 impl HttpClient for ReqwestClient {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.execute_mutation(req)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn execute_mutation(&self, req: HttpRequest) -> Result<HttpResponse, HttpMutationError> {
         let operation = talon_telemetry::Operation::new(
             "HTTP attempt",
             "client",
@@ -110,8 +117,13 @@ impl HttpClient for ReqwestClient {
                 if !req.body.is_empty() {
                     builder = builder.body(req.body.clone());
                 }
+                let request = build_origin_request(builder)?;
                 let started = operation.is_recording().then(std::time::Instant::now);
-                let mut resp = builder.send().await.map_err(sanitize_error)?;
+                let mut resp = self
+                    .inner
+                    .execute(request)
+                    .await
+                    .map_err(unconfirmed_mutation)?;
                 if let Some(started) = started {
                     operation.record(
                         "talon.http.headers_wait_us",
@@ -127,13 +139,13 @@ impl HttpClient for ReqwestClient {
                     .collect();
                 let body = if operation.is_recording() {
                     let mut body = bytes::BytesMut::new();
-                    while let Some(chunk) = resp.chunk().await.map_err(sanitize_error)? {
+                    while let Some(chunk) = resp.chunk().await.map_err(unconfirmed_mutation)? {
                         body.extend_from_slice(&chunk);
                         operation.record("talon.origin.body_bytes", body.len() as u64);
                     }
                     body.freeze()
                 } else {
-                    resp.bytes().await.map_err(sanitize_error)?
+                    resp.bytes().await.map_err(unconfirmed_mutation)?
                 };
                 Ok(HttpResponse {
                     status,
@@ -287,6 +299,17 @@ impl HttpClient for ReqwestClient {
         body: HttpRequestBody,
         len: u64,
     ) -> Result<HttpResponse, String> {
+        self.execute_mutation_body(req, body, len)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn execute_mutation_body(
+        &self,
+        req: HttpRequest,
+        body: HttpRequestBody,
+        len: u64,
+    ) -> Result<HttpResponse, HttpMutationError> {
         let method = match req.method {
             Method::Get => reqwest::Method::GET,
             Method::Head => reqwest::Method::HEAD,
@@ -305,7 +328,12 @@ impl HttpClient for ReqwestClient {
         builder = builder
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(reqwest::Body::wrap_stream(forwarded));
-        let response = builder.send().await.map_err(sanitize_error)?;
+        let request = build_origin_request(builder)?;
+        let response = self
+            .inner
+            .execute(request)
+            .await
+            .map_err(unconfirmed_mutation)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -317,13 +345,31 @@ impl HttpClient for ReqwestClient {
                 )
             })
             .collect();
-        let body = response.bytes().await.map_err(sanitize_error)?;
+        let body = response.bytes().await.map_err(unconfirmed_mutation)?;
         Ok(HttpResponse {
             status,
             headers,
             body,
         })
     }
+}
+
+fn build_origin_request(
+    builder: reqwest::RequestBuilder,
+) -> Result<reqwest::Request, HttpMutationError> {
+    let request = builder
+        .build()
+        .map_err(|error| HttpMutationError::BeforeDispatch(sanitize_error(error)))?;
+    if !matches!(request.url().scheme(), "http" | "https") {
+        return Err(HttpMutationError::BeforeDispatch(
+            "origin URL must use HTTP or HTTPS".into(),
+        ));
+    }
+    Ok(request)
+}
+
+fn unconfirmed_mutation(error: reqwest::Error) -> HttpMutationError {
+    HttpMutationError::Unconfirmed(sanitize_error(error))
 }
 
 struct ObservedBody {
@@ -375,6 +421,28 @@ mod tests {
     use super::*;
     use crate::http::HttpRequest;
     use tokio::io::AsyncWriteExt as _;
+
+    #[tokio::test]
+    async fn malformed_mutation_headers_fail_before_dispatch() {
+        let client = ReqwestClient::new();
+        let request = HttpRequest::new(
+            Method::Put,
+            "http://127.0.0.1:1/blob".into(),
+            vec![("authorization".into(), "Bearer invalid\r\n".into())],
+        );
+        assert!(matches!(
+            client.execute_mutation(request.clone()).await,
+            Err(HttpMutationError::BeforeDispatch(_))
+        ));
+        let body =
+            futures::stream::poll_fn(|_| panic!("invalid request must not consume its body"));
+        assert!(matches!(
+            client
+                .execute_mutation_body(request, Box::pin(body), 4)
+                .await,
+            Err(HttpMutationError::BeforeDispatch(_))
+        ));
+    }
 
     #[tokio::test]
     async fn transport_error_does_not_leak_sas_url() {

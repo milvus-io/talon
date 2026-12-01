@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CREDENTIAL_BROKER_KEY: &str = "credential_broker";
 /// Default deadline for one Broker credential exchange.
-pub const BROKER_REQUEST_TIMEOUT_MS: u64 = 3_000;
+pub const BROKER_REQUEST_TIMEOUT_MS: u64 = crate::config::BROKER_REQUEST_TIMEOUT_MS;
 /// Initial acquisition makes one attempt and three retries.
 pub const BROKER_INITIAL_ATTEMPTS: u32 = 4;
 /// First exponential backoff delay between initial attempts.

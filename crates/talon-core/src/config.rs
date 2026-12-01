@@ -112,13 +112,13 @@ pub fn parse_bool_value(value: &str) -> Option<bool> {
 pub struct ConfigVar {
     /// Environment variable name, e.g. `TALON_WORKER_LISTEN`.
     pub env: &'static str,
-    /// Equivalent config-file key / CLI flag stem, e.g. `listen`.
+    /// Equivalent config-file key / CLI flag stem, or `"(env only)"`.
     pub key: &'static str,
-    /// Default value shown in docs, or `None` when there is no fixed default.
+    /// Default value shown in docs, or `None` when there is no documented default.
     pub default: Option<&'static str>,
     /// Whether this setting is also settable as a CLI flag (`--<key>`).
     pub cli: bool,
-    /// Whether the value is a secret (never logged; env-only).
+    /// Whether the input should be handled as sensitive.
     pub secret: bool,
     /// One-line description.
     pub help: &'static str,
@@ -512,7 +512,7 @@ pub struct NamespaceCacheConfig {
 impl WorkerConfig {
     /// Parse the Worker backend, including the cloud names accepted as configuration aliases.
     pub fn resolved_backend(&self) -> Result<Backend> {
-        match self.backend.as_deref().unwrap_or("azure") {
+        match self.backend.as_deref().unwrap_or(worker_defaults::BACKEND) {
             "aws" | "s3" => Ok(Backend::S3),
             "gcs" | "gcp" => Ok(Backend::Gcs),
             "az" | "azure" | "blob" => Ok(Backend::Azure),
@@ -739,17 +739,14 @@ pub fn azure_sas_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read the S3 secret access key from the environment
-/// (`TALON_WORKER_S3_SECRET_ACCESS_KEY`). Kept out of [`WorkerConfig`] so the
-/// secret is never serialized or logged.
+/// Read the S3 secret access key from `TALON_WORKER_S3_SECRET_ACCESS_KEY`.
 pub fn s3_secret_key_from_env() -> Option<String> {
     std::env::var(worker_env::S3_SECRET_ACCESS_KEY)
         .ok()
         .filter(|s| !s.is_empty())
 }
 
-/// Read the S3 session token from the environment
-/// (`TALON_WORKER_S3_SESSION_TOKEN`), for STS credentials. Env-only.
+/// Read the S3 STS session token from `TALON_WORKER_S3_SESSION_TOKEN`.
 pub fn s3_session_token_from_env() -> Option<String> {
     std::env::var(worker_env::S3_SESSION_TOKEN)
         .ok()
@@ -764,60 +761,133 @@ pub fn gcs_bearer_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-const WORKER_DEFAULT_LISTEN: &str = "127.0.0.1:7001";
+mod worker_defaults {
+    // Keep the typed Worker defaults and their public schema text in sync.
+    macro_rules! scalars {
+        ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
+            $(pub const $name: $ty = $value;)*
+            pub(super) mod text {
+                $(pub const $name: &str = stringify!($value);)*
+            }
+        };
+    }
 
-pub const DEFAULT_PAGED_MISS_RUN_CONCURRENCY: usize = 8;
-pub const DEFAULT_LOAD_INFLIGHT_BYTES: u64 = 1 << 30;
+    pub const LISTEN: &str = "127.0.0.1:7001";
+    pub const ADMIN_LISTEN: &str = "127.0.0.1:8001";
+    pub const COORDINATOR: &str = "127.0.0.1:7000";
+    pub const CLUSTER_ID: &str = "default";
+    pub const CACHE_DIRS: &str = "/var/cache/talon";
+    pub const BACKEND: &str = "azure";
+
+    scalars! {
+        HEARTBEAT_INTERVAL_MS: u64 = 5000,
+        BLOCK_SIZE: u32 = 268435456,
+        RESET_INCOMPATIBLE_CACHE: bool = true,
+        CAPACITY_BYTES: u64 = 68719476736,
+        SMALL_OBJECT_SEGMENT_BYTES: u64 = 67108864,
+        SMALL_OBJECT_THRESHOLD_BYTES: u64 = 1048576,
+        WHOLE_FD_CACHE_CAPACITY: usize = 1024,
+        PAGE_FD_CACHE_CAPACITY: usize = 16384,
+        BACKGROUND_TASK_CONCURRENCY: usize = 2,
+        BACKGROUND_IO_CONCURRENCY: usize = 4,
+        BACKGROUND_SCAN_BATCH_SIZE: usize = 65536,
+        BACKGROUND_DELETE_BATCH_SIZE: usize = 1024,
+        BACKGROUND_IO_MAX_MB_PER_SEC: u64 = 8,
+        BACKGROUND_DELETE_MAX_PER_SEC: u64 = 1024,
+        ASYNC_EVICTION_ENABLED: bool = true,
+        STALE_GC_ENABLED: bool = true,
+        STALE_GC_HEAD_CONCURRENCY: usize = 4,
+        STALE_GC_HEAD_MAX_PER_SEC: u64 = 32,
+        ASYNC_EVICTION_HIGH_WATERMARK: f64 = 0.9,
+        ASYNC_EVICTION_LOW_WATERMARK: f64 = 0.8,
+        ASYNC_EVICTION_CHECK_INTERVAL_MINUTES: u64 = 1,
+        L1_CAPACITY_BYTES: u64 = 0,
+        L1_PAGE_SIZE_BYTES: u64 = 262144,
+        L2_PAGE_SIZE_BYTES: u64 = 0,
+        PAGED_MISS_RUN_CONCURRENCY: usize = 8,
+        OWNERSHIP_GC_ENABLED: bool = true,
+        OWNERSHIP_GC_REPLICAS: usize = 1,
+        LOAD_INFLIGHT_BYTES: u64 = 1073741824,
+        PAGE_TTI_HOURS: u64 = 0,
+        PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES: u64 = 1,
+        PAGE_GC_INTERVAL_MINUTES: u64 = 10,
+        FILE_CLEANUP_INTERVAL_HOURS: u64 = 1,
+        PAGE_GC_SCAN_BATCH_SIZE: usize = 65536,
+        PAGE_GC_DELETE_BATCH_SIZE: usize = 1024,
+        PAGE_GC_IO_CONCURRENCY: usize = 4,
+        BACKEND_MAX_RETRIES: u32 = 3,
+        BACKEND_RETRY_BASE_MS: u64 = 100,
+        BACKEND_RETRY_MAX_DELAY_MS: u64 = 5000,
+        BACKEND_TIMEOUT_FLOOR_MS: u64 = 5000,
+        BACKEND_MIN_THROUGHPUT_BYTES: u64 = 10485760,
+        BROKER_REQUEST_TIMEOUT_MS: u64 = 3000,
+        DATA_PLANE_RINGS: usize = 0,
+        DATA_PLANE_CONNECTIONS_PER_THREAD: usize = 8192,
+    }
+}
+
+pub(crate) use worker_defaults::BROKER_REQUEST_TIMEOUT_MS;
+pub use worker_defaults::{
+    BACKEND_MAX_RETRIES as DEFAULT_BACKEND_MAX_RETRIES,
+    BACKEND_MIN_THROUGHPUT_BYTES as DEFAULT_BACKEND_MIN_THROUGHPUT_BYTES,
+    BACKEND_RETRY_BASE_MS as DEFAULT_BACKEND_RETRY_BASE_MS,
+    BACKEND_RETRY_MAX_DELAY_MS as DEFAULT_BACKEND_RETRY_MAX_DELAY_MS,
+    BACKEND_TIMEOUT_FLOOR_MS as DEFAULT_BACKEND_TIMEOUT_FLOOR_MS,
+};
+pub const DEFAULT_PAGED_MISS_RUN_CONCURRENCY: usize = worker_defaults::PAGED_MISS_RUN_CONCURRENCY;
+pub const DEFAULT_LOAD_INFLIGHT_BYTES: u64 = worker_defaults::LOAD_INFLIGHT_BYTES;
 
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            listen: WORKER_DEFAULT_LISTEN.into(),
-            advertise_addr: WORKER_DEFAULT_LISTEN.into(),
-            admin_listen: "127.0.0.1:8001".into(),
-            coordinator: "127.0.0.1:7000".into(),
+            listen: worker_defaults::LISTEN.into(),
+            advertise_addr: worker_defaults::LISTEN.into(),
+            admin_listen: worker_defaults::ADMIN_LISTEN.into(),
+            coordinator: worker_defaults::COORDINATOR.into(),
             control_listen: None,
-            cluster_id: "default".into(),
+            cluster_id: worker_defaults::CLUSTER_ID.into(),
             control_tls: None,
             namespace_policy: None,
             namespace_policy_path: None,
             node_id: None,
-            heartbeat_interval_ms: 5_000,
-            block_size: 256 << 20,
-            cache_dirs: vec![PathBuf::from("/var/cache/talon")],
-            reset_incompatible_cache: true,
-            capacity_bytes: 64 << 30,
-            small_object_segment_bytes: 67108864,
-            small_object_threshold_bytes: 1 << 20,
-            whole_fd_cache_capacity: 1024,
-            page_fd_cache_capacity: 16384,
-            background_task_concurrency: 2,
-            background_io_concurrency: 4,
-            background_scan_batch_size: 65536,
-            background_delete_batch_size: 1024,
-            background_io_max_mb_per_sec: 8,
-            background_delete_max_per_sec: 1024,
-            async_eviction_enabled: true,
-            stale_gc_enabled: true,
-            stale_gc_head_concurrency: 4,
-            stale_gc_head_max_per_sec: 32,
-            async_eviction_high_watermark: 0.9,
-            async_eviction_low_watermark: 0.8,
-            async_eviction_check_interval_minutes: 1,
-            l1_capacity_bytes: 0,
-            l1_page_size_bytes: 256 << 10,
-            l2_page_size_bytes: 0,
-            paged_miss_run_concurrency: DEFAULT_PAGED_MISS_RUN_CONCURRENCY,
-            ownership_gc_enabled: true,
-            ownership_gc_replicas: 1,
-            load_inflight_bytes: DEFAULT_LOAD_INFLIGHT_BYTES,
-            page_tti_hours: 0,
-            page_access_checkpoint_interval_minutes: 1,
-            page_gc_interval_minutes: 10,
-            file_cleanup_interval_hours: 1,
-            page_gc_scan_batch_size: 65536,
-            page_gc_delete_batch_size: 1024,
-            page_gc_io_concurrency: 4,
+            heartbeat_interval_ms: worker_defaults::HEARTBEAT_INTERVAL_MS,
+            block_size: worker_defaults::BLOCK_SIZE,
+            cache_dirs: vec![PathBuf::from(worker_defaults::CACHE_DIRS)],
+            reset_incompatible_cache: worker_defaults::RESET_INCOMPATIBLE_CACHE,
+            capacity_bytes: worker_defaults::CAPACITY_BYTES,
+            small_object_segment_bytes: worker_defaults::SMALL_OBJECT_SEGMENT_BYTES,
+            small_object_threshold_bytes: worker_defaults::SMALL_OBJECT_THRESHOLD_BYTES,
+            whole_fd_cache_capacity: worker_defaults::WHOLE_FD_CACHE_CAPACITY,
+            page_fd_cache_capacity: worker_defaults::PAGE_FD_CACHE_CAPACITY,
+            background_task_concurrency: worker_defaults::BACKGROUND_TASK_CONCURRENCY,
+            background_io_concurrency: worker_defaults::BACKGROUND_IO_CONCURRENCY,
+            background_scan_batch_size: worker_defaults::BACKGROUND_SCAN_BATCH_SIZE,
+            background_delete_batch_size: worker_defaults::BACKGROUND_DELETE_BATCH_SIZE,
+            background_io_max_mb_per_sec: worker_defaults::BACKGROUND_IO_MAX_MB_PER_SEC,
+            background_delete_max_per_sec: worker_defaults::BACKGROUND_DELETE_MAX_PER_SEC,
+            async_eviction_enabled: worker_defaults::ASYNC_EVICTION_ENABLED,
+            stale_gc_enabled: worker_defaults::STALE_GC_ENABLED,
+            stale_gc_head_concurrency: worker_defaults::STALE_GC_HEAD_CONCURRENCY,
+            stale_gc_head_max_per_sec: worker_defaults::STALE_GC_HEAD_MAX_PER_SEC,
+            async_eviction_high_watermark: worker_defaults::ASYNC_EVICTION_HIGH_WATERMARK,
+            async_eviction_low_watermark: worker_defaults::ASYNC_EVICTION_LOW_WATERMARK,
+            async_eviction_check_interval_minutes:
+                worker_defaults::ASYNC_EVICTION_CHECK_INTERVAL_MINUTES,
+            l1_capacity_bytes: worker_defaults::L1_CAPACITY_BYTES,
+            l1_page_size_bytes: worker_defaults::L1_PAGE_SIZE_BYTES,
+            l2_page_size_bytes: worker_defaults::L2_PAGE_SIZE_BYTES,
+            paged_miss_run_concurrency: worker_defaults::PAGED_MISS_RUN_CONCURRENCY,
+            ownership_gc_enabled: worker_defaults::OWNERSHIP_GC_ENABLED,
+            ownership_gc_replicas: worker_defaults::OWNERSHIP_GC_REPLICAS,
+            load_inflight_bytes: worker_defaults::LOAD_INFLIGHT_BYTES,
+            page_tti_hours: worker_defaults::PAGE_TTI_HOURS,
+            page_access_checkpoint_interval_minutes:
+                worker_defaults::PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES,
+            page_gc_interval_minutes: worker_defaults::PAGE_GC_INTERVAL_MINUTES,
+            file_cleanup_interval_hours: worker_defaults::FILE_CLEANUP_INTERVAL_HOURS,
+            page_gc_scan_batch_size: worker_defaults::PAGE_GC_SCAN_BATCH_SIZE,
+            page_gc_delete_batch_size: worker_defaults::PAGE_GC_DELETE_BATCH_SIZE,
+            page_gc_io_concurrency: worker_defaults::PAGE_GC_IO_CONCURRENCY,
             backend: None,
             buckets: None,
             azure_account: None,
@@ -846,8 +916,8 @@ impl Default for WorkerConfig {
             credential_broker_timeout_ms: None,
             s3_path_style: None,
             gcs_endpoint: None,
-            data_plane_rings: 0,
-            data_plane_connections_per_thread: 8192,
+            data_plane_rings: worker_defaults::DATA_PLANE_RINGS,
+            data_plane_connections_per_thread: worker_defaults::DATA_PLANE_CONNECTIONS_PER_THREAD,
             rate_limits: RateLimitPolicy::default(),
             namespaces: Default::default(),
             namespace_rules: Default::default(),
@@ -1196,7 +1266,7 @@ worker_environment! {
     LISTEN => ConfigVar {
         env: "TALON_WORKER_LISTEN",
         key: "listen",
-        default: None,
+        default: Some(worker_defaults::LISTEN),
         cli: true,
         secret: false,
         help: "Data-plane bind address.",
@@ -1212,7 +1282,7 @@ worker_environment! {
     ADMIN_LISTEN => ConfigVar {
         env: "TALON_WORKER_ADMIN_LISTEN",
         key: "admin_listen",
-        default: None,
+        default: Some(worker_defaults::ADMIN_LISTEN),
         cli: true,
         secret: false,
         help: "Admin HTTP bind address: metrics, health, status.",
@@ -1220,7 +1290,7 @@ worker_environment! {
     COORDINATOR => ConfigVar {
         env: "TALON_WORKER_COORDINATOR",
         key: "coordinator",
-        default: None,
+        default: Some(worker_defaults::COORDINATOR),
         cli: true,
         secret: false,
         help: "Coordinator control-plane address to register with.",
@@ -1236,7 +1306,7 @@ worker_environment! {
     CLUSTER_ID => ConfigVar {
         env: "TALON_WORKER_CLUSTER_ID",
         key: "cluster_id",
-        default: None,
+        default: Some(worker_defaults::CLUSTER_ID),
         cli: true,
         secret: false,
         help: "Logical cluster advertised in status.",
@@ -1292,7 +1362,7 @@ worker_environment! {
     HEARTBEAT_INTERVAL_MS => ConfigVar {
         env: "TALON_WORKER_HEARTBEAT_INTERVAL_MS",
         key: "heartbeat_interval_ms",
-        default: None,
+        default: Some(worker_defaults::text::HEARTBEAT_INTERVAL_MS),
         cli: true,
         secret: false,
         help: "Heartbeat interval (ms); detected control failures have a three-interval grace, capped at 15s.",
@@ -1300,7 +1370,7 @@ worker_environment! {
     BLOCK_SIZE => ConfigVar {
         env: "TALON_WORKER_BLOCK_SIZE",
         key: "block_size",
-        default: None,
+        default: Some(worker_defaults::text::BLOCK_SIZE),
         cli: true,
         secret: false,
         help: "Logical block size (bytes).",
@@ -1308,7 +1378,7 @@ worker_environment! {
     CACHE_DIRS => ConfigVar {
         env: "TALON_WORKER_CACHE_DIRS",
         key: "cache_dirs",
-        default: None,
+        default: Some(worker_defaults::CACHE_DIRS),
         cli: false,
         secret: false,
         help: "Colon-separated cache directories.",
@@ -1316,7 +1386,7 @@ worker_environment! {
     RESET_INCOMPATIBLE_CACHE => ConfigVar {
         env: "TALON_WORKER_RESET_INCOMPATIBLE_CACHE",
         key: "reset_incompatible_cache",
-        default: None,
+        default: Some(worker_defaults::text::RESET_INCOMPATIBLE_CACHE),
         cli: true,
         secret: false,
         help: "On incompatible cache geometry, layout, or metadata format, delete cached data and metadata in the first cache directory and start with an empty cache. Preserve the persisted Worker ID, including across interrupted resets, and update its cache geometry after cleanup. A conflicting explicit node_id, cluster mismatch, or invalid Worker identity aborts startup without deleting data and requires operator intervention. Compatible caches are retained. Keeps the directory lock and filesystem lost+found directory; does not change coordinator membership or origin data. Lock, permission, capacity and ordinary I/O failures still abort startup. Interrupted resets require this option to finish. Destructive; enabled by default. Set false to reject incompatible cache state without clearing it.",
@@ -1324,30 +1394,30 @@ worker_environment! {
     CAPACITY_BYTES => ConfigVar {
         env: "TALON_WORKER_CAPACITY_BYTES",
         key: "capacity_bytes",
-        default: None,
+        default: Some(worker_defaults::text::CAPACITY_BYTES),
         cli: false,
         secret: false,
         help: "Worker cache capacity (bytes). Startup fails if this exceeds the total filesystem capacity of the first cache directory (the active cache root), or if capacity cannot be queried. This checks total size, not free space or per-directory quotas; leave headroom for metadata and other files.",
     },
-    WHOLE_FD_CACHE_CAPACITY => ConfigVar { env: "TALON_WORKER_WHOLE_FD_CACHE_CAPACITY", key: "whole_fd_cache_capacity", default: None, cli: false, secret: false, help: "Worker-wide whole-block cached FD limit shared by all namespaces; 0 disables caching. Startup-only; active readers and sockets need additional FDs." },
-    PAGE_FD_CACHE_CAPACITY => ConfigVar { env: "TALON_WORKER_PAGE_FD_CACHE_CAPACITY", key: "page_fd_cache_capacity", default: None, cli: false, secret: false, help: "Worker-wide paged cached FD limit shared by all namespaces; 0 disables caching. Startup-only; active readers and sockets need additional FDs." },
-    BACKGROUND_TASK_CONCURRENCY => ConfigVar { env: "TALON_WORKER_BACKGROUND_TASK_CONCURRENCY", key: "background_task_concurrency", default: None, cli: false, secret: false, help: "Maximum concurrently running background maintenance tasks." },
-    BACKGROUND_IO_CONCURRENCY => ConfigVar { env: "TALON_WORKER_BACKGROUND_IO_CONCURRENCY", key: "background_io_concurrency", default: None, cli: false, secret: false, help: "Shared local disk I/O concurrency for background maintenance, including page and Small Store GC. Page GC pays deletion charges before taking an I/O slot." },
-    BACKGROUND_SCAN_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_BACKGROUND_SCAN_BATCH_SIZE", key: "background_scan_batch_size", default: None, cli: false, secret: false, help: "Maximum entries scanned per watermark eviction or stale GC batch." },
-    BACKGROUND_DELETE_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_BACKGROUND_DELETE_BATCH_SIZE", key: "background_delete_batch_size", default: None, cli: false, secret: false, help: "Maximum deletion candidates per watermark eviction or stale GC batch." },
-    BACKGROUND_IO_MAX_MB_PER_SEC => ConfigVar { env: "TALON_WORKER_BACKGROUND_IO_MAX_MB_PER_SEC", key: "background_io_max_mb_per_sec", default: None, cli: false, secret: false, help: "Shared background disk read/write MB/s (decimal); zero disables throttling." },
-    BACKGROUND_DELETE_MAX_PER_SEC => ConfigVar { env: "TALON_WORKER_BACKGROUND_DELETE_MAX_PER_SEC", key: "background_delete_max_per_sec", default: None, cli: false, secret: false, help: "Shared background deletion work items per second; zero disables throttling." },
-    STALE_GC_ENABLED => ConfigVar { env: "TALON_WORKER_STALE_GC_ENABLED", key: "stale_gc_enabled", default: None, cli: false, secret: false, help: "Check blocks idle over 24 hours for deleted backend objects; cache successful checks for 24 hours." },
-    STALE_GC_HEAD_CONCURRENCY => ConfigVar { env: "TALON_WORKER_STALE_GC_HEAD_CONCURRENCY", key: "stale_gc_head_concurrency", default: None, cli: false, secret: false, help: "Maximum concurrent backend HEAD checks in stale GC." },
-    STALE_GC_HEAD_MAX_PER_SEC => ConfigVar { env: "TALON_WORKER_STALE_GC_HEAD_MAX_PER_SEC", key: "stale_gc_head_max_per_sec", default: None, cli: false, secret: false, help: "Backend HEAD requests per second for stale GC; zero disables throttling." },
-    ASYNC_EVICTION_ENABLED => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_ENABLED", key: "async_eviction_enabled", default: None, cli: false, secret: false, help: "Enable background eviction at cache occupancy watermarks." },
-    ASYNC_EVICTION_HIGH_WATERMARK => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_HIGH_WATERMARK", key: "async_eviction_high_watermark", default: None, cli: false, secret: false, help: "Start background eviction at this fraction of capacity_bytes." },
-    ASYNC_EVICTION_LOW_WATERMARK => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_LOW_WATERMARK", key: "async_eviction_low_watermark", default: None, cli: false, secret: false, help: "Stop background eviction at or below this fraction of capacity_bytes." },
-    ASYNC_EVICTION_CHECK_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_CHECK_INTERVAL_MINUTES", key: "async_eviction_check_interval_minutes", default: None, cli: false, secret: false, help: "Background cache occupancy check interval in minutes." },
+    WHOLE_FD_CACHE_CAPACITY => ConfigVar { env: "TALON_WORKER_WHOLE_FD_CACHE_CAPACITY", key: "whole_fd_cache_capacity", default: Some(worker_defaults::text::WHOLE_FD_CACHE_CAPACITY), cli: false, secret: false, help: "Worker-wide whole-block cached FD limit shared by all namespaces; 0 disables caching. Startup-only; active readers and sockets need additional FDs." },
+    PAGE_FD_CACHE_CAPACITY => ConfigVar { env: "TALON_WORKER_PAGE_FD_CACHE_CAPACITY", key: "page_fd_cache_capacity", default: Some(worker_defaults::text::PAGE_FD_CACHE_CAPACITY), cli: false, secret: false, help: "Worker-wide paged cached FD limit shared by all namespaces; 0 disables caching. Startup-only; active readers and sockets need additional FDs." },
+    BACKGROUND_TASK_CONCURRENCY => ConfigVar { env: "TALON_WORKER_BACKGROUND_TASK_CONCURRENCY", key: "background_task_concurrency", default: Some(worker_defaults::text::BACKGROUND_TASK_CONCURRENCY), cli: false, secret: false, help: "Maximum concurrently running background maintenance tasks." },
+    BACKGROUND_IO_CONCURRENCY => ConfigVar { env: "TALON_WORKER_BACKGROUND_IO_CONCURRENCY", key: "background_io_concurrency", default: Some(worker_defaults::text::BACKGROUND_IO_CONCURRENCY), cli: false, secret: false, help: "Shared local disk I/O concurrency for background maintenance, including page and Small Store GC. Page GC pays deletion charges before taking an I/O slot." },
+    BACKGROUND_SCAN_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_BACKGROUND_SCAN_BATCH_SIZE", key: "background_scan_batch_size", default: Some(worker_defaults::text::BACKGROUND_SCAN_BATCH_SIZE), cli: false, secret: false, help: "Maximum entries scanned per watermark eviction or stale GC batch." },
+    BACKGROUND_DELETE_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_BACKGROUND_DELETE_BATCH_SIZE", key: "background_delete_batch_size", default: Some(worker_defaults::text::BACKGROUND_DELETE_BATCH_SIZE), cli: false, secret: false, help: "Maximum deletion candidates per watermark eviction or stale GC batch." },
+    BACKGROUND_IO_MAX_MB_PER_SEC => ConfigVar { env: "TALON_WORKER_BACKGROUND_IO_MAX_MB_PER_SEC", key: "background_io_max_mb_per_sec", default: Some(worker_defaults::text::BACKGROUND_IO_MAX_MB_PER_SEC), cli: false, secret: false, help: "Shared background disk read/write MB/s (decimal); zero disables throttling." },
+    BACKGROUND_DELETE_MAX_PER_SEC => ConfigVar { env: "TALON_WORKER_BACKGROUND_DELETE_MAX_PER_SEC", key: "background_delete_max_per_sec", default: Some(worker_defaults::text::BACKGROUND_DELETE_MAX_PER_SEC), cli: false, secret: false, help: "Shared background deletion work items per second; zero disables throttling." },
+    STALE_GC_ENABLED => ConfigVar { env: "TALON_WORKER_STALE_GC_ENABLED", key: "stale_gc_enabled", default: Some(worker_defaults::text::STALE_GC_ENABLED), cli: false, secret: false, help: "Check blocks idle over 24 hours for deleted backend objects; cache successful checks for 24 hours." },
+    STALE_GC_HEAD_CONCURRENCY => ConfigVar { env: "TALON_WORKER_STALE_GC_HEAD_CONCURRENCY", key: "stale_gc_head_concurrency", default: Some(worker_defaults::text::STALE_GC_HEAD_CONCURRENCY), cli: false, secret: false, help: "Maximum concurrent backend HEAD checks in stale GC." },
+    STALE_GC_HEAD_MAX_PER_SEC => ConfigVar { env: "TALON_WORKER_STALE_GC_HEAD_MAX_PER_SEC", key: "stale_gc_head_max_per_sec", default: Some(worker_defaults::text::STALE_GC_HEAD_MAX_PER_SEC), cli: false, secret: false, help: "Backend HEAD requests per second for stale GC; zero disables throttling." },
+    ASYNC_EVICTION_ENABLED => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_ENABLED", key: "async_eviction_enabled", default: Some(worker_defaults::text::ASYNC_EVICTION_ENABLED), cli: false, secret: false, help: "Enable background eviction at cache occupancy watermarks." },
+    ASYNC_EVICTION_HIGH_WATERMARK => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_HIGH_WATERMARK", key: "async_eviction_high_watermark", default: Some(worker_defaults::text::ASYNC_EVICTION_HIGH_WATERMARK), cli: false, secret: false, help: "Start background eviction at this fraction of capacity_bytes." },
+    ASYNC_EVICTION_LOW_WATERMARK => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_LOW_WATERMARK", key: "async_eviction_low_watermark", default: Some(worker_defaults::text::ASYNC_EVICTION_LOW_WATERMARK), cli: false, secret: false, help: "Stop background eviction at or below this fraction of capacity_bytes." },
+    ASYNC_EVICTION_CHECK_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_ASYNC_EVICTION_CHECK_INTERVAL_MINUTES", key: "async_eviction_check_interval_minutes", default: Some(worker_defaults::text::ASYNC_EVICTION_CHECK_INTERVAL_MINUTES), cli: false, secret: false, help: "Background cache occupancy check interval in minutes." },
     L1_CAPACITY_BYTES => ConfigVar {
         env: "TALON_WORKER_L1_CAPACITY_BYTES",
         key: "l1_capacity_bytes",
-        default: None,
+        default: Some(worker_defaults::text::L1_CAPACITY_BYTES),
         cli: false,
         secret: false,
         help: "L1 DRAM cache capacity in bytes; 0 disables L1.",
@@ -1355,7 +1425,7 @@ worker_environment! {
     L1_PAGE_SIZE_BYTES => ConfigVar {
         env: "TALON_WORKER_L1_PAGE_SIZE_BYTES",
         key: "l1_page_size_bytes",
-        default: None,
+        default: Some(worker_defaults::text::L1_PAGE_SIZE_BYTES),
         cli: false,
         secret: false,
         help: "Fixed L1 DRAM page size in bytes.",
@@ -1363,26 +1433,26 @@ worker_environment! {
     L2_PAGE_SIZE_BYTES => ConfigVar {
         env: "TALON_WORKER_L2_PAGE_SIZE_BYTES",
         key: "l2_page_size_bytes",
-        default: None,
+        default: Some(worker_defaults::text::L2_PAGE_SIZE_BYTES),
         cli: false,
         secret: false,
         help: "L2 page size in bytes; 0 keeps whole-block L2, non-zero enables paged L2.",
     },
-    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: None, cli: false, secret: false, help: "Upper exclusive object size for packed storage; defaults to 1 MiB. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
-    SMALL_OBJECT_SEGMENT_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES", key: "small_object_segment_bytes", default: None, cli: false, secret: false, help: "Target packed segment size, including its index." },
-    OWNERSHIP_GC_ENABLED => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_ENABLED", key: "ownership_gc_enabled", default: None, cli: false, secret: false, help: "Reclaim misplaced cache blocks on membership changes and hourly admission checks." },
-    OWNERSHIP_GC_REPLICAS => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_REPLICAS", key: "ownership_gc_replicas", default: None, cli: false, secret: false, help: "Number of placement candidates to retain; must cover every reader replica count." },
-    PAGE_TTI_HOURS => ConfigVar { env: "TALON_WORKER_PAGE_TTI_HOURS", key: "page_tti_hours", default: None, cli: false, secret: false, help: "Page time to idle in hours; 0 disables idle expiration." },
-    PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES", key: "page_access_checkpoint_interval_minutes", default: None, cli: false, secret: false, help: "Dirty page access checkpoint interval in minutes." },
-    PAGE_GC_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_PAGE_GC_INTERVAL_MINUTES", key: "page_gc_interval_minutes", default: None, cli: false, secret: false, help: "Delay between complete page GC passes in minutes." },
-    FILE_CLEANUP_INTERVAL_HOURS => ConfigVar { env: "TALON_WORKER_FILE_CLEANUP_INTERVAL_HOURS", key: "file_cleanup_interval_hours", default: None, cli: false, secret: false, help: "Delay between complete file cleanup passes in hours, independent of page GC." },
-    PAGE_GC_SCAN_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_PAGE_GC_SCAN_BATCH_SIZE", key: "page_gc_scan_batch_size", default: None, cli: false, secret: false, help: "Maximum entries per watermark eviction or stale GC batch; does not limit page GC or file cleanup." },
-    PAGE_GC_DELETE_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_PAGE_GC_DELETE_BATCH_SIZE", key: "page_gc_delete_batch_size", default: None, cli: false, secret: false, help: "Maximum deletion candidates per watermark eviction or stale GC batch; does not limit page GC or file cleanup." },
-    PAGE_GC_IO_CONCURRENCY => ConfigVar { env: "TALON_WORKER_PAGE_GC_IO_CONCURRENCY", key: "page_gc_io_concurrency", default: None, cli: false, secret: false, help: "Maximum concurrent deletion tasks within a page GC batch. This also sizes the fallback I/O semaphore for runtimes without a shared background budget." },
+    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: Some(worker_defaults::text::SMALL_OBJECT_THRESHOLD_BYTES), cli: false, secret: false, help: "Upper exclusive object size for packed storage; defaults to 1 MiB. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
+    SMALL_OBJECT_SEGMENT_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES", key: "small_object_segment_bytes", default: Some(worker_defaults::text::SMALL_OBJECT_SEGMENT_BYTES), cli: false, secret: false, help: "Target packed segment size, including its index." },
+    OWNERSHIP_GC_ENABLED => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_ENABLED", key: "ownership_gc_enabled", default: Some(worker_defaults::text::OWNERSHIP_GC_ENABLED), cli: false, secret: false, help: "Reclaim misplaced cache blocks on membership changes and hourly admission checks." },
+    OWNERSHIP_GC_REPLICAS => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_REPLICAS", key: "ownership_gc_replicas", default: Some(worker_defaults::text::OWNERSHIP_GC_REPLICAS), cli: false, secret: false, help: "Number of placement candidates to retain; must cover every reader replica count." },
+    PAGE_TTI_HOURS => ConfigVar { env: "TALON_WORKER_PAGE_TTI_HOURS", key: "page_tti_hours", default: Some(worker_defaults::text::PAGE_TTI_HOURS), cli: false, secret: false, help: "Page time to idle in hours; 0 disables idle expiration." },
+    PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES", key: "page_access_checkpoint_interval_minutes", default: Some(worker_defaults::text::PAGE_ACCESS_CHECKPOINT_INTERVAL_MINUTES), cli: false, secret: false, help: "Dirty page access checkpoint interval in minutes." },
+    PAGE_GC_INTERVAL_MINUTES => ConfigVar { env: "TALON_WORKER_PAGE_GC_INTERVAL_MINUTES", key: "page_gc_interval_minutes", default: Some(worker_defaults::text::PAGE_GC_INTERVAL_MINUTES), cli: false, secret: false, help: "Delay between complete page GC passes in minutes." },
+    FILE_CLEANUP_INTERVAL_HOURS => ConfigVar { env: "TALON_WORKER_FILE_CLEANUP_INTERVAL_HOURS", key: "file_cleanup_interval_hours", default: Some(worker_defaults::text::FILE_CLEANUP_INTERVAL_HOURS), cli: false, secret: false, help: "Delay between complete file cleanup passes in hours, independent of page GC." },
+    PAGE_GC_SCAN_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_PAGE_GC_SCAN_BATCH_SIZE", key: "page_gc_scan_batch_size", default: Some(worker_defaults::text::PAGE_GC_SCAN_BATCH_SIZE), cli: false, secret: false, help: "Maximum entries per watermark eviction or stale GC batch; does not limit page GC or file cleanup." },
+    PAGE_GC_DELETE_BATCH_SIZE => ConfigVar { env: "TALON_WORKER_PAGE_GC_DELETE_BATCH_SIZE", key: "page_gc_delete_batch_size", default: Some(worker_defaults::text::PAGE_GC_DELETE_BATCH_SIZE), cli: false, secret: false, help: "Maximum deletion candidates per watermark eviction or stale GC batch; does not limit page GC or file cleanup." },
+    PAGE_GC_IO_CONCURRENCY => ConfigVar { env: "TALON_WORKER_PAGE_GC_IO_CONCURRENCY", key: "page_gc_io_concurrency", default: Some(worker_defaults::text::PAGE_GC_IO_CONCURRENCY), cli: false, secret: false, help: "Maximum concurrent deletion tasks within a page GC batch. This also sizes the fallback I/O semaphore for runtimes without a shared background budget." },
     PAGED_MISS_RUN_CONCURRENCY => ConfigVar {
         env: "TALON_WORKER_PAGED_MISS_RUN_CONCURRENCY",
         key: "paged_miss_run_concurrency",
-        default: None,
+        default: Some(worker_defaults::text::PAGED_MISS_RUN_CONCURRENCY),
         cli: false,
         secret: false,
         help: "Maximum independent paged-miss runs fetched concurrently per read.",
@@ -1390,7 +1460,7 @@ worker_environment! {
     LOAD_INFLIGHT_BYTES => ConfigVar {
         env: "TALON_WORKER_LOAD_INFLIGHT_BYTES",
         key: "load_inflight_bytes",
-        default: None,
+        default: Some(worker_defaults::text::LOAD_INFLIGHT_BYTES),
         cli: false,
         secret: false,
         help: "Worker-wide LOAD payload byte budget through cache commit; excludes L1 and transport overhead. Must fit one L2 page in paged mode or one block in whole-block mode.",
@@ -1398,7 +1468,7 @@ worker_environment! {
     BACKEND => ConfigVar {
         env: "TALON_WORKER_BACKEND",
         key: "backend",
-        default: Some("azure"),
+        default: Some(worker_defaults::BACKEND),
         cli: false,
         secret: false,
         help: "Object-store backend and default Broker IAM cloud. Accepts `aws` or `s3`, `gcs` or `gcp`, `az`, `azure` or `blob`, `oss` or `ali`, and `cos` or `tc`.",
@@ -1446,7 +1516,7 @@ worker_environment! {
     BACKEND_MAX_RETRIES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MAX_RETRIES",
         key: "backend_max_retries",
-        default: Some("3"),
+        default: Some(worker_defaults::text::BACKEND_MAX_RETRIES),
         cli: false,
         secret: false,
         help: "Retries after the first attempt for a transient backend failure (0 disables).",
@@ -1454,7 +1524,7 @@ worker_environment! {
     BACKEND_RETRY_BASE_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_BASE_MS",
         key: "backend_retry_base_ms",
-        default: Some("100"),
+        default: Some(worker_defaults::text::BACKEND_RETRY_BASE_MS),
         cli: false,
         secret: false,
         help: "Exponential backoff base in ms; the wait is jittered over [0, base * 2^attempt].",
@@ -1462,7 +1532,7 @@ worker_environment! {
     BACKEND_RETRY_MAX_DELAY_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_MAX_DELAY_MS",
         key: "backend_retry_max_delay_ms",
-        default: Some("5000"),
+        default: Some(worker_defaults::text::BACKEND_RETRY_MAX_DELAY_MS),
         cli: false,
         secret: false,
         help: "Ceiling on a single backoff wait in ms; also clamps an origin Retry-After hint.",
@@ -1470,7 +1540,7 @@ worker_environment! {
     BACKEND_TIMEOUT_FLOOR_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_TIMEOUT_FLOOR_MS",
         key: "backend_timeout_floor_ms",
-        default: Some("5000"),
+        default: Some(worker_defaults::text::BACKEND_TIMEOUT_FLOOR_MS),
         cli: false,
         secret: false,
         help: "Fixed part of the per-attempt backend deadline in ms (connect + first byte).",
@@ -1478,7 +1548,7 @@ worker_environment! {
     BACKEND_MIN_THROUGHPUT_BYTES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MIN_THROUGHPUT_BYTES",
         key: "backend_min_throughput_bytes",
-        default: Some("10485760 (10 MiB/s)"),
+        default: Some(worker_defaults::text::BACKEND_MIN_THROUGHPUT_BYTES),
         cli: false,
         secret: false,
         help: "Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = flat).",
@@ -1486,7 +1556,7 @@ worker_environment! {
     DATA_PLANE_RINGS => ConfigVar {
         env: "TALON_WORKER_DATA_PLANE_RINGS",
         key: "data_plane_rings",
-        default: None,
+        default: Some(worker_defaults::text::DATA_PLANE_RINGS),
         cli: true,
         secret: false,
         help: "io_uring rings for the data plane; 0 = one per core. Falls back to Tokio if io_uring is unavailable.",
@@ -1494,7 +1564,7 @@ worker_environment! {
     DATA_PLANE_CONNECTIONS_PER_THREAD => ConfigVar {
         env: "TALON_WORKER_DATA_PLANE_CONNECTIONS_PER_THREAD",
         key: "data_plane_connections_per_thread",
-        default: None,
+        default: Some(worker_defaults::text::DATA_PLANE_CONNECTIONS_PER_THREAD),
         cli: true,
         secret: false,
         help: "Worker-global connection budget per data-plane thread. Total capacity is this value times the resolved io_uring ring count, or the Tokio worker-thread count on fallback. Includes idle connections; must be greater than zero.",
@@ -1520,8 +1590,8 @@ worker_environment! {
         key: "s3_access_key_id",
         default: None,
         cli: false,
-        secret: false,
-        help: "S3 access key id (the secret key is env-only).",
+        secret: true,
+        help: "S3 access key identifier. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     S3_PATH_STYLE => ConfigVar {
         env: "TALON_WORKER_S3_PATH_STYLE",
@@ -1541,19 +1611,19 @@ worker_environment! {
     },
     S3_SECRET_ACCESS_KEY => ConfigVar {
         env: "TALON_WORKER_S3_SECRET_ACCESS_KEY",
-        key: "(env only)",
+        key: "s3_secret_access_key",
         default: None,
         cli: false,
         secret: true,
-        help: "S3 secret access key; env-only, never from a config file or logged.",
+        help: "S3 secret access key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     S3_SESSION_TOKEN => ConfigVar {
         env: "TALON_WORKER_S3_SESSION_TOKEN",
-        key: "(env only)",
+        key: "s3_session_token",
         default: None,
         cli: false,
         secret: true,
-        help: "S3 STS session token; env-only, never from a config file or logged.",
+        help: "S3 STS session token. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     GCS_BEARER_TOKEN => ConfigVar {
         env: "TALON_WORKER_GCS_BEARER_TOKEN",
@@ -1561,7 +1631,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "GCS OAuth2 bearer token; env-only, never from a config file or logged.",
+        help: "GCS OAuth2 bearer token.",
     },
     AZURE_SAS => ConfigVar {
         env: "TALON_WORKER_AZURE_SAS",
@@ -1569,20 +1639,20 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "Azure SAS token; env-only, never from a config file or logged.",
+        help: "Azure SAS token.",
     },
     CREDENTIAL_ENDPOINT => ConfigVar {
         env: "TALON_WORKER_CREDENTIAL_ENDPOINT",
         key: "broker.broker_endpoint",
         default: None,
         cli: false,
-        secret: false,
+        secret: true,
         help: "Full HTTP(S) Broker URL for requests without their own Broker URL. Requests without Broker parameters use Pod IAM. Accepts the top-level credential_endpoint alias. A watched Worker config can replace an existing URL. Enabling or disabling the default Broker requires a restart.",
     },
     CREDENTIAL_BROKER_TIMEOUT_MS => ConfigVar {
         env: "TALON_CREDENTIAL_BROKER_TIMEOUT_MS",
         key: "broker.timeout_ms",
-        default: Some("3000"),
+        default: Some(worker_defaults::text::BROKER_REQUEST_TIMEOUT_MS),
         cli: false,
         secret: false,
         help: "Positive per-attempt Broker credential exchange timeout in ms. Accepts the top-level credential_broker_timeout_ms alias. Storage I/O timeouts are configured separately.",
@@ -1593,7 +1663,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "JSON array of explicit bucket origins. Supply any credentials through a Secret when using watched configuration.",
+        help: "Explicit bucket origins. Use `[[buckets]]` in ordinary TOML or a JSON array in the environment. Watched TOML accepts `[[buckets]]` entries without credentials. To configure per-bucket credentials with watched configuration, supply the complete bucket list as JSON through a Secret in the environment.",
     },
     ORIGIN_CREDENTIALS_SOURCE => ConfigVar {
         env: "TALON_ORIGIN_CREDENTIALS_SOURCE",
@@ -1609,7 +1679,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "GCS HMAC access key identifier.",
+        help: "GCS HMAC access key identifier. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     GCS_SECRET_ACCESS_KEY => ConfigVar {
         env: "TALON_WORKER_GCS_SECRET_ACCESS_KEY",
@@ -1617,7 +1687,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "GCS HMAC secret access key.",
+        help: "GCS HMAC secret access key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     AZURE_SHARED_KEY => ConfigVar {
         env: "TALON_WORKER_AZURE_SHARED_KEY",
@@ -1625,7 +1695,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "Base64 Azure Storage Shared Key.",
+        help: "Base64 Azure Storage Shared Key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     CREDENTIAL_BROKER_URL => ConfigVar {
         env: "TALON_CREDENTIAL_BROKER_URL",
@@ -1633,7 +1703,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "Credential exchange URL for a legacy origin or explicit bucket.",
+        help: "Credential exchange URL for a legacy origin or explicit bucket. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.",
     },
     CREDENTIAL_BROKER_REQUEST => ConfigVar {
         env: "TALON_CREDENTIAL_BROKER_REQUEST",
@@ -1641,7 +1711,7 @@ worker_environment! {
         default: None,
         cli: false,
         secret: true,
-        help: "JSON credential exchange request for a legacy origin or explicit bucket.",
+        help: "Credential exchange request for a legacy origin or explicit bucket. Use a table in ordinary TOML or JSON in the environment. For watched configuration, supply it through a Secret in the environment.",
     },
 }
 
@@ -2152,6 +2222,7 @@ impl WorkerConfig {
 
     /// Fail fast on invalid configuration with an actionable message.
     pub fn validate(&self) -> Result<()> {
+        validate_namespace_config_count(self.namespaces.len())?;
         self.resolved_backend()?;
         if let Some(endpoint) = &self.credential_endpoint {
             self.resolved_broker()?;
@@ -2473,6 +2544,16 @@ pub(crate) fn validate_worker_rate_limits(policy: &RateLimitPolicy) -> Result<()
     policy
         .validate()
         .map_err(|e| Error::Other(format!("invalid [rate_limits]: {e}")))
+}
+
+pub(crate) fn validate_namespace_config_count(count: usize) -> Result<()> {
+    const MAX_NAMESPACE_CONFIGS: usize = 4096;
+    if count > MAX_NAMESPACE_CONFIGS {
+        return Err(Error::Other(format!(
+            "too many namespace configurations (maximum {MAX_NAMESPACE_CONFIGS})"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_batch_size(name: &str, size: usize) -> Result<()> {
@@ -3171,6 +3252,43 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("load_inflight_bytes"));
+    }
+
+    #[test]
+    fn worker_schema_defaults_match_typed_worker_defaults() {
+        let defaults = serde_json::to_value(WorkerConfig::default()).unwrap();
+        for entry in WORKER_ENV_SCHEMA {
+            if entry.key == "advertise_addr" {
+                assert_eq!(entry.default, Some("<listen>"));
+                continue;
+            }
+            let expected = match &defaults[entry.key] {
+                serde_json::Value::String(value) => value.clone(),
+                serde_json::Value::Array(paths) => paths
+                    .iter()
+                    .map(|path| path.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+                serde_json::Value::Bool(value) => value.to_string(),
+                serde_json::Value::Number(value) => value.to_string(),
+                _ => continue,
+            };
+            assert_eq!(entry.default, Some(expected.as_str()), "{}", entry.key);
+        }
+        let default = |key| {
+            WORKER_ENV_SCHEMA
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap()
+                .default
+        };
+        assert_eq!(default("listen"), Some("127.0.0.1:7001"));
+        assert_eq!(default("page_tti_hours"), Some("0"));
+        assert_eq!(default("s3_region"), None);
+        assert_eq!(
+            default("broker.timeout_ms"),
+            Some(crate::BROKER_REQUEST_TIMEOUT_MS.to_string().as_str())
+        );
     }
 
     #[test]
