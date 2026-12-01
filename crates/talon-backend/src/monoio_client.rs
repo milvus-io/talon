@@ -163,16 +163,16 @@ impl MonoioClient {
                                 let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                                     vec![std::net::SocketAddr::new(ip, port)]
                                 } else {
-                                    let lookup = host.clone();
-                                    tokio
-                                        .spawn(async move {
-                                            tokio::net::lookup_host((lookup.as_str(), port))
-                                                .await
-                                                .map(|it| it.collect::<Vec<_>>())
-                                        })
+                                    crate::dns::DnsResolver::shared()
+                                        .resolve_host(&host, &tokio)
                                         .await
-                                        .map_err(|_| "origin resolver stopped")?
-                                        .map_err(|_| "origin DNS lookup failed")?
+                                        .map_err(|error| {
+                                            if error.kind() == std::io::ErrorKind::Interrupted {
+                                                "origin resolver stopped"
+                                            } else {
+                                                "origin DNS lookup failed"
+                                            }
+                                        })?
                                 };
                                 let name = https.then(|| rustls::pki_types::ServerName::try_from(host.clone()))
                                     .transpose().map_err(|_| "invalid TLS server name".to_owned())?;
@@ -187,8 +187,9 @@ impl MonoioClient {
                                 let mut use_kernel = preferred.is_some();
                                 loop {
                                     let mut socket = None;
-                                    for address in &addresses {
-                                        if let Ok(stream) = monoio::net::TcpStream::connect(*address).await {
+                                    for mut address in addresses.iter().copied() {
+                                        address.set_port(port);
+                                        if let Ok(stream) = monoio::net::TcpStream::connect(address).await {
                                             socket = Some(stream);
                                             break;
                                         }
