@@ -709,7 +709,7 @@ Fixed part of the per-attempt backend deadline in ms (connect + first byte).
 Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = flat).
 
 - **Environment variable:** `TALON_WORKER_BACKEND_MIN_THROUGHPUT_BYTES`
-- **Default:** `10485760 (10 MiB/s)`
+- **Default:** `10485760`
 - **CLI flag:** not settable via CLI (config file or environment only)
 
 ### `data_plane_rings`
@@ -800,7 +800,7 @@ Azure SAS token.
 - **Default:** none
 - **CLI flag:** not settable via CLI (environment only)
 
-### `broker.broker_endpoint`
+### `broker.broker_endpoint` 🔒
 
 Full HTTP(S) Broker URL for requests without their own Broker URL. Requests without Broker parameters use Pod IAM. Accepts the top-level credential_endpoint alias. A watched Worker config can replace an existing URL. Enabling or disabling the default Broker requires a restart.
 

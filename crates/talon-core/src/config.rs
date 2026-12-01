@@ -815,11 +815,25 @@ mod worker_defaults {
         PAGE_GC_SCAN_BATCH_SIZE: usize = 65536,
         PAGE_GC_DELETE_BATCH_SIZE: usize = 1024,
         PAGE_GC_IO_CONCURRENCY: usize = 4,
+        BACKEND_MAX_RETRIES: u32 = 3,
+        BACKEND_RETRY_BASE_MS: u64 = 100,
+        BACKEND_RETRY_MAX_DELAY_MS: u64 = 5000,
+        BACKEND_TIMEOUT_FLOOR_MS: u64 = 5000,
+        BACKEND_MIN_THROUGHPUT_BYTES: u64 = 10485760,
+        BROKER_REQUEST_TIMEOUT_MS: u64 = 3000,
         DATA_PLANE_RINGS: usize = 0,
         DATA_PLANE_CONNECTIONS_PER_THREAD: usize = 8192,
     }
 }
 
+pub(crate) use worker_defaults::BROKER_REQUEST_TIMEOUT_MS;
+pub use worker_defaults::{
+    BACKEND_MAX_RETRIES as DEFAULT_BACKEND_MAX_RETRIES,
+    BACKEND_MIN_THROUGHPUT_BYTES as DEFAULT_BACKEND_MIN_THROUGHPUT_BYTES,
+    BACKEND_RETRY_BASE_MS as DEFAULT_BACKEND_RETRY_BASE_MS,
+    BACKEND_RETRY_MAX_DELAY_MS as DEFAULT_BACKEND_RETRY_MAX_DELAY_MS,
+    BACKEND_TIMEOUT_FLOOR_MS as DEFAULT_BACKEND_TIMEOUT_FLOOR_MS,
+};
 pub const DEFAULT_PAGED_MISS_RUN_CONCURRENCY: usize = worker_defaults::PAGED_MISS_RUN_CONCURRENCY;
 pub const DEFAULT_LOAD_INFLIGHT_BYTES: u64 = worker_defaults::LOAD_INFLIGHT_BYTES;
 
@@ -1502,7 +1516,7 @@ worker_environment! {
     BACKEND_MAX_RETRIES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MAX_RETRIES",
         key: "backend_max_retries",
-        default: Some("3"),
+        default: Some(worker_defaults::text::BACKEND_MAX_RETRIES),
         cli: false,
         secret: false,
         help: "Retries after the first attempt for a transient backend failure (0 disables).",
@@ -1510,7 +1524,7 @@ worker_environment! {
     BACKEND_RETRY_BASE_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_BASE_MS",
         key: "backend_retry_base_ms",
-        default: Some("100"),
+        default: Some(worker_defaults::text::BACKEND_RETRY_BASE_MS),
         cli: false,
         secret: false,
         help: "Exponential backoff base in ms; the wait is jittered over [0, base * 2^attempt].",
@@ -1518,7 +1532,7 @@ worker_environment! {
     BACKEND_RETRY_MAX_DELAY_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_RETRY_MAX_DELAY_MS",
         key: "backend_retry_max_delay_ms",
-        default: Some("5000"),
+        default: Some(worker_defaults::text::BACKEND_RETRY_MAX_DELAY_MS),
         cli: false,
         secret: false,
         help: "Ceiling on a single backoff wait in ms; also clamps an origin Retry-After hint.",
@@ -1526,7 +1540,7 @@ worker_environment! {
     BACKEND_TIMEOUT_FLOOR_MS => ConfigVar {
         env: "TALON_WORKER_BACKEND_TIMEOUT_FLOOR_MS",
         key: "backend_timeout_floor_ms",
-        default: Some("5000"),
+        default: Some(worker_defaults::text::BACKEND_TIMEOUT_FLOOR_MS),
         cli: false,
         secret: false,
         help: "Fixed part of the per-attempt backend deadline in ms (connect + first byte).",
@@ -1534,7 +1548,7 @@ worker_environment! {
     BACKEND_MIN_THROUGHPUT_BYTES => ConfigVar {
         env: "TALON_WORKER_BACKEND_MIN_THROUGHPUT_BYTES",
         key: "backend_min_throughput_bytes",
-        default: Some("10485760 (10 MiB/s)"),
+        default: Some(worker_defaults::text::BACKEND_MIN_THROUGHPUT_BYTES),
         cli: false,
         secret: false,
         help: "Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = flat).",
@@ -1632,13 +1646,13 @@ worker_environment! {
         key: "broker.broker_endpoint",
         default: None,
         cli: false,
-        secret: false,
+        secret: true,
         help: "Full HTTP(S) Broker URL for requests without their own Broker URL. Requests without Broker parameters use Pod IAM. Accepts the top-level credential_endpoint alias. A watched Worker config can replace an existing URL. Enabling or disabling the default Broker requires a restart.",
     },
     CREDENTIAL_BROKER_TIMEOUT_MS => ConfigVar {
         env: "TALON_CREDENTIAL_BROKER_TIMEOUT_MS",
         key: "broker.timeout_ms",
-        default: Some("3000"),
+        default: Some(worker_defaults::text::BROKER_REQUEST_TIMEOUT_MS),
         cli: false,
         secret: false,
         help: "Positive per-attempt Broker credential exchange timeout in ms. Accepts the top-level credential_broker_timeout_ms alias. Storage I/O timeouts are configured separately.",
@@ -3271,6 +3285,10 @@ mod tests {
         assert_eq!(default("listen"), Some("127.0.0.1:7001"));
         assert_eq!(default("page_tti_hours"), Some("0"));
         assert_eq!(default("s3_region"), None);
+        assert_eq!(
+            default("broker.timeout_ms"),
+            Some(crate::BROKER_REQUEST_TIMEOUT_MS.to_string().as_str())
+        );
     }
 
     #[test]

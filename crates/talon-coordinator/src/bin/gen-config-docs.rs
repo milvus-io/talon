@@ -112,5 +112,10 @@ mod tests {
         for key in ["TALON_WORKER_AZURE_SAS", "TALON_WORKER_GCS_BEARER_TOKEN"] {
             assert!(entry(key).contains("(environment only)"));
         }
+        let broker = entry("broker.broker_endpoint");
+        assert!(broker.starts_with(" 🔒\n"));
+        assert!(broker.contains("`TALON_WORKER_CREDENTIAL_ENDPOINT`"));
+        assert!(broker.contains("A watched Worker config can replace an existing URL."));
+        assert!(broker.contains("(config file or environment only)"));
     }
 }
