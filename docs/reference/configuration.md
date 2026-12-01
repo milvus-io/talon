@@ -2,7 +2,7 @@
 
 > **Generated file — do not edit by hand.** Produced from the `ConfigVar` schema tables in the code by `talon-gen-config-docs`; CI fails if it drifts. To change it, edit the schema next to the parser and regenerate.
 
-Every setting is resolved from four layers, highest precedence first: **CLI flag** > **environment variable** > **config file (TOML)** > **default**. Each setting below lists its environment variable, default, and CLI flag (when it has one); environment variables always apply. Secrets are read only from the environment and are never written to a config file or logged.
+Configuration layers in descending precedence: **CLI flag** > **environment variable** > **config file (TOML)** > **default**. Each entry lists the available inputs and its default. The lock icon marks inputs that may carry sensitive values.
 
 ## Coordinator
 
@@ -150,22 +150,21 @@ Deadline for one authoritative backend operation (ms).
 - **Default:** `3000`
 - **CLI flag:** `--request-timeout-ms`
 
-### `(env only)` 🔒
+### `TALON_COORDINATOR_AUTH_TOKEN` 🔒
 
 Bearer token (>= 16 chars) enabling API/UI authentication; unset disables auth.
 
 - **Environment variable:** `TALON_COORDINATOR_AUTH_TOKEN`
 - **Default:** none
-- **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
+- **CLI flag:** not settable via CLI (environment only)
 
-### `(env only)`
+### `TALON_COORDINATOR_TRUST_FORWARDED`
 
 Reserved for X-Forwarded-For audit attribution; currently inert because request audit logging is not implemented.
 
 - **Environment variable:** `TALON_COORDINATOR_TRUST_FORWARDED`
 - **Default:** `false`
-- **CLI flag:** not settable via CLI (config file or environment only)
+- **CLI flag:** not settable via CLI (environment only)
 
 ### `etcd.endpoints`
 
@@ -190,7 +189,6 @@ etcd password; keep in a Secret, not the config file.
 - **Environment variable:** `TALON_COORDINATOR_ETCD_PASSWORD`
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
 
 ### `etcd.tls.ca_cert_path`
 
@@ -711,7 +709,7 @@ Fixed part of the per-attempt backend deadline in ms (connect + first byte).
 Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = flat).
 
 - **Environment variable:** `TALON_WORKER_BACKEND_MIN_THROUGHPUT_BYTES`
-- **Default:** `10485760 (10 MiB/s)`
+- **Default:** `10485760`
 - **CLI flag:** not settable via CLI (config file or environment only)
 
 ### `data_plane_rings`
@@ -719,7 +717,7 @@ Throughput floor in bytes/sec used to extend the deadline by transfer size (0 = 
 io_uring rings for the data plane; 0 = one per core. Falls back to Tokio if io_uring is unavailable.
 
 - **Environment variable:** `TALON_WORKER_DATA_PLANE_RINGS`
-- **Default:** `0 (one ring per core)`
+- **Default:** `0`
 - **CLI flag:** `--data-plane-rings`
 
 ### `data_plane_connections_per_thread`
@@ -746,9 +744,9 @@ S3 endpoint host override (MinIO/LocalStack); http:// selects plaintext.
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
 
-### `s3_access_key_id`
+### `s3_access_key_id` 🔒
 
-S3 access key id (the secret key is env-only).
+S3 access key identifier. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
 
 - **Environment variable:** `TALON_WORKER_S3_ACCESS_KEY_ID`
 - **Default:** none
@@ -770,43 +768,39 @@ GCS endpoint host override (fake-gcs-server); http:// selects plaintext.
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
 
-### `(env only)` 🔒
+### `s3_secret_access_key` 🔒
 
-S3 secret access key; env-only, never from a config file or logged.
+S3 secret access key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
 
 - **Environment variable:** `TALON_WORKER_S3_SECRET_ACCESS_KEY`
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
 
-### `(env only)` 🔒
+### `s3_session_token` 🔒
 
-S3 STS session token; env-only, never from a config file or logged.
+S3 STS session token. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
 
 - **Environment variable:** `TALON_WORKER_S3_SESSION_TOKEN`
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
 
-### `(env only)` 🔒
+### `TALON_WORKER_GCS_BEARER_TOKEN` 🔒
 
-GCS OAuth2 bearer token; env-only, never from a config file or logged.
+GCS OAuth2 bearer token.
 
 - **Environment variable:** `TALON_WORKER_GCS_BEARER_TOKEN`
 - **Default:** none
-- **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
+- **CLI flag:** not settable via CLI (environment only)
 
-### `(env only)` 🔒
+### `TALON_WORKER_AZURE_SAS` 🔒
 
-Azure SAS token; env-only, never from a config file or logged.
+Azure SAS token.
 
 - **Environment variable:** `TALON_WORKER_AZURE_SAS`
 - **Default:** none
-- **CLI flag:** not settable via CLI (config file or environment only)
-- **Secret:** read only from the environment; never written to a config file or logged
+- **CLI flag:** not settable via CLI (environment only)
 
-### `broker.broker_endpoint`
+### `broker.broker_endpoint` 🔒
 
 Full HTTP(S) Broker URL for requests without their own Broker URL. Requests without Broker parameters use Pod IAM. Accepts the top-level credential_endpoint alias. A watched Worker config can replace an existing URL. Enabling or disabling the default Broker requires a restart.
 
@@ -820,6 +814,62 @@ Positive per-attempt Broker credential exchange timeout in ms. Accepts the top-l
 
 - **Environment variable:** `TALON_CREDENTIAL_BROKER_TIMEOUT_MS`
 - **Default:** `3000`
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `buckets` 🔒
+
+Explicit bucket origins. Use `[[buckets]]` in ordinary TOML or a JSON array in the environment. Watched TOML accepts `[[buckets]]` entries without credentials. To configure per-bucket credentials with watched configuration, supply the complete bucket list as JSON through a Secret in the environment.
+
+- **Environment variable:** `TALON_WORKER_BUCKETS`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `credentials_source`
+
+Origin credential source: aksk, iam, or broker.
+
+- **Environment variable:** `TALON_ORIGIN_CREDENTIALS_SOURCE`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `gcs_access_key_id` 🔒
+
+GCS HMAC access key identifier. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
+
+- **Environment variable:** `TALON_WORKER_GCS_ACCESS_KEY_ID`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `gcs_secret_access_key` 🔒
+
+GCS HMAC secret access key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
+
+- **Environment variable:** `TALON_WORKER_GCS_SECRET_ACCESS_KEY`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `azure_shared_key` 🔒
+
+Base64 Azure Storage Shared Key. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
+
+- **Environment variable:** `TALON_WORKER_AZURE_SHARED_KEY`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `credential_broker_url` 🔒
+
+Credential exchange URL for a legacy origin or explicit bucket. Accepted in ordinary TOML and via the environment. For watched configuration, supply it through a Secret in the environment.
+
+- **Environment variable:** `TALON_CREDENTIAL_BROKER_URL`
+- **Default:** none
+- **CLI flag:** not settable via CLI (config file or environment only)
+
+### `credential_broker_request` 🔒
+
+Credential exchange request for a legacy origin or explicit bucket. Use a table in ordinary TOML or JSON in the environment. For watched configuration, supply it through a Secret in the environment.
+
+- **Environment variable:** `TALON_CREDENTIAL_BROKER_REQUEST`
+- **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
 
 ## FUSE client

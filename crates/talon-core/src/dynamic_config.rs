@@ -40,19 +40,10 @@ impl WorkerDynamicConfig {
             .validate()?;
         }
         if let Some(hours) = self.page_tti_hours {
-            let millis = hours
-                .checked_mul(3_600_000)
-                .ok_or("TTI duration overflows")?;
-            if std::time::Instant::now()
-                .checked_add(std::time::Duration::from_millis(millis))
-                .is_none()
-            {
-                return Err("TTI duration overflows clock".into());
-            }
+            crate::config::checked_tti_ms(hours).map_err(|e| e.to_string())?;
         }
-        if self.namespaces.len() > 4096 {
-            return Err("too many namespace configurations".into());
-        }
+        crate::config::validate_namespace_config_count(self.namespaces.len())
+            .map_err(|e| e.to_string())?;
         for (name, config) in &self.namespaces {
             crate::NamespaceId::named(name)
                 .validate()
@@ -60,24 +51,24 @@ impl WorkerDynamicConfig {
             config.validate()?;
         }
         if let Some(policy) = &self.rate_limits {
-            if policy.overrides.len() > 4096 {
-                return Err("too many namespace overrides".into());
-            }
-            for name in policy.overrides.keys() {
-                crate::NamespaceId::named(name)
-                    .validate()
-                    .map_err(|e| e.to_string())?;
-            }
-            policy.validate().map_err(|e| e.to_string())?;
+            crate::config::validate_worker_rate_limits(policy).map_err(|e| e.to_string())?;
         }
-        if [
-            self.paged_miss_run_concurrency,
-            self.background_scan_batch_size,
-            self.background_delete_batch_size,
-        ]
-        .contains(&Some(0))
-        {
-            return Err("concurrency and batch sizes must be positive".into());
+        if self.paged_miss_run_concurrency == Some(0) {
+            return Err("paged_miss_run_concurrency must be > 0".into());
+        }
+        for (name, size) in [
+            (
+                "background_scan_batch_size",
+                self.background_scan_batch_size,
+            ),
+            (
+                "background_delete_batch_size",
+                self.background_delete_batch_size,
+            ),
+        ] {
+            if let Some(size) = size {
+                crate::config::validate_batch_size(name, size).map_err(|e| e.to_string())?;
+            }
         }
         if self
             .background_io_max_mb_per_sec
@@ -89,19 +80,20 @@ impl WorkerDynamicConfig {
             self.async_eviction_low_watermark,
             self.async_eviction_high_watermark,
         ) {
+            (Some(low), Some(high)) => {
+                crate::config::validate_eviction_watermarks(low, high).map_err(|e| e.to_string())?
+            }
             (None, None) => {}
-            (Some(low), Some(high))
-                if low.is_finite()
-                    && high.is_finite()
-                    && low > 0.0
-                    && low < high
-                    && high <= 1.0 => {}
-            _ => return Err("set both watermarks with 0 < low < high <= 1".into()),
+            _ => {
+                return Err("async eviction watermarks must be configured together".into());
+            }
         }
         Ok(())
     }
     pub fn parse(text: &str) -> Result<Self, String> {
-        Ok(WorkerConfigDocument::parse(text)?.tuning)
+        let tuning = WorkerConfigDocument::parse(text)?.tuning;
+        tuning.validate()?;
+        Ok(tuning)
     }
 
     pub fn from_patch(patch: &crate::WorkerConfigPatch) -> Self {
@@ -128,8 +120,20 @@ impl WorkerDynamicConfig {
                 .unwrap_or_default(),
             page_tti_hours: patch.page_tti_hours,
             paged_miss_run_concurrency: patch.paged_miss_run_concurrency,
-            background_scan_batch_size: patch.background_scan_batch_size,
-            background_delete_batch_size: patch.background_delete_batch_size,
+            background_scan_batch_size: match (
+                patch.background_scan_batch_size,
+                patch.page_gc_scan_batch_size,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            background_delete_batch_size: match (
+                patch.background_delete_batch_size,
+                patch.page_gc_delete_batch_size,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
             background_io_max_mb_per_sec: patch.background_io_max_mb_per_sec,
             background_delete_max_per_sec: patch.background_delete_max_per_sec,
             async_eviction_high_watermark: patch.async_eviction_high_watermark,
@@ -138,14 +142,15 @@ impl WorkerDynamicConfig {
     }
 
     pub fn from_config(config: &crate::WorkerConfig) -> Self {
+        let (scan, delete) = config.maintenance_batch_limits();
         Self {
             rate_limits: Some(config.rate_limits.clone()),
             namespace_rules: config.namespace_rules.clone(),
             namespaces: Default::default(),
             page_tti_hours: Some(config.page_tti_hours),
             paged_miss_run_concurrency: Some(config.paged_miss_run_concurrency),
-            background_scan_batch_size: Some(config.background_scan_batch_size),
-            background_delete_batch_size: Some(config.background_delete_batch_size),
+            background_scan_batch_size: Some(scan),
+            background_delete_batch_size: Some(delete),
             background_io_max_mb_per_sec: Some(config.background_io_max_mb_per_sec),
             background_delete_max_per_sec: Some(config.background_delete_max_per_sec),
             async_eviction_high_watermark: Some(config.async_eviction_high_watermark),
@@ -165,12 +170,9 @@ pub struct NamespaceDynamicConfig {
 }
 impl NamespaceDynamicConfig {
     pub fn validate(&self) -> Result<(), String> {
-        // Validate the same bounds as global tuning without recursively visiting namespaces.
-        let config = WorkerDynamicConfig {
-            page_tti_hours: self.page_tti_hours,
-            ..Default::default()
-        };
-        config.validate()?;
+        if let Some(hours) = self.page_tti_hours {
+            crate::config::checked_tti_ms(hours).map_err(|e| e.to_string())?;
+        }
         if let Some(limits) = &self.rate_limits {
             limits.validate().map_err(|e| e.to_string())?;
         }
@@ -277,7 +279,6 @@ impl WorkerConfigDocument {
         crate::namespace_rules::validate(patch.namespace_rules.as_deref().unwrap_or_default())
             .map_err(|e| e.to_string())?;
         let tuning = WorkerDynamicConfig::from_patch(&patch);
-        tuning.validate()?;
         Ok(Self { patch, tuning })
     }
 }
@@ -287,6 +288,8 @@ pub const HOT_FIELDS: &[&str] = &[
     "paged_miss_run_concurrency",
     "background_scan_batch_size",
     "background_delete_batch_size",
+    "page_gc_scan_batch_size",
+    "page_gc_delete_batch_size",
     "background_io_max_mb_per_sec",
     "background_delete_max_per_sec",
     "async_eviction_high_watermark",
@@ -339,6 +342,128 @@ rate_limits = { read_iops = { rate = 10 } }
     }
 
     #[test]
+    fn standalone_eviction_watermarks_require_a_valid_pair() {
+        assert!(WorkerDynamicConfig::parse("").is_ok());
+        for text in [
+            "async_eviction_low_watermark = 0.7",
+            "async_eviction_high_watermark = 0.95",
+        ] {
+            let partial = WorkerConfigDocument::parse(text).unwrap();
+            assert!(partial.tuning.validate().is_err());
+            assert_eq!(
+                WorkerDynamicConfig::parse(text).unwrap_err(),
+                "async eviction watermarks must be configured together"
+            );
+        }
+
+        for (low, high) in [
+            ("0.0", "0.9"),
+            ("0.7", "1.0"),
+            ("0.9", "0.8"),
+            ("0.7", "0.7"),
+            ("nan", "0.9"),
+        ] {
+            let text = format!(
+                "async_eviction_low_watermark = {low}\nasync_eviction_high_watermark = {high}"
+            );
+            assert!(WorkerDynamicConfig::parse(&text)
+                .unwrap_err()
+                .contains("must satisfy 0 < low < high < 1"));
+        }
+        let tuning = WorkerDynamicConfig::parse(
+            "async_eviction_low_watermark = 0.7\nasync_eviction_high_watermark = 0.95",
+        )
+        .unwrap();
+        assert_eq!(tuning.async_eviction_low_watermark, Some(0.7));
+        assert_eq!(tuning.async_eviction_high_watermark, Some(0.95));
+    }
+
+    #[test]
+    fn namespace_configuration_count_is_shared() {
+        use std::fmt::Write;
+
+        let mut text = "[namespaces]\n".to_owned();
+        for index in 0..4096 {
+            writeln!(text, "n{index} = {{}}").unwrap();
+        }
+        let validate_startup = |text: &str| {
+            crate::WorkerConfig::resolve(
+                crate::WorkerConfigPatch::from_toml(text).unwrap(),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        assert!(validate_startup(&text).is_ok());
+        assert!(WorkerDynamicConfig::parse(&text).is_ok());
+        text.push_str("n4096 = {}\n");
+        let startup = validate_startup(&text).unwrap_err().to_string();
+        assert!(startup.contains("too many namespace configurations"));
+        assert_eq!(WorkerDynamicConfig::parse(&text).unwrap_err(), startup);
+    }
+
+    #[test]
+    fn watched_and_ordinary_config_share_effective_batch_and_watermark_bounds() {
+        let text = "page_gc_scan_batch_size = 8
+background_scan_batch_size = 64
+page_gc_delete_batch_size = 32
+background_delete_batch_size = 16
+async_eviction_high_watermark = 0.95";
+        let doc = WorkerConfigDocument::parse(text).unwrap();
+        let resolved =
+            crate::WorkerConfig::resolve(doc.patch, Default::default(), Default::default())
+                .unwrap();
+        assert_eq!(resolved.maintenance_batch_limits(), (8, 16));
+        let tuning = WorkerDynamicConfig::from_config(&resolved);
+        assert_eq!(tuning.background_scan_batch_size, Some(8));
+        assert_eq!(tuning.background_delete_batch_size, Some(16));
+        assert_eq!(tuning.async_eviction_high_watermark, Some(0.95));
+        assert_eq!(
+            tuning.async_eviction_low_watermark,
+            Some(crate::WorkerConfig::default().async_eviction_low_watermark)
+        );
+
+        let doc = WorkerConfigDocument::parse("async_eviction_low_watermark = 0.95").unwrap();
+        assert!(
+            crate::WorkerConfig::resolve(doc.patch, Default::default(), Default::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn watched_toml_restricts_credentials_but_accepts_bucket_addresses() {
+        let public_bucket = "[[buckets]]\nname = 'bucket'\ncredentials_source = 'iam'";
+        assert!(WorkerConfigDocument::parse(public_bucket).is_ok());
+        for text in [
+            "s3_access_key_id = 'id'\ns3_secret_access_key = 'key'\ns3_session_token = 'token'",
+            "gcs_access_key_id = 'id'\ngcs_secret_access_key = 'key'",
+            "azure_shared_key = 'key'",
+            "credential_broker_url = 'https://broker.example'\ncredential_broker_request = { csp = 'aws' }",
+            "[[buckets]]\nname = 'bucket'\ncredentials_source = 'aksk'\ns3_secret_access_key = 'key'",
+        ] {
+            assert!(crate::WorkerConfigPatch::from_toml(text).is_ok());
+            assert!(WorkerConfigDocument::parse(text)
+                .err()
+                .unwrap()
+                .contains("credentials must be supplied through Secrets"));
+        }
+        let env = crate::WorkerConfigPatch::from_env_with(|key| {
+            (key == "TALON_WORKER_BUCKETS").then(|| {
+                r#"[{"name":"bucket","credentials_source":"aksk","s3_secret_access_key":"key"}]"#
+                    .to_owned()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            env.buckets.unwrap()[0]
+                .s3_secret_access_key
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "key"
+        );
+    }
+
+    #[test]
     fn namespaces_and_rules_reject_worker_global_fields() {
         for field in [
             "l2_page_size_bytes",
@@ -384,9 +509,9 @@ rate_limits = { read_iops = { rate = 10 } }
             "page_tti_hours = 18446744073709551615",
             "paged_miss_run_concurrency = 0",
             "background_scan_batch_size = 0",
-            "async_eviction_low_watermark = 0.5",
+            "async_eviction_high_watermark = 1.0",
             "[[buckets]]\nname = 'x'\ncredentials_source = 'aksk'\ns3_secret_access_key = 'private-value'",
-        ] { assert!(WorkerConfigDocument::parse(text).is_err(), "{text}"); }
+        ] { assert!(WorkerDynamicConfig::parse(text).is_err(), "{text}"); }
         for field in [
             "paged_miss_run_concurrency",
             "background_scan_batch_size",

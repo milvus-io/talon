@@ -14,8 +14,31 @@ use std::{
 use talon_core::backend::BackgroundRoute;
 use talon_core::{BackendStore, Error, ObjectId, WorkerConfig};
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const MAX_HEADS: usize = 32;
+#[derive(Clone, Copy)]
+pub(super) struct StaleGcPolicy {
+    pub(super) idle_after_ms: u64,
+    pub(super) positive_head_ms: u64,
+    pub(super) round_interval: Duration,
+    pub(super) head_timeout: Duration,
+    pub(super) scan_limit: usize,
+    pub(super) delete_limit: usize,
+    pub(super) head_limit: usize,
+    pub(super) positive_prune_limit: usize,
+}
+
+pub(super) const DEFAULT_STALE_GC_POLICY: StaleGcPolicy = StaleGcPolicy {
+    idle_after_ms: 24 * 60 * 60 * 1000,
+    positive_head_ms: 24 * 60 * 60 * 1000,
+    round_interval: Duration::from_secs(3600),
+    head_timeout: Duration::from_secs(5),
+    scan_limit: 4096,
+    delete_limit: 256,
+    head_limit: 32,
+    positive_prune_limit: 256,
+};
+
+#[cfg(test)]
+const DAY_MS: u64 = DEFAULT_STALE_GC_POLICY.idle_after_ms;
 
 enum Candidate {
     Block(StaleBlockCandidate),
@@ -96,10 +119,10 @@ struct PositiveHeads {
     expiry: VecDeque<(u64, CheckedObject)>,
 }
 
-fn head_due(checked: &HeadTimes, object: ObjectRef<'_>, now: u64) -> bool {
+fn head_due(checked: &HeadTimes, object: ObjectRef<'_>, now: u64, cooldown_ms: u64) -> bool {
     checked
         .get(&object as &dyn ObjectIdentity)
-        .map_or(true, |at| now.saturating_sub(*at) >= DAY_MS)
+        .map_or(true, |at| now.saturating_sub(*at) >= cooldown_ms)
 }
 
 impl PositiveHeads {
@@ -110,11 +133,10 @@ impl PositiveHeads {
     }
 
     /// Returns true when the next slice has more expired records to release.
-    fn prune(&mut self, now: u64) -> bool {
-        let mut budget = 256;
+    fn prune(&mut self, now: u64, cooldown_ms: u64, mut budget: usize) -> bool {
         let mut checked = self.checked.write().unwrap();
         while let Some((at, _)) = self.expiry.front() {
-            if now.saturating_sub(*at) < DAY_MS {
+            if now.saturating_sub(*at) < cooldown_ms {
                 return false;
             }
             if budget == 0 {
@@ -148,26 +170,38 @@ pub(super) struct StaleGc {
     heads: Arc<crate::background::Rate>,
     concurrency: usize,
     head_batch: usize,
+    policy: StaleGcPolicy,
 }
+#[cfg(test)]
 impl Default for StaleGc {
     fn default() -> Self {
         Self::new(&WorkerConfig::default())
     }
 }
 impl StaleGc {
+    #[cfg(test)]
     pub(super) fn new(config: &WorkerConfig) -> Self {
         Self::with_head_rate(
             config,
             Arc::new(crate::background::Rate::new(
                 config.stale_gc_head_max_per_sec,
             )),
+            DEFAULT_STALE_GC_POLICY,
         )
     }
 
     pub(super) fn with_head_rate(
         config: &WorkerConfig,
         heads: Arc<crate::background::Rate>,
+        policy: StaleGcPolicy,
     ) -> Self {
+        let concurrency = config.stale_gc_head_concurrency;
+        let head_batch = concurrency.min(policy.head_limit);
+        let head_batch = if config.stale_gc_head_max_per_sec == 0 {
+            head_batch
+        } else {
+            head_batch.min(usize::try_from(config.stale_gc_head_max_per_sec).unwrap_or(usize::MAX))
+        };
         Self {
             cursor: (0, 0),
             blocks_done: false,
@@ -180,14 +214,9 @@ impl StaleGc {
             round_now: None,
             missing: VecDeque::new(),
             heads,
-            concurrency: config.stale_gc_head_concurrency,
-            head_batch: config.stale_gc_head_concurrency.min(MAX_HEADS).min(
-                if config.stale_gc_head_max_per_sec == 0 {
-                    MAX_HEADS
-                } else {
-                    config.stale_gc_head_max_per_sec.min(MAX_HEADS as u64) as usize
-                },
-            ),
+            concurrency,
+            head_batch,
+            policy,
         }
     }
 
@@ -200,7 +229,11 @@ impl StaleGc {
         worker: &WorkerRuntime,
         clock: impl Fn() -> u64,
     ) -> Option<Duration> {
-        if self.positive_heads.prune(clock()) {
+        if self.positive_heads.prune(
+            clock(),
+            self.policy.positive_head_ms,
+            self.policy.positive_prune_limit,
+        ) {
             return Some(Duration::ZERO);
         }
         // A recovered credential scope waits for a foreground request to bind it.
@@ -214,7 +247,7 @@ impl StaleGc {
         self.delete_slice(worker).await;
         let done = self.finish_round_if_done();
         Some(if done {
-            Duration::from_secs(3600)
+            self.policy.round_interval
         } else {
             Duration::ZERO
         })
@@ -245,7 +278,11 @@ impl StaleGc {
 
     #[cfg(test)]
     async fn tick_at(&mut self, worker: &WorkerRuntime, now: u64) -> bool {
-        if self.positive_heads.prune(now) {
+        if self.positive_heads.prune(
+            now,
+            self.policy.positive_head_ms,
+            self.policy.positive_prune_limit,
+        ) {
             return false;
         }
         self.check_batch(worker, now, || now).await;
@@ -304,8 +341,9 @@ impl StaleGc {
         self.prefer_small = !scan_small;
 
         let (scan, deletes) = worker.maintenance_batch_limits();
-        let scan = scan.min(4096);
-        let deletes = deletes.min(256);
+        let policy = self.policy;
+        let scan = scan.min(policy.scan_limit);
+        let deletes = deletes.min(policy.delete_limit);
         // Keep the round's idle cutoff, but evaluate positive HEAD expiry in
         // real time, both before materializing candidates and before using them.
         let now = clock();
@@ -319,10 +357,10 @@ impl StaleGc {
                     let (done, candidates) = small.stale_candidates(
                         &mut cursor,
                         round_now,
-                        DAY_MS,
+                        policy.idle_after_ms,
                         scan,
                         deletes,
-                        |object| head_due(&checked, object, now),
+                        |object| head_due(&checked, object, now, policy.positive_head_ms),
                     );
                     (cursor, done, candidates)
                 })
@@ -346,10 +384,10 @@ impl StaleGc {
                     let candidates = lru.filtered_idle_candidates(
                         &mut cursor,
                         round_now,
-                        DAY_MS,
+                        policy.idle_after_ms,
                         scan,
                         deletes,
-                        |object| head_due(&checked, object, now),
+                        |object| head_due(&checked, object, now, policy.positive_head_ms),
                     );
                     (cursor, candidates)
                 })
@@ -372,8 +410,12 @@ impl StaleGc {
                     break;
                 }
                 let candidate = pending.pop_front().unwrap();
-                if head_due(&checked, candidate.object().view(), now)
-                    && candidate.is_current(worker)
+                if head_due(
+                    &checked,
+                    candidate.object().view(),
+                    now,
+                    policy.positive_head_ms,
+                ) && candidate.is_current(worker)
                 {
                     let object = candidate.object();
                     // Decide once per bucket for this batch before queuing HEADs.
@@ -403,7 +445,7 @@ impl StaleGc {
                 // Origin QPS is independent of local disk pacing and scan slicing.
                 heads.charge(1).await;
                 let result = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    policy.head_timeout,
                     worker.background_head(store, &object),
                 )
                 .await;
@@ -1466,11 +1508,14 @@ mod tests {
             fill(&r, &id, false).await;
         }
         let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: MAX_HEADS,
+            stale_gc_head_concurrency: DEFAULT_STALE_GC_POLICY.head_limit,
             ..Default::default()
         });
         gc.tick_at(&r, cold_now()).await;
-        assert_eq!(origin.calls.load(Ordering::Relaxed), MAX_HEADS);
+        assert_eq!(
+            origin.calls.load(Ordering::Relaxed),
+            DEFAULT_STALE_GC_POLICY.head_limit
+        );
         assert_eq!(r.logical_resident_bytes(), 40 * 32);
         gc.tick_at(&r, cold_now()).await;
         assert_eq!(
@@ -1494,12 +1539,15 @@ mod tests {
         id.object = ObjectId::new(Backend::S3, "bucket", "key-0");
         fill(&r, &id, false).await;
         let mut gc = StaleGc::new(&WorkerConfig {
-            stale_gc_head_concurrency: MAX_HEADS,
+            stale_gc_head_concurrency: DEFAULT_STALE_GC_POLICY.head_limit,
             ..Default::default()
         });
         let now = cold_now();
         gc.tick_at(&r, now).await;
-        assert_eq!(origin.calls.load(Ordering::Relaxed), MAX_HEADS);
+        assert_eq!(
+            origin.calls.load(Ordering::Relaxed),
+            DEFAULT_STALE_GC_POLICY.head_limit
+        );
         gc.tick_at(&r, now + 1).await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), 33);
         assert_eq!(r.logical_resident_bytes(), 34 * 32);

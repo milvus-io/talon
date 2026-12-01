@@ -150,11 +150,12 @@ impl WorkerBackground {
                 SliceSchedule::default(),
                 HashMap::new(),
             )));
-            let config = config.clone();
+            let config = Arc::new(config.clone());
+            let policy = super::stale_gc::DEFAULT_STALE_GC_POLICY;
             let heads = Arc::new(crate::background::Rate::new(
                 config.stale_gc_head_max_per_sec,
             ));
-            scheduler.register_adaptive("stale_gc", Duration::from_secs(3600), move || {
+            scheduler.register_adaptive("stale_gc", policy.round_interval, move || {
                 let w = w.clone();
                 let states = states.clone();
                 let config = config.clone();
@@ -166,16 +167,20 @@ impl WorkerBackground {
                         let name = &namespace.cache_identity;
                         if schedule.ready(name) {
                             let gc = collectors.entry(name.to_owned()).or_insert_with(|| {
-                                super::stale_gc::StaleGc::with_head_rate(&config, heads.clone())
+                                super::stale_gc::StaleGc::with_head_rate(
+                                    &config,
+                                    heads.clone(),
+                                    policy,
+                                )
                             });
                             let delay = gc
                                 .run_slice(&namespace)
                                 .await
-                                .unwrap_or(Duration::from_secs(3600));
+                                .unwrap_or(policy.round_interval);
                             schedule.defer(name, delay);
                         }
                     }
-                    Some(schedule.delay(Duration::from_secs(3600)))
+                    Some(schedule.delay(policy.round_interval))
                 }
             });
         }

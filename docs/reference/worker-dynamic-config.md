@@ -13,7 +13,7 @@ a ConfigMap does not prove that every Worker has applied it.
 
 The same TOML document supplies all ordinary startup settings and live tuning,
 using the existing `WorkerConfigPatch::from_toml` parser and field names.
-JSON configuration files are not supported. Credentials are rejected in
+JSON configuration files are not supported. Backend credentials are rejected in
 this file and must come from Secrets. `node_id` and `advertise_addr` are rejected
 in the shared document, including empty strings. The deployment injects each Pod's
 IP through `TALON_WORKER_ADVERTISE_ADDR`; the stable Worker identity is read from
@@ -61,9 +61,11 @@ are required; restoring a previous file is a valid rollback.
 | --- | --- |
 | `page_tti_hours` | Idle expiry in hours; zero disables only idle collection |
 | `paged_miss_run_concurrency` | Bound newly launched paged-miss runs |
-| `background_scan_batch_size`, `background_delete_batch_size` | Candidate batch limits in watermark eviction and stale GC |
+| `background_scan_batch_size`, `background_delete_batch_size` | Scan and deletion candidate limits for watermark eviction and stale GC |
+| `page_gc_scan_batch_size` | Legacy cap for `background_scan_batch_size`. Watermark eviction and stale GC use the smaller of the two resolved values. |
+| `page_gc_delete_batch_size` | Legacy cap for `background_delete_batch_size`. Watermark eviction and stale GC use the smaller of the two resolved values. |
 | `background_io_max_mb_per_sec`, `background_delete_max_per_sec` | Worker-wide background pacing; zero removes the rate limit |
-| `async_eviction_high_watermark`, `async_eviction_low_watermark` | Paired thresholds with `0 < low < high <= 1` |
+| `async_eviction_high_watermark`, `async_eviction_low_watermark` | The resolved pair must satisfy `0 < low < high < 1`. Either key can be overridden on its own if the pair is valid after merging all configuration layers. |
 | `rate_limits` | Namespace `read_iops`/`read_throughput`; `{}` means unlimited, omitted inherits |
 | `broker.broker_endpoint` | Replace an already configured default Broker URL |
 
