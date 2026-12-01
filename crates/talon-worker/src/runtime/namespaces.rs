@@ -2332,6 +2332,7 @@ page_tti_hours = 2
     async fn check_broker_rejection_replies(use_uring: bool) {
         use talon_transport::{codec, data, ControlMessage, DataErrorCode, Flags, HEADER_LEN};
         use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
 
         let requests = [
             Some(ControlMessage::StatObject {
@@ -2374,6 +2375,15 @@ page_tti_hours = 2
         obs.readiness().set_backend_ready(true);
         obs.readiness().set_store_ready(true);
         obs.readiness().set_control_registered(true);
+        let metrics = obs.metrics().clone();
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(Arc::new(logs.reopen().unwrap()))
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .finish(),
+        );
         let (ready, address) = tokio::sync::oneshot::channel();
         let server = if use_uring {
             #[cfg(target_os = "linux")]
@@ -2392,6 +2402,7 @@ page_tti_hours = 2
                             for _ in 0..request_count {
                                 let (stream, _) = listener.accept().await.unwrap();
                                 crate::uring_conn::handle_conn(stream, worker.clone(), obs.clone())
+                                    .with_subscriber(subscriber.clone())
                                     .await
                                     .unwrap();
                             }
@@ -2407,6 +2418,7 @@ page_tti_hours = 2
                 for _ in 0..request_count {
                     let (stream, _) = listener.accept().await.unwrap();
                     crate::tokio_conn::handle_conn(stream, worker.clone(), obs.clone())
+                        .with_subscriber(subscriber.clone())
                         .await
                         .unwrap();
                 }
@@ -2435,8 +2447,35 @@ page_tti_hours = 2
         }
         server.await.unwrap();
 
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(metrics.render().contains(&format!(
+            "talon_worker_request_errors_total {request_count}\n"
+        )));
+        let operations = [
+            "StatObject",
+            "ListObjects",
+            "LoadBlock",
+            "BatchLoad",
+            "GetRange",
+        ];
         for (index, (header, body)) in replies.into_iter().enumerate() {
             assert_eq!(header.request_id, 17 + index as u32);
+            let request_id = format!("req={:08x}", header.request_id);
+            let operation = format!("operation={}", operations[index]);
+            let mut warnings = logs
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(&request_id));
+            let warning = warnings
+                .next()
+                .unwrap_or_else(|| panic!("missing {request_id}: {logs}"));
+            assert!(
+                warnings.next().is_none(),
+                "duplicate warning for {request_id}: {logs}"
+            );
+            assert!(
+                warning.contains(&operation) && warning.contains("broker returned HTTP status 403"),
+                "{warning}"
+            );
             assert_eq!(header.version, 4);
             let diagnostic = if requests[index].is_some() {
                 assert_eq!(header.msg_type, talon_transport::MsgType::Control);

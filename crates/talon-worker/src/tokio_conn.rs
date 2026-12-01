@@ -30,7 +30,11 @@ use talon_transport::{codec, ControlMessage, DataErrorCode, FrameHeader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::data_error::encode_runtime_error;
+use crate::data_error::{
+    classify, control_operation, encode_data_failure, encode_legacy_failure, encode_runtime_error,
+    failure_diagnostic, log_control_failure, log_request_failure, origin_diagnostic, range_error,
+    runtime_failure_reason,
+};
 use crate::{
     send_file_range, ServeOutcome, Worker, WorkerObservability, WorkerRuntime, DEFAULT_CHUNK,
 };
@@ -145,19 +149,32 @@ pub async fn handle_conn(
         if observability.shutdown().is_stopped() {
             return Ok(());
         }
-        let (metadata, _) = talon_transport::envelope::decode(&header, &payload)?;
+        let (metadata, _) =
+            talon_transport::envelope::decode(&header, &payload).inspect_err(|_| {
+                log_request_failure(
+                    &header,
+                    DataErrorCode::InvalidRequest,
+                    "invalid request envelope",
+                );
+                observability
+                    .metrics()
+                    .record_request_error(request_started.elapsed());
+            })?;
         let operation =
             talon_telemetry::Operation::server(metadata.context.as_ref(), metadata.read_id);
         operation.text("talon.runtime", "tokio");
-        match operation
-            .scope(handle_request(
-                stream,
-                &header,
-                &payload,
-                &worker,
-                &observability,
-                request_started,
-            ))
+        match talon_backend::http::WORKER_REQUEST_ID
+            .scope(
+                Some(RequestId(header.request_id)),
+                operation.scope(handle_request(
+                    stream,
+                    &header,
+                    &payload,
+                    &worker,
+                    &observability,
+                    request_started,
+                )),
+            )
             .await
         {
             Ok(Some(returned)) => {
@@ -209,6 +226,10 @@ async fn handle_request(
     let selected = match worker.for_request(header, payload).await {
         Ok(selected) => selected,
         Err(error) => {
+            talon_telemetry::outcome("error");
+            observability
+                .metrics()
+                .record_request_error(request_started.elapsed());
             let error = crate::data_error::encode_request_error(header, payload, error)?;
             stream.write_all(&error).await?;
             stream.flush().await?;
@@ -303,9 +324,10 @@ async fn handle_request(
             | MsgType::GetExactRange
             | MsgType::GetExactRangeNamespace
     ) {
-        let mut err = data::encode_typed_error(
-            header.request_id,
+        let mut err = encode_data_failure(
+            header,
             DataErrorCode::InvalidRequest,
+            "unsupported data-plane operation",
             "worker only serves GetRange/Put/Delete/StatObject/ListObjects",
         );
         err[2] = response_version;
@@ -321,9 +343,10 @@ async fn handle_request(
     let (h, req, expected_version, namespace) = match decode_range_with_namespace(header, payload) {
         Ok(v) => v,
         Err(e) => {
-            let mut err = data::encode_typed_error(
-                header.request_id,
+            let mut err = encode_data_failure(
+                header,
                 DataErrorCode::InvalidRequest,
+                "invalid range request encoding",
                 format!("bad request: {e}"),
             );
             err[2] = response_version;
@@ -341,9 +364,10 @@ async fn handle_request(
     // plane; reject an empty or over-long name before it is used as a cell
     // key or telemetry label. `Unattributed` always validates.
     if let Err(e) = namespace.validate() {
-        let mut err = data::encode_typed_error(
-            h.request_id,
+        let mut err = encode_data_failure(
+            &h,
             DataErrorCode::InvalidRequest,
+            "invalid namespace",
             format!("invalid namespace: {e}"),
         );
         err[2] = response_version;
@@ -356,22 +380,10 @@ async fn handle_request(
         return Ok(Some(stream));
     }
 
-    let end = req.offset.checked_add(req.len);
-    if end.is_none()
-        || (matches!(
-            h.msg_type,
-            MsgType::GetExactRange | MsgType::GetExactRangeNamespace
-        ) && req.len > talon_core::MAX_EXACT_READ_LEN)
-        || expected_version
-            .as_ref()
-            .map(|(_, size)| *size)
-            .is_some_and(|size| end.is_some_and(|end| end > size))
-    {
-        let mut err = data::encode_typed_error(
-            h.request_id,
-            DataErrorCode::InvalidRequest,
-            "range exceeds the object size, u64 bounds, or the 1 MiB exact-read limit",
-        );
+    let object_size = expected_version.as_ref().map(|(_, size)| *size);
+    if let Some(error) = range_error(&h, &req, object_size) {
+        let mut err =
+            encode_data_failure(&h, DataErrorCode::InvalidRequest, &error, error.as_str());
         err[2] = response_version;
         talon_telemetry::outcome("error");
         stream.write_all(&err).await?;
@@ -386,9 +398,10 @@ async fn handle_request(
         .as_ref()
         .is_some_and(|(version, _)| version.0.trim().is_empty())
     {
-        let mut err = data::encode_typed_error(
-            h.request_id,
+        let mut err = encode_data_failure(
+            &h,
             DataErrorCode::InvalidRequest,
+            "version-pinned range request has an empty source version",
             "version-pinned range request has an empty source version",
         );
         err[2] = response_version;
@@ -402,15 +415,12 @@ async fn handle_request(
     }
 
     if let Err(throttled) = worker.rate_limiter().admit(worker.namespace(), req.len) {
-        let mut err = data::encode_typed_error(
-            h.request_id,
-            DataErrorCode::RateLimited,
-            format!(
-                "namespace rate limit exceeded on {}; retry after {} ms",
-                throttled.metric.label(),
-                throttled.retry_after.as_millis()
-            ),
+        let reason = format!(
+            "namespace rate limit exceeded on {}; retry after {} ms",
+            throttled.metric.label(),
+            throttled.retry_after.as_millis()
         );
+        let mut err = encode_data_failure(&h, DataErrorCode::RateLimited, &reason, reason.as_str());
         err[2] = response_version;
         talon_telemetry::outcome("error");
         stream.write_all(&err).await?;
@@ -500,12 +510,14 @@ async fn handle_request(
                 .record_request_success(bytes.len() as u64, request_started.elapsed());
         }
         Err(e) => {
-            tracing::error!(
+            let code = classify(&e);
+            tracing::warn!(
                 req = %RequestId(h.request_id),
-                object = %req.object.to_path(),
+                operation = ?h.msg_type,
+                error_code = ?code,
                 offset = req.offset,
                 len = req.len,
-                error = %e,
+                reason = %runtime_failure_reason(&e, code),
                 "serving range failed"
             );
             let mut err = encode_runtime_error(h.request_id, &e);
@@ -536,9 +548,10 @@ async fn handle_cached_block_admission(
     let (h, req) = match data::decode_cached_block_put_header(&full) {
         Ok(value) => value,
         Err(error) => {
-            let mut reply = data::encode_typed_error(
-                header.request_id,
+            let mut reply = encode_data_failure(
+                header,
                 DataErrorCode::InvalidRequest,
+                "invalid cache admission request encoding",
                 format!("bad cache admission: {error}"),
             );
             reply[2] = response_version;
@@ -556,9 +569,10 @@ async fn handle_cached_block_admission(
         }
     };
     if let Err(error) = worker.validate_cached_block_admission(&req) {
-        let mut reply = data::encode_typed_error(
-            h.request_id,
+        let mut reply = encode_data_failure(
+            &h,
             DataErrorCode::InvalidRequest,
+            "invalid cache admission parameters",
             error.to_string(),
         );
         reply[2] = response_version;
@@ -593,6 +607,8 @@ async fn handle_cached_block_admission(
                 .record_request_success(req.body_len, request_started.elapsed());
         }
         Err(error) => {
+            let code = classify(&error);
+            log_request_failure(&h, code, &runtime_failure_reason(&error, code));
             let mut reply = encode_runtime_error(h.request_id, &error);
             reply[2] = response_version;
             stream.write_all(&reply).await?;
@@ -617,9 +633,10 @@ async fn handle_cached_range(
     let (decoded, request, namespace) = match decode_cached_range_with_namespace(header, payload) {
         Ok(value) => value,
         Err(error) => {
-            let mut reply = data::encode_typed_error(
-                header.request_id,
+            let mut reply = encode_data_failure(
+                header,
                 DataErrorCode::InvalidRequest,
+                "invalid cache-only request encoding",
                 format!("bad cache-only request: {error}"),
             );
             reply[2] = response_version;
@@ -637,9 +654,10 @@ async fn handle_cached_range(
         }
     };
     if let Err(error) = namespace.validate() {
-        let mut reply = data::encode_typed_error(
-            decoded.request_id,
+        let mut reply = encode_data_failure(
+            &decoded,
             DataErrorCode::InvalidRequest,
+            "invalid namespace",
             format!("invalid namespace: {error}"),
         );
         reply[2] = response_version;
@@ -656,9 +674,10 @@ async fn handle_cached_range(
         return Ok(());
     }
     if request.offset.checked_add(request.len).is_none() {
-        let mut reply = data::encode_typed_error(
-            decoded.request_id,
+        let mut reply = encode_data_failure(
+            &decoded,
             DataErrorCode::InvalidRequest,
+            "range offset+len overflows u64",
             "range offset+len overflows u64",
         );
         reply[2] = response_version;
@@ -678,14 +697,16 @@ async fn handle_cached_range(
     // the namespace's read_iops / read_throughput limits (a plain GetCachedRange
     // without namespace metadata is charged to the default namespace).
     if let Err(throttled) = worker.rate_limiter().admit(worker.namespace(), request.len) {
-        let mut reply = data::encode_typed_error(
-            decoded.request_id,
+        let reason = format!(
+            "namespace rate limit exceeded on {}; retry after {} ms",
+            throttled.metric.label(),
+            throttled.retry_after.as_millis()
+        );
+        let mut reply = encode_data_failure(
+            &decoded,
             DataErrorCode::RateLimited,
-            format!(
-                "namespace rate limit exceeded on {}; retry after {} ms",
-                throttled.metric.label(),
-                throttled.retry_after.as_millis()
-            ),
+            &reason,
+            reason.as_str(),
         );
         reply[2] = response_version;
         if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
@@ -718,6 +739,8 @@ async fn handle_cached_range(
                 .record_request_success(bytes.len() as u64, request_started.elapsed());
         }
         Err(error) => {
+            let code = classify(&error);
+            log_request_failure(&decoded, code, &runtime_failure_reason(&error, code));
             let mut reply = encode_runtime_error(decoded.request_id, &error);
             reply[2] = response_version;
             if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
@@ -756,6 +779,11 @@ async fn handle_control_frame(
     let (h, message) = match codec::decode_request(&full) {
         Ok(v) => v,
         Err(e) => {
+            log_request_failure(
+                header,
+                DataErrorCode::InvalidRequest,
+                "invalid control request encoding",
+            );
             let mut reply = codec::encode(
                 header.request_id,
                 &ControlMessage::Ack {
@@ -778,19 +806,27 @@ async fn handle_control_frame(
         }
     };
 
+    let operation = control_operation(&message);
+    let mut diagnostic = None;
     let reply = match message {
         ControlMessage::LoadBlock { block, len } => {
                 match worker.load_block(&block, len).await {
                     Ok(()) => ControlMessage::Ack { ok: true, detail: None },
-                    Err(error) => ControlMessage::Ack {
-                        ok: false,
-                        detail: Some(error.to_string()),
-                    },
+                    Err(error) => {
+                        diagnostic = failure_diagnostic(&error);
+                        ControlMessage::Ack {
+                            ok: false,
+                            detail: Some(error.to_string()),
+                        }
+                    }
                 }
         }
         ControlMessage::BatchLoad { blocks } => {
-                match worker.batch_load(&blocks).await {
-                    Ok(failures) => ControlMessage::BatchLoadResult { failures },
+                match worker.batch_load_with_diagnostic(&blocks).await {
+                    Ok((failures, first_diagnostic)) => {
+                        diagnostic = first_diagnostic;
+                        ControlMessage::BatchLoadResult { failures }
+                    }
                     Err(error) => ControlMessage::Ack {
                         ok: false,
                         detail: Some(error.to_string()),
@@ -803,10 +839,13 @@ async fn handle_control_frame(
                         size: stat.len,
                         version: stat.version.as_str().to_string(),
                     },
-                    Err(error) => talon_transport::ControlMessage::ControlFailure {
-                        code: crate::data_error::classify(&error),
-                        message: error.to_string(),
-                    },
+                    Err(error) => {
+                        diagnostic = origin_diagnostic(&error).map(str::to_owned);
+                        talon_transport::ControlMessage::ControlFailure {
+                            code: crate::data_error::classify(&error),
+                            message: error.to_string(),
+                        }
+                    }
                 }
         }
         ControlMessage::ListObjects { prefix } => {
@@ -817,10 +856,13 @@ async fn handle_control_frame(
                             .map(|(path, size)| talon_transport::ObjectEntry { path, size })
                             .collect(),
                     },
-                    Err(error) => talon_transport::ControlMessage::ControlFailure {
-                        code: crate::data_error::classify(&error),
-                        message: error.to_string(),
-                    },
+                    Err(error) => {
+                        diagnostic = origin_diagnostic(&error).map(str::to_owned);
+                        talon_transport::ControlMessage::ControlFailure {
+                            code: crate::data_error::classify(&error),
+                            message: error.to_string(),
+                        }
+                    }
                 }
         }
         other => ControlMessage::Ack {
@@ -831,10 +873,7 @@ async fn handle_control_frame(
         },
     };
 
-    let is_error = matches!(
-        reply,
-        ControlMessage::Ack { ok: false, .. } | ControlMessage::ControlFailure { .. }
-    ) || matches!(&reply, ControlMessage::BatchLoadResult { failures } if !failures.is_empty());
+    let is_error = log_control_failure(&h, operation, &reply, diagnostic.as_deref());
     let mut buf = codec::encode(h.request_id, &reply)?;
     buf[2] = response_version;
     stream.write_all(&buf).await?;
@@ -875,7 +914,12 @@ async fn handle_put(
     let (h, req) = match data::decode_put_header(&full) {
         Ok(v) => v,
         Err(e) => {
-            let mut err = data::encode_error(header.request_id, &format!("bad put: {e}"));
+            let mut err = encode_legacy_failure(
+                header,
+                DataErrorCode::InvalidRequest,
+                "invalid put request encoding",
+                &format!("bad put: {e}"),
+            );
             err[2] = response_version;
             talon_telemetry::outcome("error");
             stream.write_all(&err).await?;
@@ -931,7 +975,13 @@ async fn handle_put(
                 .record_request_success(req.body_len, request_started.elapsed());
         }
         Err(error) => {
-            let mut err = data::encode_error(h.request_id, &error.to_string());
+            let code = classify(&error);
+            let mut err = encode_legacy_failure(
+                &h,
+                code,
+                &runtime_failure_reason(&error, code),
+                &error.to_string(),
+            );
             err[2] = response_version;
             talon_telemetry::outcome("error");
             stream.write_all(&err).await?;
@@ -960,7 +1010,12 @@ async fn handle_delete(
     let (h, req) = match data::decode_delete(&full) {
         Ok(v) => v,
         Err(e) => {
-            let mut err = data::encode_error(header.request_id, &format!("bad delete: {e}"));
+            let mut err = encode_legacy_failure(
+                header,
+                DataErrorCode::InvalidRequest,
+                "invalid delete request encoding",
+                &format!("bad delete: {e}"),
+            );
             err[2] = response_version;
             talon_telemetry::outcome("error");
             stream.write_all(&err).await?;
@@ -982,7 +1037,13 @@ async fn handle_delete(
                 .record_request_success(0, request_started.elapsed());
         }
         Err(error) => {
-            let mut err = data::encode_error(h.request_id, &error.to_string());
+            let code = classify(&error);
+            let mut err = encode_legacy_failure(
+                &h,
+                code,
+                &runtime_failure_reason(&error, code),
+                &error.to_string(),
+            );
             err[2] = response_version;
             talon_telemetry::outcome("error");
             stream.write_all(&err).await?;
