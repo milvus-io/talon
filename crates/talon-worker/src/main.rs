@@ -2854,13 +2854,21 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_errors_preserve_typed_unavailability() {
+        use tracing::instrument::WithSubscriber;
+
         let (worker, obs, _, _) = test_worker(); // Deliberately not ready.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let task = tokio::spawn(async move { handle_conn(stream, worker, obs).await });
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Arc::new(logs.reopen().unwrap()))
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        let task = tokio::spawn(handle_conn(stream, worker, obs).with_subscriber(subscriber));
         let request = ControlMessage::StatObject {
             object: ObjectId::new(talon_core::Backend::Azure, "c", "o"),
         };
@@ -2878,6 +2886,16 @@ mod tests {
         ));
         drop(client);
         task.await.unwrap().unwrap();
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(
+            logs.lines().any(|line| {
+                line.contains("WARN")
+                    && line.contains("req=00000001")
+                    && line.contains("operation=StatObject")
+                    && line.contains("worker is not ready")
+            }),
+            "{logs}"
+        );
     }
 
     fn test_worker() -> (

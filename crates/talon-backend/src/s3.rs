@@ -209,15 +209,27 @@ impl S3Backend {
     /// a key containing `&` arrives as `&amp;` and would otherwise name a
     /// different object.
     pub fn parse_list_response(body: &str) -> Result<ListPage> {
+        Self::parse_list_response_with_diagnostic(body, |_| {})
+    }
+
+    fn parse_list_response_with_diagnostic(
+        body: &str,
+        record_failure: impl Fn(&'static str),
+    ) -> Result<ListPage> {
         let objects = crate::xml::blocks(body, "Contents")
             .into_iter()
             .map(|record| {
                 let key = crate::xml::element(record, "Key")
                     .map(crate::xml::unescape)
-                    .ok_or_else(|| Error::Backend("S3 listing entry has no <Key>".into()))?;
+                    .ok_or_else(|| {
+                        let reason = "S3 listing entry has no <Key>";
+                        record_failure(reason);
+                        Error::Backend(reason.into())
+                    })?;
                 let size = crate::xml::element(record, "Size")
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .ok_or_else(|| {
+                        record_failure("S3 listing entry has no usable <Size>");
                         Error::Backend(format!("S3 listing entry {key} has no usable <Size>"))
                     })?;
                 Ok(ListedObject { key, size })
@@ -789,6 +801,85 @@ fn etag_to_version(etag: &str) -> Version {
     Version::new(etag.trim_matches('"').to_string())
 }
 
+tokio::task_local! {
+    static READ_DIAGNOSTIC: std::cell::RefCell<Option<String>>;
+}
+
+/// Collect the diagnostic for one origin read without changing its error type.
+/// Each operation owns its scope, including when several reads poll concurrently.
+pub async fn capture_read_diagnostic<T>(
+    read: impl std::future::Future<Output = Result<T>>,
+) -> std::result::Result<T, (Error, Option<String>)> {
+    READ_DIAGNOSTIC
+        .scope(std::cell::RefCell::default(), async {
+            read.await
+                .map_err(|error| (error, READ_DIAGNOSTIC.with(std::cell::RefCell::take)))
+        })
+        .await
+}
+
+fn record_read_diagnostic(diagnostic: impl FnOnce() -> String) {
+    let _ = READ_DIAGNOSTIC.try_with(|slot| *slot.borrow_mut() = Some(diagnostic()));
+}
+
+fn diagnostic_token(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    .then_some(value)
+}
+
+pub(crate) fn error_response_details(response: &HttpResponse) -> (Option<&str>, Option<&str>) {
+    // HEAD often has no body. Prefer headers and only parse small XML error bodies.
+    let xml = (!response.is_success() && response.body.len() <= 16 * 1024)
+        .then(|| std::str::from_utf8(&response.body).ok())
+        .flatten();
+    let code = response
+        .header("x-amz-error-code")
+        .and_then(diagnostic_token)
+        .or_else(|| {
+            xml.and_then(|body| crate::xml::element(body, "Code"))
+                .and_then(diagnostic_token)
+        });
+    let request_id = response
+        .header("x-amz-request-id")
+        .and_then(diagnostic_token)
+        .or_else(|| {
+            xml.and_then(|body| crate::xml::element(body, "RequestId"))
+                .and_then(diagnostic_token)
+        });
+    (code, request_id)
+}
+
+fn response_diagnostic(operation: &str, response: &HttpResponse) -> String {
+    let mut message = format!("S3 {operation} -> HTTP {}", response.status);
+    let (code, request_id) = error_response_details(response);
+    for (field, value) in [(" s3_error_code=", code), (" s3_request_id=", request_id)] {
+        if let Some(value) = value {
+            message.push_str(field);
+            message.push_str(value);
+        }
+    }
+    message
+}
+
+fn response_error(operation: &str, response: &HttpResponse, source: Option<Error>) -> Error {
+    if let Some(error) = source {
+        record_read_diagnostic(|| response_diagnostic(operation, response));
+        return error;
+    }
+    let diagnostic = response_diagnostic(operation, response);
+    record_read_diagnostic(|| diagnostic.clone());
+    Error::Backend(diagnostic)
+}
+
+fn validation_error(operation: &str, response: &HttpResponse, reason: String) -> Error {
+    record_read_diagnostic(|| format!("{} ({reason})", response_diagnostic(operation, response)));
+    Error::Backend(reason)
+}
+
 #[async_trait]
 impl BackendStore for S3Backend {
     async fn fetch_range(&self, obj: &ObjectId, offset: u64, len: u64) -> Result<bytes::Bytes> {
@@ -807,40 +898,29 @@ impl BackendStore for S3Backend {
         }
         self.credentials.prepare().await.map_err(Error::Backend)?;
         let req = self.signed(self.build_get_if_match(obj, offset, len, if_match));
-        let resp = self.http.execute(req).await.map_err(Error::Backend)?;
+        let mut resp = self.http.execute(req).await.map_err(Error::Backend)?;
         // 206 (range honored) or 200 (server ignored Range, returned the whole
         // object). `range_body` yields exactly the requested window in both
         // cases, validates the 206 Content-Range, and accepts an object-end
         // short 206 (issues #117, #161).
         if resp.status == 206 || resp.status == 200 {
-            let content_range = resp.header("content-range").map(str::to_owned);
-            crate::http::range_body(
-                resp.status,
-                resp.body,
-                offset,
-                len,
-                content_range.as_deref(),
-            )
-            .map_err(Error::Backend)
-        } else if resp.status == 404 {
-            Err(Error::NotFound(obj.to_path()))
-        } else if resp.status == 412 {
-            // The If-Match precondition failed: the object was overwritten since
-            // the version was resolved (issue #163). The ETag now on the object
-            // (if returned) is the new version.
-            Err(Error::VersionMismatch {
-                expected: if_match.map(|v| v.0.clone()).unwrap_or_default(),
-                found: resp
-                    .header("etag")
-                    .map(|e| e.trim_matches('"').to_string())
-                    .unwrap_or_default(),
-            })
+            let body = std::mem::take(&mut resp.body);
+            crate::http::range_body(resp.status, body, offset, len, resp.header("content-range"))
+                .map_err(|reason| validation_error("GET", &resp, reason))
         } else {
-            Err(Error::Backend(format!(
-                "S3 GET {} -> HTTP {}",
-                obj.to_path(),
-                resp.status
-            )))
+            let source = match resp.status {
+                404 => Some(Error::NotFound(obj.to_path())),
+                // An overwrite invalidated the If-Match precondition (#163).
+                412 => Some(Error::VersionMismatch {
+                    expected: if_match.map(|v| v.0.clone()).unwrap_or_default(),
+                    found: resp
+                        .header("etag")
+                        .map(|e| e.trim_matches('"').to_string())
+                        .unwrap_or_default(),
+                }),
+                _ => None,
+            };
+            Err(response_error("GET", &resp, source))
         }
     }
 
@@ -869,43 +949,51 @@ impl BackendStore for S3Backend {
         let url = format!("{}?{query}", self.bucket_url(bucket));
         let req = self.signed(HttpRequest::new(Method::Get, url, Vec::new()));
         let resp = self.http.execute(req).await.map_err(Error::Backend)?;
-        if resp.status == 404 {
-            return Err(Error::NotFound(bucket.to_string()));
-        }
         if !resp.is_success() {
-            return Err(Error::Backend(format!(
-                "S3 list {bucket}/{prefix} -> HTTP {}",
-                resp.status
-            )));
+            let source = (resp.status == 404).then(|| Error::NotFound(bucket.to_string()));
+            return Err(response_error("LIST", &resp, source));
         }
-        let body = std::str::from_utf8(&resp.body)
-            .map_err(|e| Error::Backend(format!("S3 listing body is not UTF-8: {e}")))?;
-        Self::parse_list_response(body)
+        let body = std::str::from_utf8(&resp.body).map_err(|error| {
+            validation_error(
+                "LIST",
+                &resp,
+                format!("S3 listing body is not UTF-8: {error}"),
+            )
+        })?;
+        Self::parse_list_response_with_diagnostic(body, |reason| {
+            record_read_diagnostic(|| format!("{} ({reason})", response_diagnostic("LIST", &resp)));
+        })
     }
 
     async fn head(&self, obj: &ObjectId) -> Result<ObjectStat> {
         self.credentials.prepare().await.map_err(Error::Backend)?;
         let req = self.signed(self.build_head(obj));
         let resp = self.http.execute(req).await.map_err(Error::Backend)?;
-        if resp.status == 404 {
-            return Err(Error::NotFound(obj.to_path()));
-        }
         if !resp.is_success() {
-            return Err(Error::Backend(format!(
-                "S3 HEAD {} -> HTTP {}",
-                obj.to_path(),
-                resp.status
-            )));
+            let source = (resp.status == 404).then(|| Error::NotFound(obj.to_path()));
+            return Err(response_error("HEAD", &resp, source));
         }
         let len = resp
             .header("content-length")
             .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| Error::Backend("S3 HEAD missing/invalid Content-Length".into()))?;
+            .ok_or_else(|| {
+                validation_error(
+                    "HEAD",
+                    &resp,
+                    "S3 HEAD missing/invalid Content-Length".into(),
+                )
+            })?;
         let version = resp
             .header("etag")
             .map(etag_to_version)
             .filter(|v| !v.0.trim().is_empty())
             .ok_or_else(|| {
+                record_read_diagnostic(|| {
+                    format!(
+                        "{} (S3 HEAD returned no usable ETag)",
+                        response_diagnostic("HEAD", &resp)
+                    )
+                });
                 Error::Backend(format!(
                     "S3 HEAD {} returned no usable ETag; refusing to cache without a version",
                     obj.to_path()
@@ -1424,17 +1512,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_range_preserves_safe_s3_diagnostics() {
+        let http = MockHttp::new(HttpResponse {
+            status: 403,
+            headers: vec![("X-Amz-Request-Id".into(), "S3-request-123".into())],
+            body: bytes::Bytes::from_static(
+                b"<Error><Code>AccessDenied</Code><Message>private-response</Message></Error>",
+            ),
+        });
+        let s3 = S3Backend::new(S3Config::aws("us-east-1"), creds(), http);
+        let object = ObjectId::new(Backend::S3, "private-bucket", "private-object?sig=secret");
+        let (error, diagnostic) = capture_read_diagnostic(s3.fetch_range(&object, 0, 8))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Backend(_)));
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("S3 GET -> HTTP 403 s3_error_code=AccessDenied s3_request_id=S3-request-123")
+        );
+        assert!(diagnostic_token("https://host?sig=private").is_none());
+    }
+
+    #[tokio::test]
     async fn fetch_range_maps_404_to_notfound() {
         let http = MockHttp::new(HttpResponse {
             status: 404,
-            headers: vec![],
+            headers: vec![("X-Amz-Request-Id".into(), "missing-123".into())],
             body: bytes::Bytes::new(),
         });
         let s3 = S3Backend::new(S3Config::aws("us-east-1"), creds(), http);
-        assert!(matches!(
-            s3.fetch_range(&obj(), 0, 8).await,
-            Err(Error::NotFound(_))
-        ));
+        let (error, diagnostic) = capture_read_diagnostic(s3.fetch_range(&obj(), 0, 8))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound(_)));
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("S3 GET -> HTTP 404 s3_request_id=missing-123")
+        );
+    }
+
+    #[tokio::test]
+    async fn range_validation_diagnostic_keeps_the_actual_and_expected_offsets() {
+        let http = MockHttp::new(HttpResponse {
+            status: 206,
+            headers: vec![
+                ("Content-Range".into(), "bytes 0-7/16".into()),
+                ("X-Amz-Request-Id".into(), "range-123".into()),
+            ],
+            body: bytes::Bytes::from_static(b"abcdefgh"),
+        });
+        let s3 = S3Backend::new(S3Config::aws("us-east-1"), creds(), http);
+        let (error, diagnostic) = capture_read_diagnostic(s3.fetch_range(&obj(), 8, 8))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Backend(_)));
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("S3 GET -> HTTP 206 s3_request_id=range-123 (ranged GET returned 206 Content-Range starting at 0, expected 8)")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_read_diagnostics_are_isolated() {
+        let read = |request_id: &'static str| {
+            capture_read_diagnostic(async move {
+                let response = HttpResponse {
+                    status: 404,
+                    headers: vec![("X-Amz-Request-Id".into(), request_id.into())],
+                    body: bytes::Bytes::new(),
+                };
+                let error = response_error("HEAD", &response, Some(Error::NotFound("key".into())));
+                tokio::task::yield_now().await;
+                Err::<(), _>(error)
+            })
+        };
+        let (first, second) = tokio::join!(read("first"), read("second"));
+        assert_eq!(
+            first.unwrap_err().1.as_deref(),
+            Some("S3 HEAD -> HTTP 404 s3_request_id=first")
+        );
+        assert_eq!(
+            second.unwrap_err().1.as_deref(),
+            Some("S3 HEAD -> HTTP 404 s3_request_id=second")
+        );
     }
 
     #[tokio::test]
@@ -1460,20 +1620,32 @@ mod tests {
         // version was resolved (issue #163). The new ETag rides on the response.
         let http = MockHttp::new(HttpResponse {
             status: 412,
-            headers: vec![("ETag".into(), "\"v2\"".into())],
+            headers: vec![
+                ("ETag".into(), "\"v2\"".into()),
+                ("X-Amz-Request-Id".into(), "version-123".into()),
+            ],
             body: bytes::Bytes::new(),
         });
         let s3 = S3Backend::new(S3Config::aws("us-east-1"), creds(), http);
-        match s3
-            .fetch_range_if_match(&obj(), 0, 8, Some(&Version::new("v1")))
-            .await
-        {
-            Err(Error::VersionMismatch { expected, found }) => {
+        let (error, diagnostic) = capture_read_diagnostic(s3.fetch_range_if_match(
+            &obj(),
+            0,
+            8,
+            Some(&Version::new("v1")),
+        ))
+        .await
+        .unwrap_err();
+        match error {
+            Error::VersionMismatch { expected, found } => {
                 assert_eq!(expected, "v1");
                 assert_eq!(found, "v2");
             }
             other => panic!("expected VersionMismatch, got {other:?}"),
         }
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("S3 GET -> HTTP 412 s3_request_id=version-123")
+        );
     }
 
     #[tokio::test]
@@ -1729,6 +1901,40 @@ mod tests {
         let body = r#"<ListBucketResult><IsTruncated>false</IsTruncated>
   <Contents><Key>a</Key></Contents></ListBucketResult>"#;
         assert!(S3Backend::parse_list_response(body).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_validation_keeps_request_id_and_safe_reason() {
+        for (body, reason) in [
+            (
+                bytes::Bytes::from_static(&[0xff]),
+                "S3 listing body is not UTF-8",
+            ),
+            (
+                bytes::Bytes::from_static(b"<Contents><Size>1</Size></Contents>"),
+                "S3 listing entry has no <Key>",
+            ),
+            (
+                bytes::Bytes::from_static(b"<Contents><Key>private-object</Key></Contents>"),
+                "S3 listing entry has no usable <Size>",
+            ),
+        ] {
+            let http = MockHttp::new(HttpResponse {
+                status: 200,
+                headers: vec![("X-Amz-Request-Id".into(), "list-123".into())],
+                body,
+            });
+            let backend = S3Backend::new(S3Config::aws("us-east-1"), creds(), http);
+            let (error, diagnostic) =
+                capture_read_diagnostic(backend.list_objects("bucket", "", None, 1000))
+                    .await
+                    .unwrap_err();
+            assert!(matches!(error, Error::Backend(_)));
+            let diagnostic = diagnostic.unwrap();
+            assert!(diagnostic.contains("S3 LIST -> HTTP 200 s3_request_id=list-123"));
+            assert!(diagnostic.contains(reason), "{diagnostic}");
+            assert!(!diagnostic.contains("private-object"), "{diagnostic}");
+        }
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ use talon_transport::data::{CachedBlockPutRequest, CachedRangeRequest, RangeRequ
 use talon_transport::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
 use talon_transport::{codec, ControlMessage, ObjectEntry, MAX_CONTROL_PAYLOAD_LEN};
 
-use crate::data_error::CacheMiss;
+use crate::data_error::{origin_result, CacheMiss};
 use crate::{
     miss::touched_pages, BlockIndex, CacheUnit, InFlightLoads, LoadKey, Lru, MemoryInsert,
     MemoryStore, NamespaceRateLimiter, PagedBlockStore, WholeBlockStore, WorkerMetrics,
@@ -834,16 +834,17 @@ impl WorkerRuntime {
                         }
                         runtime.metrics.record_cache_miss();
                         let started = Instant::now();
-                        let fetched = runtime
-                            .backend()?
-                            .fetch_range_if_match(
+                        let fetched = origin_result(
+                            runtime.backend()?.fetch_range_if_match(
                                 &request.object,
                                 request.offset,
                                 request.len,
                                 (block.version.as_str() != UNCHECKED_VERSION)
                                     .then_some(&block.version),
-                            )
-                            .await;
+                            ),
+                            anyhow::Error::new,
+                        )
+                        .await;
                         let bytes = match fetched {
                             Ok(bytes) => {
                                 runtime.metrics.record_backend_fetch_success(
@@ -856,7 +857,7 @@ impl WorkerRuntime {
                                 runtime
                                     .metrics
                                     .record_backend_fetch_error(started.elapsed());
-                                return Err(error.into());
+                                return Err(error);
                             }
                         };
                         anyhow::ensure!(
@@ -1202,11 +1203,12 @@ impl WorkerRuntime {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for page_number in 1..=MAX_LIST_PAGES {
-            let page = self
-                .backend()?
-                .list_objects(bucket, key_prefix, cursor.as_deref(), LIST_PAGE_SIZE)
-                .await
-                .map_err(|error| anyhow::anyhow!("list {prefix}: {error}"))?;
+            let page = origin_result(
+                self.backend()?
+                    .list_objects(bucket, key_prefix, cursor.as_deref(), LIST_PAGE_SIZE),
+                |error| anyhow::anyhow!("list {prefix}: {error}"),
+            )
+            .await?;
 
             let page_len = page.objects.len();
             let remaining = MAX_LIST_OBJECTS.saturating_sub(out.len());
@@ -1251,11 +1253,10 @@ impl WorkerRuntime {
     /// would make a client read past the end of the new object.
     pub async fn stat_object(&self, object: &ObjectId) -> anyhow::Result<talon_core::ObjectStat> {
         self.ensure_configured_object(object)?;
-        let stat = self
-            .backend()?
-            .head(object)
-            .await
-            .map_err(|error| anyhow::anyhow!("stat object (HEAD): {error}"))?;
+        let stat = origin_result(self.backend()?.head(object), |error| {
+            anyhow::anyhow!("stat object (HEAD): {error}")
+        })
+        .await?;
         if stat.version.0.trim().is_empty() {
             anyhow::bail!(
                 "backend returned no version/etag for {object}; a client cannot address blocks \
@@ -1291,11 +1292,10 @@ impl WorkerRuntime {
                 "talon.version.source",
                 if force { "forced_head" } else { "head" },
             );
-            let stat = self
-                .backend()?
-                .head(object)
-                .await
-                .map_err(|error| anyhow::anyhow!("resolve object version (HEAD): {error}"))?;
+            let stat = origin_result(self.backend()?.head(object), |error| {
+                anyhow::anyhow!("resolve object version (HEAD): {error}")
+            })
+            .await?;
             if stat.version.0.trim().is_empty() {
                 anyhow::bail!(
                 "backend returned no version/etag for {object}; refusing to cache without a version"
@@ -1440,16 +1440,17 @@ impl WorkerRuntime {
                     if let Some(_guard) = admission {
                         runtime.metrics.record_cache_miss();
                         let started = Instant::now();
-                        let result = runtime
-                            .backend()?
-                            .fetch_range_if_match(
+                        let result = origin_result(
+                            runtime.backend()?.fetch_range_if_match(
                                 &request.object,
                                 0,
                                 object_len,
                                 (block.version.as_str() != UNCHECKED_VERSION)
                                     .then_some(&block.version),
-                            )
-                            .await;
+                            ),
+                            anyhow::Error::new,
+                        )
+                        .await;
                         let bytes = match result {
                             Ok(bytes) => {
                                 runtime.metrics.record_backend_fetch_success(
@@ -1458,11 +1459,11 @@ impl WorkerRuntime {
                                 );
                                 bytes
                             }
-                            Err(e) => {
+                            Err(error) => {
                                 runtime
                                     .metrics
                                     .record_backend_fetch_error(started.elapsed());
-                                return Err(e.into());
+                                return Err(error);
                             }
                         };
                         anyhow::ensure!(
@@ -1783,7 +1784,8 @@ impl WorkerRuntime {
                 .and_then(|end| end.checked_sub(page_start))
                 .ok_or_else(|| anyhow::anyhow!("paged backend range overflows u64"))?;
             tracing::info!(
-                block = %block,
+                req = talon_backend::http::worker_request_id().map(tracing::field::display),
+                block_offset = block.offset,
                 first_page = first.0,
                 last_page = last.0,
                 bytes = want,
@@ -1800,11 +1802,14 @@ impl WorkerRuntime {
                 "internal",
                 talon_uring::Download::capture(
                     self.paged.as_ref().and_then(|p| p.direct_alignment()),
-                    self.backend()?.fetch_range_if_match(
-                        &request.object,
-                        block.offset + page_start,
-                        want,
-                        (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
+                    origin_result(
+                        self.backend()?.fetch_range_if_match(
+                            &request.object,
+                            block.offset + page_start,
+                            want,
+                            (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
+                        ),
+                        anyhow::Error::new,
                     ),
                 ),
             )
@@ -1817,7 +1822,7 @@ impl WorkerRuntime {
                 }
                 Err(error) => {
                     self.metrics.record_backend_fetch_error(started.elapsed());
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
 
@@ -2017,10 +2022,10 @@ impl WorkerRuntime {
         let object_len = match self.cached_object_len(object, &block.version) {
             Some(len) => len,
             None => {
-                let stat =
-                    self.backend()?.head(object).await.map_err(|error| {
-                        anyhow::anyhow!("resolve object length (HEAD): {error}")
-                    })?;
+                let stat = origin_result(self.backend()?.head(object), |error| {
+                    anyhow::anyhow!("resolve object length (HEAD): {error}")
+                })
+                .await?;
                 if block.version.as_str() != UNCHECKED_VERSION && stat.version != block.version {
                     return Err(Error::VersionMismatch {
                         expected: block.version.0.clone(),
@@ -2357,7 +2362,11 @@ impl WorkerRuntime {
             if owns_flight {
                 self.inflight.bind_trace(&LoadKey::Whole(block.clone()));
             }
-            tracing::info!(block = %block, "MISS -> backend fetch");
+            tracing::info!(
+                req = talon_backend::http::worker_request_id().map(tracing::field::display),
+                block_offset = block.offset,
+                "MISS -> backend fetch"
+            );
             let started = Instant::now();
             // Carry the resolved version as an If-Match precondition so an overwrite
             // between version resolution and this GET is rejected (412) rather than
@@ -2367,11 +2376,14 @@ impl WorkerRuntime {
                 "internal",
                 talon_uring::Download::capture(
                     self.store.direct_alignment(),
-                    self.backend()?.fetch_range_if_match(
-                        &request.object,
-                        block.offset,
-                        self.block_size as u64,
-                        (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
+                    origin_result(
+                        self.backend()?.fetch_range_if_match(
+                            &request.object,
+                            block.offset,
+                            self.block_size as u64,
+                            (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
+                        ),
+                        anyhow::Error::new,
                     ),
                 ),
             )
@@ -2384,7 +2396,7 @@ impl WorkerRuntime {
                 }
                 Err(error) => {
                     self.metrics.record_backend_fetch_error(started.elapsed());
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
 

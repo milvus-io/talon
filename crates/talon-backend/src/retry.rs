@@ -45,7 +45,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -269,6 +269,7 @@ impl HttpClient for RetryingHttpClient {
         let mut attempt: u32 = 0;
 
         loop {
+            let attempt_started = Instant::now();
             // Clone per attempt: `HttpRequest` is cheap to clone (the body is
             // `Bytes`), and the inner client consumes it.
             let operation = talon_telemetry::Operation::new(
@@ -292,6 +293,7 @@ impl HttpClient for RetryingHttpClient {
             };
 
             // `Err` here is the deadline, not a transport failure.
+            let timed_out = outcome.is_err();
             let result = match outcome {
                 Ok(result) => result,
                 Err(_) => {
@@ -316,8 +318,7 @@ impl HttpClient for RetryingHttpClient {
                 Err(_) => (true, None, None),
             };
 
-            let exhausted = attempt >= self.config.max_retries;
-            if !should_retry || !retryable_request || exhausted {
+            if !should_retry || !retryable_request || attempt >= self.config.max_retries {
                 // Return the last outcome as-is. A retryable status that ran out
                 // of attempts is handed back unchanged so the backend maps it to
                 // its usual error rather than a synthesized one; a timeout
@@ -325,10 +326,36 @@ impl HttpClient for RetryingHttpClient {
                 return result;
             }
 
+            let elapsed_ms = attempt_started.elapsed().as_millis();
             if let Some(observer) = &self.observer {
                 observer.on_retry(attempt, status);
             }
             let delay = self.backoff_delay(attempt, retry_after);
+            let (reason, (origin_error_code, origin_request_id)) = match &result {
+                Ok(response) => (
+                    "origin returned a retryable HTTP status",
+                    crate::s3::error_response_details(response),
+                ),
+                Err(_) if timed_out => ("origin request timed out", (None, None)),
+                Err(error) => (
+                    crate::http::transport_failure_reason(error)
+                        .unwrap_or("origin HTTP transport failed"),
+                    (None, None),
+                ),
+            };
+            tracing::warn!(
+                req = crate::http::worker_request_id().map(tracing::field::display),
+                method = ?req.method,
+                attempt = u64::from(attempt) + 1,
+                elapsed_ms,
+                timeout_ms = timeout.as_millis(),
+                backoff_ms = delay.as_millis(),
+                http_status = status,
+                origin_error_code,
+                origin_request_id,
+                reason,
+                "retrying origin request after failed attempt"
+            );
             if !delay.is_zero() {
                 let backoff = talon_telemetry::Operation::new(
                     "talon.origin.backoff",
@@ -366,6 +393,17 @@ mod tests {
     use super::*;
     use crate::http::Method;
     use std::sync::Mutex;
+    use tracing::instrument::WithSubscriber;
+
+    fn retry_log_capture() -> (tempfile::NamedTempFile, tracing::Dispatch) {
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Arc::new(logs.reopen().unwrap()))
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::Dispatch::new(subscriber))
+    }
 
     /// A client that returns a scripted sequence of outcomes, then repeats the
     /// last one, counting calls.
@@ -658,13 +696,40 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn transient_failures_are_retried_until_success() {
-        let inner = ScriptedHttp::new(vec![Err("connection reset".into()), Ok(503), Ok(200)]);
+        let inner = ScriptedHttp::new(vec![
+            Err("request to https://origin/o?sig=private-test-signature failed".into()),
+            Ok(503),
+            Ok(200),
+        ]);
         let observer = Arc::new(CountingObserver::default());
         let c = client(inner.clone()).with_observer(observer.clone());
-        let resp = c.execute(get()).await.unwrap();
+        let (logs, subscriber) = retry_log_capture();
+        let resp = crate::http::WORKER_REQUEST_ID
+            .scope(Some(talon_core::RequestId(17)), c.execute(get()))
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(inner.calls(), 3);
         assert_eq!(observer.retries.load(Ordering::Relaxed), 2);
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        let warnings: Vec<_> = logs.lines().collect();
+        assert_eq!(warnings.len(), 2, "{logs}");
+        assert!(
+            warnings.iter().all(|line| {
+                line.contains("WARN")
+                    && line.contains("req=00000011")
+                    && line.contains("elapsed_ms=")
+                    && line.contains("backoff_ms=")
+            }),
+            "{logs}"
+        );
+        assert!(
+            warnings[0].contains("attempt=1")
+                && warnings[0].contains("origin HTTP transport failed")
+        );
+        assert!(warnings[1].contains("attempt=2") && warnings[1].contains("http_status=503"));
+        assert!(!logs.contains("private-test-signature"), "{logs}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -746,11 +811,24 @@ mod tests {
         };
         let c =
             RetryingHttpClient::new(Arc::new(HangingHttp), cfg, 1).with_observer(observer.clone());
-        let err = c.execute(get()).await.unwrap_err();
+        let (logs, subscriber) = retry_log_capture();
+        let err = c
+            .execute(get())
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
         // Initial attempt plus one retry, each hitting the deadline.
         assert_eq!(observer.timeouts.load(Ordering::Relaxed), 2);
         assert_eq!(observer.retries.load(Ordering::Relaxed), 1);
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        // Only the failed attempt that led to a retry emits an attempt warning.
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains("WARN") && logs.contains("attempt=1"),
+            "{logs}"
+        );
+        assert!(logs.contains("origin request timed out"), "{logs}");
     }
 
     #[tokio::test(start_paused = true)]
