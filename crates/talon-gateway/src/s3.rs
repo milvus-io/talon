@@ -127,6 +127,11 @@ impl S3AdapterConfig {
 
 /// Cache streaming interface shared by the production reader and tests.
 pub trait S3Cache: Send + Sync + 'static {
+    /// Whether the published placement can serve cache-only reads.
+    fn has_serving_workers(&self) -> bool {
+        true
+    }
+
     /// Stream one exact object range from Talon.
     fn stream(&self, request: S3CacheRequest<'_>) -> Result<CacheStream, CacheReadError>;
 
@@ -137,6 +142,10 @@ pub trait S3Cache: Send + Sync + 'static {
 }
 
 impl S3Cache for BlockReader {
+    fn has_serving_workers(&self) -> bool {
+        BlockReader::has_serving_workers(self)
+    }
+
     fn stream(&self, request: S3CacheRequest<'_>) -> Result<CacheStream, CacheReadError> {
         let file = FileView {
             object: request.object,
@@ -2135,6 +2144,14 @@ impl GatewayAdapter for S3Adapter {
         ProviderProtocol::S3
     }
 
+    fn cache_ready(&self) -> bool {
+        self.config.default_route != GatewayRoute::CacheOnly
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_serving_workers())
+    }
+
     fn access(
         &self,
         request: &Request,
@@ -3003,6 +3020,11 @@ impl S3Adapter {
         headers: &HeaderMap,
         context: &GatewayRequestContext,
     ) -> Result<GatewayResponse, S3RequestError> {
+        if !self.cache_ready() {
+            return Err(cache_error(CacheReadError::Unavailable(
+                "no serving cache workers".into(),
+            )));
+        }
         let conditions = conditional_headers(headers)?;
         let metadata = self
             .origin

@@ -35,6 +35,7 @@ use talon_backend::{
     AzureBackend, BrokerConfig, CredentialMode, CredentialOptions, GcsBackend, GcsHmacCredentials,
     ReqwestClient, S3Backend, S3Credentials,
 };
+use talon_core::config::{worker_startup, DEFAULT_WORKER_BACKEND};
 use talon_core::{
     azure_sas_from_env, gcs_bearer_from_env, Backend, BackendStore, NodeId, NodeInfo, NodeRole,
     ObjectNamespace, ObjectNamespacePolicy, WorkerConfig, WorkerConfigPatch, WorkloadIdentity,
@@ -107,12 +108,6 @@ impl talon_backend::RetryObserver for MetricsRetryObserver {
         self.observability.metrics().record_backend_timeout();
     }
 }
-
-/// Set to `1` to pin the legacy Tokio data plane regardless of io_uring
-/// availability. An escape hatch for operators who hit a regression; the
-/// io_uring path is the default because it wins decisively under the
-/// connection counts a cache fleet actually produces (see #285).
-use talon_core::config::{worker_startup, WORKER_DEFAULT_BACKEND};
 
 /// Command-line arguments for a Talon worker.
 #[derive(Debug, Parser)]
@@ -620,7 +615,7 @@ async fn run_worker(
     cfg.node_id = Some(identity.worker_id);
     let index = Arc::new(BlockIndex::new());
     let inflight = Arc::new(InFlightLoads::new());
-    let backend_kind = cfg.backend.as_deref().unwrap_or(WORKER_DEFAULT_BACKEND);
+    let backend_kind = cfg.backend.as_deref().unwrap_or(DEFAULT_WORKER_BACKEND);
     let backend_type = cfg.resolved_backend()?;
     let node = NodeInfo {
         id: NodeId::new(

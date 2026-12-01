@@ -48,6 +48,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use talon_core::config::{
+    DEFAULT_BACKEND_MAX_RETRIES, DEFAULT_BACKEND_MIN_THROUGHPUT_BYTES,
+    DEFAULT_BACKEND_RETRY_BASE_MS, DEFAULT_BACKEND_RETRY_MAX_DELAY_MS,
+    DEFAULT_BACKEND_TIMEOUT_FLOOR_MS,
+};
 
 use crate::http::{HttpClient, HttpRequest, HttpRequestBody, HttpResponse};
 
@@ -187,11 +192,11 @@ impl Default for RetryConfig {
     /// a 256 MiB block at 10 MiB/s.
     fn default() -> Self {
         Self {
-            max_retries: talon_core::config::ORIGIN_MAX_RETRIES,
-            base_delay: Duration::from_millis(talon_core::config::ORIGIN_RETRY_BASE_MS),
-            max_delay: Duration::from_millis(talon_core::config::ORIGIN_RETRY_MAX_DELAY_MS),
-            timeout_floor: Duration::from_millis(talon_core::config::ORIGIN_TIMEOUT_FLOOR_MS),
-            min_throughput_bytes_per_sec: talon_core::config::ORIGIN_MIN_THROUGHPUT_BYTES,
+            max_retries: DEFAULT_BACKEND_MAX_RETRIES,
+            base_delay: Duration::from_millis(DEFAULT_BACKEND_RETRY_BASE_MS),
+            max_delay: Duration::from_millis(DEFAULT_BACKEND_RETRY_MAX_DELAY_MS),
+            timeout_floor: Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_FLOOR_MS),
+            min_throughput_bytes_per_sec: DEFAULT_BACKEND_MIN_THROUGHPUT_BYTES,
         }
     }
 }
@@ -574,6 +579,27 @@ mod tests {
                 vec![("Range".into(), value.into())],
             );
             assert_eq!(expected_transfer_bytes(&req), 0, "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn retry_defaults_match_worker_schema() {
+        let cfg = RetryConfig::default();
+        for (key, expected) in [
+            ("backend_max_retries", u128::from(cfg.max_retries)),
+            ("backend_retry_base_ms", cfg.base_delay.as_millis()),
+            ("backend_retry_max_delay_ms", cfg.max_delay.as_millis()),
+            ("backend_timeout_floor_ms", cfg.timeout_floor.as_millis()),
+            (
+                "backend_min_throughput_bytes",
+                u128::from(cfg.min_throughput_bytes_per_sec),
+            ),
+        ] {
+            let entry = talon_core::WORKER_ENV_SCHEMA
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap();
+            assert_eq!(entry.default, Some(expected.to_string().as_str()), "{key}");
         }
     }
 

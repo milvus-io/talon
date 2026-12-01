@@ -1,6 +1,6 @@
 //! Generate the configuration reference Markdown from the config schemas.
 //!
-//! Render environment schema, accepted configuration keys, and typed defaults.
+//! Render environment schemas, accepted configuration keys, and typed defaults.
 //! The `config-docs` CI job compares the generated reference with the committed
 //! file. Run `just gen-config-docs` to refresh it.
 //!
@@ -15,11 +15,8 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 use talon_coordinator::{CoordinatorConfig, COORDINATOR_ENV_SCHEMA};
-use talon_core::config::{
-    worker_startup, ORIGIN_MAX_RETRIES, ORIGIN_MIN_THROUGHPUT_BYTES, ORIGIN_RETRY_BASE_MS,
-    ORIGIN_RETRY_MAX_DELAY_MS, ORIGIN_TIMEOUT_FLOOR_MS, WORKER_DEFAULT_BACKEND,
-};
-use talon_core::{ConfigVar, FuseConfig, WorkerConfig, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
+use talon_core::config::worker_startup;
+use talon_core::{ConfigVar, FuseConfig, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
 
 fn main() -> std::io::Result<()> {
     let out = render();
@@ -42,12 +39,12 @@ fn render() -> String {
 Run `just gen-config-docs` to regenerate.\n\n",
     );
     s.push_str(
-        "For settings with multiple channels, precedence runs from **CLI flag** to \
-**environment variable**, **TOML file**, and **default**. Deployment presets can \
-override these binary defaults. Kubernetes deployments should inject credentials \
-through Secrets or use workload identity. The watched Worker TOML rejects legacy \
-credential fields and node-local identity settings. An operator-managed legacy \
-`--config` file can supply credentials where the component supports them.\n\n",
+        "Configuration layers in descending precedence: \
+**CLI flag** > **environment variable** > **config file (TOML)** > **default**. \
+Each entry lists the available inputs and its default. The lock icon marks \
+inputs that may carry sensitive values. Deployment presets can override these \
+binary defaults. Watched Worker TOML rejects backend credentials and node-local \
+identity settings. Use Secret injection or workload identity for watched deployments.\n\n",
     );
 
     section(
@@ -56,7 +53,7 @@ credential fields and node-local identity settings. An operator-managed legacy \
         COORDINATOR_ENV_SCHEMA,
         &coordinator_defaults(),
     );
-    section(&mut s, "Worker", WORKER_ENV_SCHEMA, &worker_defaults());
+    section(&mut s, "Worker", WORKER_ENV_SCHEMA, &Value::Null);
     section(
         &mut s,
         "Worker startup",
@@ -101,28 +98,20 @@ fn coordinator_defaults() -> Value {
     defaults
 }
 
-fn worker_defaults() -> Value {
-    let mut defaults = serde_json::to_value(WorkerConfig::default()).expect("Worker defaults");
-    defaults["backend"] = WORKER_DEFAULT_BACKEND.into();
-    defaults["backend_max_retries"] = ORIGIN_MAX_RETRIES.into();
-    defaults["backend_retry_base_ms"] = ORIGIN_RETRY_BASE_MS.into();
-    defaults["backend_retry_max_delay_ms"] = ORIGIN_RETRY_MAX_DELAY_MS.into();
-    defaults["backend_timeout_floor_ms"] = ORIGIN_TIMEOUT_FLOOR_MS.into();
-    defaults["backend_min_throughput_bytes"] = ORIGIN_MIN_THROUGHPUT_BYTES.into();
-    defaults["broker.timeout_ms"] = talon_core::request::BROKER_REQUEST_TIMEOUT_MS.into();
-    defaults
-}
-
 fn section(s: &mut String, title: &str, schema: &[ConfigVar], defaults: &Value) {
     s.push_str(&format!("## {title}\n\n"));
     for v in schema {
         let secret = if v.secret { " 🔒" } else { "" };
         let env_only = v.key == "(env only)";
-        let name = if env_only { v.env } else { v.key };
-        s.push_str(&format!("### `{name}`{secret}\n\n"));
+        let heading = if env_only { v.env } else { v.key };
+        s.push_str(&format!("### `{heading}`{secret}\n\n"));
         s.push_str(&format!("{}\n\n", v.help));
         s.push_str(&format!("- **Environment variable:** `{}`\n", v.env));
-        let typed_default = defaults.get(v.key).and_then(format_default);
+        let typed_default = match defaults.get(v.key) {
+            Some(value @ (Value::Bool(_) | Value::Number(_))) => Some(value.to_string()),
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            _ => None,
+        };
         match v.default.or(typed_default.as_deref()) {
             Some(d) => s.push_str(&format!("- **Default:** `{d}`\n")),
             None => s.push_str("- **Default:** none\n"),
@@ -131,34 +120,13 @@ fn section(s: &mut String, title: &str, schema: &[ConfigVar], defaults: &Value) 
             "- **CLI flag:** {}\n",
             if v.cli {
                 format!("`--{}`", v.key.replace('_', "-"))
+            } else if env_only {
+                "not settable via CLI (environment only)".to_string()
             } else {
-                "none".to_string()
+                "not settable via CLI (config file or environment only)".to_string()
             }
         ));
-        if env_only {
-            s.push_str("- **Channel:** environment only\n");
-        }
-        if v.secret {
-            s.push_str("- **Sensitive:** use protected credential injection\n");
-        }
         s.push('\n');
-    }
-}
-
-fn format_default(value: &serde_json::Value) -> Option<String> {
-    use serde_json::Value;
-    match value {
-        Value::Bool(value) => Some(value.to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::String(value) if !value.is_empty() => Some(value.clone()),
-        Value::Array(values) => Some(
-            values
-                .iter()
-                .map(Value::as_str)
-                .collect::<Option<Vec<_>>>()?
-                .join(":"),
-        ),
-        _ => None,
     }
 }
 
@@ -202,9 +170,14 @@ mod tests {
             ),
             (
                 "page_tti_hours",
-                WorkerConfig::default().page_tti_hours.to_string(),
+                talon_core::WorkerConfig::default()
+                    .page_tti_hours
+                    .to_string(),
             ),
-            ("backend_retry_base_ms", ORIGIN_RETRY_BASE_MS.to_string()),
+            (
+                "backend_retry_base_ms",
+                talon_core::config::DEFAULT_BACKEND_RETRY_BASE_MS.to_string(),
+            ),
             (
                 "readahead_blocks",
                 FuseConfig::default().readahead_blocks.to_string(),
@@ -223,5 +196,42 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn worker_credentials_document_actual_input_sources() {
+        let doc = super::render();
+        let entry = |key: &str| {
+            doc.split_once(&format!("### `{key}`"))
+                .unwrap()
+                .1
+                .split("\n### ")
+                .next()
+                .unwrap()
+        };
+        let buckets = entry("buckets");
+        assert!(buckets.contains("🔒"));
+        assert!(
+            buckets.contains("`[[buckets]]` in ordinary TOML or a JSON array in the environment")
+        );
+        assert!(buckets.contains("Watched TOML accepts `[[buckets]]` entries without credentials"));
+        for key in [
+            "s3_secret_access_key",
+            "gcs_secret_access_key",
+            "azure_shared_key",
+        ] {
+            let secret = entry(key);
+            assert!(secret.contains("🔒"));
+            assert!(secret.contains("Accepted in ordinary TOML and via the environment"));
+            assert!(secret.contains("For watched configuration, supply it through a Secret"));
+        }
+        for key in ["TALON_WORKER_AZURE_SAS", "TALON_WORKER_GCS_BEARER_TOKEN"] {
+            assert!(entry(key).contains("(environment only)"));
+        }
+        let broker = entry("broker.broker_endpoint");
+        assert!(broker.starts_with(" 🔒\n"));
+        assert!(broker.contains("`TALON_WORKER_CREDENTIAL_ENDPOINT`"));
+        assert!(broker.contains("A watched Worker config can replace an existing URL."));
+        assert!(broker.contains("(config file or environment only)"));
     }
 }

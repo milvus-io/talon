@@ -42,9 +42,8 @@ impl WorkerDynamicConfig {
         if let Some(hours) = self.page_tti_hours {
             crate::config::checked_tti_ms(hours).map_err(|e| e.to_string())?;
         }
-        if self.namespaces.len() > 4096 {
-            return Err("too many namespace configurations".into());
-        }
+        crate::config::validate_namespace_config_count(self.namespaces.len())
+            .map_err(|e| e.to_string())?;
         for (name, config) in &self.namespaces {
             crate::NamespaceId::named(name)
                 .validate()
@@ -84,10 +83,10 @@ impl WorkerDynamicConfig {
             (Some(low), Some(high)) => {
                 crate::config::validate_eviction_watermarks(low, high).map_err(|e| e.to_string())?
             }
-            (Some(value), None) | (None, Some(value)) if !(0.0 < value && value < 1.0) => {
-                return Err("async eviction watermarks must be between 0 and 1".into());
+            (None, None) => {}
+            _ => {
+                return Err("async eviction watermarks must be configured together".into());
             }
-            _ => {}
         }
         Ok(())
     }
@@ -343,6 +342,66 @@ rate_limits = { read_iops = { rate = 10 } }
     }
 
     #[test]
+    fn standalone_eviction_watermarks_require_a_valid_pair() {
+        assert!(WorkerDynamicConfig::parse("").is_ok());
+        for text in [
+            "async_eviction_low_watermark = 0.7",
+            "async_eviction_high_watermark = 0.95",
+        ] {
+            let partial = WorkerConfigDocument::parse(text).unwrap();
+            assert!(partial.tuning.validate().is_err());
+            assert_eq!(
+                WorkerDynamicConfig::parse(text).unwrap_err(),
+                "async eviction watermarks must be configured together"
+            );
+        }
+
+        for (low, high) in [
+            ("0.0", "0.9"),
+            ("0.7", "1.0"),
+            ("0.9", "0.8"),
+            ("0.7", "0.7"),
+            ("nan", "0.9"),
+        ] {
+            let text = format!(
+                "async_eviction_low_watermark = {low}\nasync_eviction_high_watermark = {high}"
+            );
+            assert!(WorkerDynamicConfig::parse(&text)
+                .unwrap_err()
+                .contains("must satisfy 0 < low < high < 1"));
+        }
+        let tuning = WorkerDynamicConfig::parse(
+            "async_eviction_low_watermark = 0.7\nasync_eviction_high_watermark = 0.95",
+        )
+        .unwrap();
+        assert_eq!(tuning.async_eviction_low_watermark, Some(0.7));
+        assert_eq!(tuning.async_eviction_high_watermark, Some(0.95));
+    }
+
+    #[test]
+    fn namespace_configuration_count_is_shared() {
+        use std::fmt::Write;
+
+        let mut text = "[namespaces]\n".to_owned();
+        for index in 0..4096 {
+            writeln!(text, "n{index} = {{}}").unwrap();
+        }
+        let validate_startup = |text: &str| {
+            crate::WorkerConfig::resolve(
+                crate::WorkerConfigPatch::from_toml(text).unwrap(),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        assert!(validate_startup(&text).is_ok());
+        assert!(WorkerDynamicConfig::parse(&text).is_ok());
+        text.push_str("n4096 = {}\n");
+        let startup = validate_startup(&text).unwrap_err().to_string();
+        assert!(startup.contains("too many namespace configurations"));
+        assert_eq!(WorkerDynamicConfig::parse(&text).unwrap_err(), startup);
+    }
+
+    #[test]
     fn watched_and_ordinary_config_share_effective_batch_and_watermark_bounds() {
         let text = "page_gc_scan_batch_size = 8
 background_scan_batch_size = 64
@@ -367,6 +426,40 @@ async_eviction_high_watermark = 0.95";
         assert!(
             crate::WorkerConfig::resolve(doc.patch, Default::default(), Default::default())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn watched_toml_restricts_credentials_but_accepts_bucket_addresses() {
+        let public_bucket = "[[buckets]]\nname = 'bucket'\ncredentials_source = 'iam'";
+        assert!(WorkerConfigDocument::parse(public_bucket).is_ok());
+        for text in [
+            "s3_access_key_id = 'id'\ns3_secret_access_key = 'key'\ns3_session_token = 'token'",
+            "gcs_access_key_id = 'id'\ngcs_secret_access_key = 'key'",
+            "azure_shared_key = 'key'",
+            "credential_broker_url = 'https://broker.example'\ncredential_broker_request = { csp = 'aws' }",
+            "[[buckets]]\nname = 'bucket'\ncredentials_source = 'aksk'\ns3_secret_access_key = 'key'",
+        ] {
+            assert!(crate::WorkerConfigPatch::from_toml(text).is_ok());
+            assert!(WorkerConfigDocument::parse(text)
+                .err()
+                .unwrap()
+                .contains("credentials must be supplied through Secrets"));
+        }
+        let env = crate::WorkerConfigPatch::from_env_with(|key| {
+            (key == "TALON_WORKER_BUCKETS").then(|| {
+                r#"[{"name":"bucket","credentials_source":"aksk","s3_secret_access_key":"key"}]"#
+                    .to_owned()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            env.buckets.unwrap()[0]
+                .s3_secret_access_key
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "key"
         );
     }
 

@@ -58,7 +58,7 @@ Common variables:
 | `TALON_GATEWAY_BIND` | `127.0.0.1:8080` | Listener; development mode rejects non-loopback addresses. |
 | `TALON_GATEWAY_MODE` | `development` | `development` or fail-closed `production`. |
 | `TALON_GATEWAY_ORIGIN_AUTH` | `service` | Origin credential mode. Both provider adapters currently require `service`. |
-| `TALON_COORDINATOR_ADDR` | required for cache routes | Talon coordinator control address for `cache` and `cache-only`. |
+| `TALON_COORDINATOR_ADDR` | required for `cache` and `cache-only` | Talon coordinator control address. Unused in `origin` mode. |
 | `TALON_GATEWAY_ROUTE` | `cache` | `cache`, `cache-only`, or direct `origin`. |
 | `TALON_GATEWAY_PATH_STYLE` | `false` | Accept `/bucket/key` or `/account/container/blob`. |
 | `TALON_GATEWAY_ENDPOINT_SUFFIX` | provider default | Virtual-host suffix accepted from clients. |
@@ -316,9 +316,12 @@ expiring process-local registry and cannot be adopted after a restart. The
 gateway never retries a consumed upload stream.
 Confirmed mutation success, plus `404` from Delete Blob, invalidates local
 placement state; staged blocks do not. A failed HTTP response does not
-invalidate it, while transport loss after dispatch returns
-`x-talon-commit-state: indeterminate` and requires an authoritative blob check
-before retrying.
+invalidate it. Origin authentication or request preparation failures return
+`503`. When the origin transport reports that a dispatched write could not be
+confirmed, the gateway returns `500` with `x-talon-commit-state: indeterminate`.
+If the gateway's own request deadline expires first, it returns `504` without
+that header. In either case, verify the write outcome against the authoritative
+origin before retrying.
 
 ## Docker
 
@@ -368,9 +371,9 @@ kubelet sync period (about one minute by default) plus
 | `/readyz` reports security reasons | Production security is incomplete. | Do not route traffic; install TLS, incoming identities, and authorization grants. |
 | S3 request returns `403` | Signature, expiry, identity, account, namespace, prefix, or operation was denied. | Check client time and non-secret policy identifiers; never log signatures or keys. |
 | `503` with `ServerBusy` or `ServiceUnavailable` | Origin unavailable, or cache fallback also unavailable. | Check origin reachability and scoped credentials; correlate `x-talon-request-id`. |
-| `504` / timeout error | Worker or request deadline elapsed. | Check worker saturation, placement freshness, and network latency. |
+| `504` / timeout error | Worker or request deadline elapsed. The gateway's own deadline returns `504` without the commit-state header. | Verify the outcome at the origin before retrying a write. For reads, check worker saturation, placement freshness, and network latency. |
 | `412` | Origin ETag changed or a client condition failed. | Re-resolve metadata; do not retry stale cached bytes. |
-| `500` with `x-talon-commit-state: indeterminate` | Mutation dispatch began but the origin response was lost. | Inspect the authoritative object before deciding whether to retry. |
+| `500` with `x-talon-commit-state: indeterminate` | The origin transport reported an unconfirmed write after dispatch. | Inspect the authoritative object before deciding whether to retry. |
 | `404` | Origin-authoritative object absence. | Verify namespace and key; cache does not override this result. |
 | `416` | Unsatisfiable or multi-range request. | Send one valid byte range. |
 | Cache errors increase while reads succeed | Infrastructure fallback is active. | Repair coordinator/workers before origin load becomes sustained. |

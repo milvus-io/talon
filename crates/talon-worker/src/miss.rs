@@ -73,13 +73,13 @@ impl FlightEntry {
 }
 
 /// Completion of one specific admission, even if the key is admitted again.
-pub struct LoadFollower {
+pub(crate) struct LoadFollower {
     completion: watch::Receiver<()>,
     trace: talon_telemetry::Flight,
 }
 
 impl LoadFollower {
-    pub async fn wait(mut self) {
+    pub(crate) async fn wait(mut self) {
         let completion = async {
             let _ = self.completion.changed().await;
         };
@@ -134,7 +134,7 @@ impl InFlightLoads {
     /// #162). `None` means a load is already in flight (the caller should
     /// [`wait`](Self::wait)).
     pub fn admit_owned(self: &Arc<Self>, key: LoadKey) -> Option<InFlightGuard> {
-        self.admit_traced(key).ok()
+        self.admit_flight(key).ok()
     }
 
     /// Defer if either the registry or the key is busy.
@@ -144,7 +144,20 @@ impl InFlightLoads {
     }
 
     /// Snapshot the flight while deciding admission, so waiters cannot link a later load.
-    pub fn admit_traced(self: &Arc<Self>, key: LoadKey) -> Result<InFlightGuard, LoadFollower> {
+    pub fn admit_traced(
+        self: &Arc<Self>,
+        key: LoadKey,
+    ) -> (Option<InFlightGuard>, talon_telemetry::Flight) {
+        match self.admit_flight(key) {
+            Ok(guard) => (Some(guard), talon_telemetry::Flight::default()),
+            Err(follower) => (None, follower.trace),
+        }
+    }
+
+    pub(crate) fn admit_flight(
+        self: &Arc<Self>,
+        key: LoadKey,
+    ) -> Result<InFlightGuard, LoadFollower> {
         self.admit_in(&mut self.inner.lock().unwrap(), key)
     }
 
@@ -381,7 +394,7 @@ mod tests {
         let loads = Arc::new(InFlightLoads::new());
         let key = LoadKey::Whole(block(13));
         let a = loads.admit_owned(key.clone()).unwrap();
-        let follower = loads.admit_traced(key.clone()).err().unwrap();
+        let follower = loads.admit_flight(key.clone()).err().unwrap();
         drop(a);
         let b = loads.admit_owned(key.clone()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), follower.wait())
