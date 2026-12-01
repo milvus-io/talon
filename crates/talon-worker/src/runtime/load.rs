@@ -41,6 +41,14 @@ impl WorkerRuntime {
         &self,
         blocks: &[talon_transport::LoadBlockRequest],
     ) -> anyhow::Result<Vec<talon_transport::LoadBlockFailure>> {
+        let (failures, _) = self.batch_load_with_diagnostic(blocks).await?;
+        Ok(failures)
+    }
+
+    pub(crate) async fn batch_load_with_diagnostic(
+        &self,
+        blocks: &[talon_transport::LoadBlockRequest],
+    ) -> anyhow::Result<(Vec<talon_transport::LoadBlockFailure>, Option<String>)> {
         anyhow::ensure!(
             !blocks.is_empty() && blocks.len() <= talon_transport::codec::MAX_BATCH_LOAD_BLOCKS,
             "invalid batch load count"
@@ -49,14 +57,19 @@ impl WorkerRuntime {
             .load_slots
             .try_acquire()
             .map_err(|_| anyhow::anyhow!("worker load capacity exhausted; retry later"))?;
-        Ok(self
-            .load_assignments(blocks)
-            .await
+        let failures = self.load_assignments(blocks).await;
+        // This is the same assignment whose index appears in the control warning.
+        let diagnostic = failures
+            .values()
+            .next()
+            .and_then(crate::data_error::failure_diagnostic);
+        let failures = failures
             .into_iter()
             .map(|(index, error)| {
                 talon_transport::LoadBlockFailure::new(index as u32, error.to_string())
             })
-            .collect())
+            .collect();
+        Ok((failures, diagnostic))
     }
 
     async fn load_assignments(
@@ -471,7 +484,10 @@ mod tests {
                 // A deterministic backoff also lets tests prove permits remain
                 // held throughout Retry-After, with no real-time sleeping.
                 headers: if failed {
-                    vec![("Retry-After".into(), "1".into())]
+                    vec![
+                        ("Retry-After".into(), "1".into()),
+                        ("X-Amz-Request-Id".into(), "failed-load-0".into()),
+                    ]
                 } else {
                     vec![]
                 },
@@ -586,9 +602,15 @@ mod tests {
         // An ordinary file where the block directory belongs makes both page
         // writes fail after the HTTP response has already been received.
         std::fs::write(&dir, b"not a directory").unwrap();
-        let failures = runtime.batch_load(&assignments(0, 2)).await.unwrap();
+        let (failures, diagnostic) = runtime
+            .batch_load_with_diagnostic(&assignments(0, 2))
+            .await
+            .unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].index, 0);
+        assert!(diagnostic
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("I/O failure (")));
         assert_eq!(runtime.load_bytes.available_permits(), 16);
         assert_eq!(runtime.page_mutations.active_count(), 0);
         assert_eq!(runtime.inflight_loads(), 0);
@@ -746,9 +768,16 @@ mod tests {
             for (status, calls) in [(429, 4), (503, 4), (403, 1), (404, 1), (412, 1)] {
                 let origin = Origin::new(status, usize::MAX, 100);
                 let (_root, runtime) = setup_backend(paged.then_some(4), origin.backend());
-                let failures = runtime.batch_load(&assignments(0, 3)).await.unwrap();
+                let (failures, diagnostic) = runtime
+                    .batch_load_with_diagnostic(&assignments(0, 3))
+                    .await
+                    .unwrap();
                 assert_eq!(failures.len(), 1);
                 assert_eq!(failures[0].index, 0);
+                assert_eq!(
+                    diagnostic.unwrap(),
+                    format!("S3 GET -> HTTP {status} s3_error_code=SlowDown s3_request_id=failed-load-0")
+                );
                 assert_eq!(
                     *origin.attempts.lock().unwrap(),
                     [(0, calls), (8, 1), (16, 1)].into()

@@ -102,10 +102,11 @@ impl Mutations {
     ) -> tokio::sync::oneshot::Receiver<T> {
         self.active.fetch_add(1, Ordering::AcqRel);
         let guard = MutationGuard(self.clone());
-        let work = async move {
+        let request_id = talon_backend::http::worker_request_id();
+        let work = talon_backend::http::WORKER_REQUEST_ID.scope(request_id, async move {
             let _guard = guard;
             work.await
-        };
+        });
         if self.prefer_ring && talon_uring::on_ring() {
             talon_uring::spawn_local(work)
         } else {

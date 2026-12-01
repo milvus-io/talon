@@ -12,6 +12,29 @@ use bytes::Bytes;
 use futures::Stream;
 use std::path::Path;
 use std::pin::Pin;
+use talon_core::RequestId;
+
+tokio::task_local! {
+    /// The Worker frame ID, scoped to a request and its origin operations.
+    pub static WORKER_REQUEST_ID: Option<RequestId>;
+}
+
+/// Return the frame ID for an origin operation initiated by a Worker request.
+pub fn worker_request_id() -> Option<RequestId> {
+    WORKER_REQUEST_ID.try_with(|id| *id).ok().flatten()
+}
+
+/// Return a log-safe reason for a recognized origin transport failure.
+pub fn transport_failure_reason(error: &str) -> Option<&str> {
+    matches!(
+        error,
+        "origin DNS lookup failed"
+            | "origin TCP connect failed"
+            | "origin TLS handshake/certificate verification failed"
+            | "origin HTTP write failed"
+    )
+    .then_some(error)
+}
 
 /// An HTTP method (only the verbs the backends need).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +193,7 @@ impl HttpResponse {
 ///
 /// Any other status is the caller's responsibility (404/errors handled there);
 /// this is only invoked for 200/206.
+/// Errors describe the validation failure without embedding raw response headers.
 pub fn range_body(
     status: u16,
     body: bytes::Bytes,
@@ -251,7 +275,7 @@ struct ContentRange {
 /// Parse a `Content-Range` response header value. Accepts `bytes 0-99/1234` and
 /// `bytes 0-99/*`; rejects anything else.
 fn parse_content_range(value: &str) -> Result<ContentRange, String> {
-    let malformed = || format!("malformed Content-Range: {value:?}");
+    let malformed = || "malformed Content-Range".to_owned();
     let rest = value.trim().strip_prefix("bytes ").ok_or_else(malformed)?;
     let (range, total) = rest.split_once('/').ok_or_else(malformed)?;
     let (start, end) = range.split_once('-').ok_or_else(malformed)?;
@@ -409,7 +433,8 @@ mod tests {
     #[test]
     fn malformed_content_range_is_rejected() {
         let body = Bytes::from(vec![9u8; 100]);
-        assert!(range_body(206, body, 256, 100, Some("garbage")).is_err());
+        let error = range_body(206, body, 256, 100, Some("not-a-range?sig=private")).unwrap_err();
+        assert_eq!(error, "malformed Content-Range");
     }
 
     #[test]

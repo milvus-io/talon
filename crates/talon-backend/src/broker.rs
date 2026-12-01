@@ -565,7 +565,9 @@ impl<F: CredentialsFetch> BrokerCredentials<F> {
             }
             Err(error) => {
                 self.observer.refresh_failed();
-                tracing::warn!(source = self.fetcher.source(), %error,
+                tracing::warn!(
+                    req = crate::http::worker_request_id().map(tracing::field::display),
+                    source = self.fetcher.source(), %error,
                     "origin credential refresh failed; retaining last credentials");
                 // Keep the snapshot and its due time, even after expiry. The next
                 // request retries immediately; no background task or retry timer.
