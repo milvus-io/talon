@@ -43,11 +43,14 @@
 //!   returns.
 
 use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::lock::MutexExt;
-use tokio::net::TcpStream;
+use talon_core::dns_cache::DnsResolver;
+use tokio::{net::TcpStream, runtime::Handle};
 
 /// Default maximum idle connections kept per peer address.
 pub const DEFAULT_MAX_IDLE_PER_ADDR: usize = 8;
@@ -91,6 +94,7 @@ struct Idle {
 /// released or dropped.
 pub struct ConnectionPool {
     idle: Mutex<HashMap<String, Vec<Idle>>>,
+    dns: DnsResolver,
     deadlines: crate::deadline::Deadlines,
     max_idle_per_addr: usize,
     idle_ttl: Duration,
@@ -108,6 +112,7 @@ impl ConnectionPool {
     pub fn with_limits(max_idle_per_addr: usize, idle_ttl: Duration) -> Self {
         Self {
             idle: Mutex::new(HashMap::new()),
+            dns: DnsResolver::default(),
             deadlines: crate::deadline::Deadlines::default(),
             max_idle_per_addr: max_idle_per_addr.max(1),
             idle_ttl,
@@ -117,6 +122,7 @@ impl ConnectionPool {
     }
 
     /// Isolate one process incarnation while preserving the caller's limits.
+    /// Start with an empty DNS cache in case the same hostname now points to a new pod.
     pub(crate) fn isolated(&self) -> Self {
         Self::with_limits(self.max_idle_per_addr, self.idle_ttl)
             .with_timeouts(self.connect_timeout, self.request_timeout)
@@ -185,10 +191,33 @@ impl ConnectionPool {
 
     /// Dial a brand-new connection to `addr`, bypassing the idle pool.
     ///
-    /// Bounded by [`connect_timeout`](Self::connect_timeout): an unroutable or
-    /// black-holed address must not stall the caller past its own deadline.
+    /// DNS resolution and all TCP connection attempts share
+    /// [`connect_timeout`](Self::connect_timeout).
     pub async fn fresh(&self, addr: &str) -> std::io::Result<TcpStream> {
-        match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+        let result = tokio::time::timeout(self.connect_timeout, async {
+            if let Ok(address) = addr.parse::<SocketAddr>() {
+                return TcpStream::connect(address).await;
+            }
+
+            let (host, port) = addr.rsplit_once(':').ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address")
+            })?;
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port value"))?;
+            let mut addresses = self
+                .dns
+                .resolve_host(host, &Handle::current())
+                .await
+                .map_err(|error| io::Error::new(error.kind(), error))?;
+            for address in &mut addresses {
+                address.set_port(port);
+            }
+            TcpStream::connect(addresses.as_slice()).await
+        })
+        .await;
+
+        match result {
             Ok(result) => result,
             Err(_) => Err(timeout_error(
                 &format!("connect to {addr}"),
@@ -326,7 +355,8 @@ mod tests {
     async fn reuses_a_released_connection() {
         use std::sync::atomic::Ordering;
         let accepts = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let addr = echo_server(Arc::clone(&accepts)).await;
+        let addr: SocketAddr = echo_server(Arc::clone(&accepts)).await.parse().unwrap();
+        let addr = format!("localhost:{}", addr.port());
         let pool = ConnectionPool::new();
 
         // Two sequential request/response cycles that release the connection back.
