@@ -88,7 +88,13 @@ pub use revision::{MappingRevision, StoreRevision};
 pub use transaction::{Operation, Precondition, Transaction, TransactionOutcome};
 
 #[cfg(feature = "etcd")]
-pub use etcd::{EtcdMetadataConfig, EtcdMetadataStore, DEFAULT_METADATA_PREFIX};
+pub use etcd::{EtcdMetadataConfig, EtcdMetadataStore};
+
+/// Default keyspace prefix for TMS records.
+///
+/// ADR 0003 §7 keeps these records separate from the cluster-state `/talon`
+/// keyspace even when both stores share an etcd cluster.
+pub const DEFAULT_METADATA_PREFIX: &str = "/talon-metadata";
 
 use async_trait::async_trait;
 

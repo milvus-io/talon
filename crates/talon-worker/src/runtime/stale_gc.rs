@@ -1550,7 +1550,7 @@ pub(super) mod tests {
             id.object = ObjectId::new(Backend::S3, "bucket", format!("key-{n}"));
             fill(&r, &id, false).await;
         }
-        let mut gc = collector_with(TEST_POLICY.head_limit, 32);
+        let mut gc = collector_with(TEST_POLICY.head_limit + 1, 0);
         gc.tick_at(&r, cold_now()).await;
         assert_eq!(origin.calls.load(Ordering::Relaxed), TEST_POLICY.head_limit);
         assert_eq!(r.logical_resident_bytes(), 40 * 32);

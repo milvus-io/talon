@@ -25,12 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Validates this client's codec against the conformance vectors.
  *
- * <p>This is the test that makes a pure-JVM implementation defensible. The wire
- * protocol is implemented twice — here and in Rust — and the failure mode of
- * drift is subtle: a client that occasionally reads a stale version rather than
- * one that crashes. The vectors are generated from the Rust implementation, so
- * asserting against them turns "these agree today" into "a Rust change that
- * alters the wire fails a test".
+ * <p>Compares Java encodings with byte vectors generated from the Rust codec.
  *
  * <p>Deliberately dependency-free: a hand-rolled JSON reader and assertions
  * rather than JUnit and Jackson, so the client jar has no test-only transitive

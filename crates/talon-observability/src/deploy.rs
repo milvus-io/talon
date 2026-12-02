@@ -298,7 +298,6 @@ mod tests {
             dep["spec"]["volumeClaimTemplates"][0]["metadata"]["name"].as_str(),
             Some("cache")
         );
-        // Horizontally scalable.
         assert!(dep["spec"]["replicas"].as_u64().unwrap() >= 1);
         let spec = &dep["spec"]["template"]["spec"];
         assert!(spec["terminationGracePeriodSeconds"].as_u64().unwrap() >= 20);

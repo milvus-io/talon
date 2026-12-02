@@ -41,35 +41,12 @@ Use an origin identity limited to the advertised read and mutation operations
 on namespaces assigned to that gateway. Do not grant bucket or account
 administration permissions.
 
-### Planned trusted passthrough mode
+### Trusted passthrough mode
 
-Issue #510 tracks `TALON_GATEWAY_ORIGIN_AUTH=trusted-passthrough`. It is a
-planned sidecar mode, not a currently accepted configuration value. It will be
-restricted to a loopback `development` listener and initially accept S3
-presigned-query credentials and Azure service/account SAS.
-
-In that mode a resident cache read is intentionally not authorized again. Any
-process that can reach the listener can read matching resident data, so the
-listener must share the training job's network namespace and must not be
-published by a container port, Service, ingress, or host-network wildcard.
-Cache keys exclude credentials. Listings, mutations, cold metadata, and data
-misses go to the provider with the request-scoped capability; Talon service
-credentials are not substituted.
-
-The mode requires a cache-only worker probe and gateway-driven cache fill.
-Until those protocol changes land, setting no origin credentials does not
-produce passthrough: workers still read through using their configured backend
-identity. For S3, a cold GET uses the original GET at the origin because its
-presigned query cannot authorize a synthetic HEAD. Successful origin responses
-seed a bounded in-memory metadata index; restart loses that index and forces a
-new origin request. Capability revocation and mutable-object freshness are not
-enforced for already resident bytes.
-
-Clients must create the capability for the configured origin authority and
-canonical target. Replacing the network destination is valid only when the
-gateway can restore that authority without changing the signed method, path,
-query, signed headers, or body. `x-amz-security-token` without a matching
-SigV4 signature is not a bearer credential.
+The settings parser accepts `trusted-passthrough` only on a loopback
+development listener with gateway client authentication and authorization
+policy disabled. Both provider adapters reject this mode at startup in
+the current build. Use `service` to start either provider.
 
 ## Configuration
 
@@ -80,7 +57,7 @@ Common variables:
 | `TALON_GATEWAY_PROTOCOL` | `s3` | `s3` or `azure`. |
 | `TALON_GATEWAY_BIND` | `127.0.0.1:8080` | Listener; development mode rejects non-loopback addresses. |
 | `TALON_GATEWAY_MODE` | `development` | `development` or fail-closed `production`. |
-| `TALON_GATEWAY_ORIGIN_AUTH` | `service` | Planned: `service` or loopback-only `trusted-passthrough` (#510). |
+| `TALON_GATEWAY_ORIGIN_AUTH` | `service` | Origin credential mode. Both provider adapters currently require `service`. |
 | `TALON_COORDINATOR_ADDR` | required for `cache` and `cache-only` | Talon coordinator control address. Unused in `origin` mode. |
 | `TALON_GATEWAY_ROUTE` | `cache` | `cache`, `cache-only`, or direct `origin`. |
 | `TALON_GATEWAY_PATH_STYLE` | `false` | Accept `/bucket/key` or `/account/container/blob`. |
@@ -166,8 +143,8 @@ S3 variables:
 | `TALON_GATEWAY_S3_REGION` | `us-east-1` | Origin signing region, required incoming SigV4 scope region, `GetBucketLocation` answer, and the `x-amz-bucket-region` value stamped on `HeadBucket` responses. |
 | `TALON_GATEWAY_S3_ENDPOINT` | AWS regional endpoint | Optional `http[s]://host[:port]` for S3-compatible origins. |
 | `TALON_GATEWAY_S3_ORIGIN_PATH_STYLE` | `true` | Origin addressing for custom endpoints: `true` for MinIO/Ceph, `false` (virtual-host) for OSS and COS. |
-| `AWS_ACCESS_KEY_ID` | required | Scoped origin access key. |
-| `AWS_SECRET_ACCESS_KEY` | required | Scoped origin secret. |
+| `AWS_ACCESS_KEY_ID` | unset | Scoped static origin access key. Set together with the secret when using static credentials. |
+| `AWS_SECRET_ACCESS_KEY` | unset | Scoped static origin secret. Workload identity can supply credentials without a static key pair. |
 | `AWS_SESSION_TOKEN` | unset | Optional STS token. |
 | `TALON_GATEWAY_S3_CLIENT_IDENTITIES_PATH` | unset | JSON incoming identity file. Required for S3 production readiness. |
 | `TALON_GATEWAY_S3_MAX_CLOCK_SKEW_MS` | `900000` | Maximum header-signature clock skew and presigned grace. |
@@ -340,9 +317,11 @@ gateway never retries a consumed upload stream.
 Confirmed mutation success, plus `404` from Delete Blob, invalidates local
 placement state; staged blocks do not. A failed HTTP response does not
 invalidate it. Origin authentication or request preparation failures return
-`503`. If dispatch begins and the outcome cannot be confirmed, the gateway
-returns `x-talon-commit-state: indeterminate`. Check the authoritative blob
-before retrying.
+`503`. When the origin transport reports that a dispatched write could not be
+confirmed, the gateway returns `500` with `x-talon-commit-state: indeterminate`.
+If the gateway's own request deadline expires first, it returns `504` without
+that header. In either case, verify the write outcome against the authoritative
+origin before retrying.
 
 ## Docker
 
@@ -392,9 +371,9 @@ kubelet sync period (about one minute by default) plus
 | `/readyz` reports security reasons | Production security is incomplete. | Do not route traffic; install TLS, incoming identities, and authorization grants. |
 | S3 request returns `403` | Signature, expiry, identity, account, namespace, prefix, or operation was denied. | Check client time and non-secret policy identifiers; never log signatures or keys. |
 | `503` with `ServerBusy` or `ServiceUnavailable` | Origin unavailable, or cache fallback also unavailable. | Check origin reachability and scoped credentials; correlate `x-talon-request-id`. |
-| `504` / timeout error | Worker or request deadline elapsed. | Check worker saturation, placement freshness, and network latency. |
+| `504` / timeout error | Worker or request deadline elapsed. The gateway's own deadline returns `504` without the commit-state header. | Verify the outcome at the origin before retrying a write. For reads, check worker saturation, placement freshness, and network latency. |
 | `412` | Origin ETag changed or a client condition failed. | Re-resolve metadata; do not retry stale cached bytes. |
-| `500` with `x-talon-commit-state: indeterminate` | Mutation dispatch began and the outcome could not be confirmed. | Inspect the authoritative object before deciding whether to retry. |
+| `500` with `x-talon-commit-state: indeterminate` | A write could not be confirmed. For Azure, the origin transport could not confirm a dispatched write. For S3, this also covers cases such as `CreateMultipartUpload` receiving `200` from the origin without a usable `UploadId`. | For S3 multipart creation, list incomplete uploads for the key at the origin and abort any orphan before retrying. For other writes, inspect the authoritative object or blob before retrying. |
 | `404` | Origin-authoritative object absence. | Verify namespace and key; cache does not override this result. |
 | `416` | Unsatisfiable or multi-range request. | Send one valid byte range. |
 | Cache errors increase while reads succeed | Infrastructure fallback is active. | Repair coordinator/workers before origin load becomes sustained. |

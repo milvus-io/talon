@@ -1,6 +1,6 @@
 # Page TTI (Time To Idle)
 
-Worker 的 paged L2 缓存可以按最后访问时间回收。TTI（Time To Idle）表示连续未访问的时长，
+Worker 的 paged L2 和 Small Store 缓存可以按最后访问时间回收。TTI（Time To Idle）表示连续未访问的时长，
 成功访问会重新计时；不同于从写入时刻计算固定存活期的 TTL（Time To Live）。配置默认关闭；TTI 是本地缓存策略，
 不会删除源对象，不涉及 write-back staging、WAL 或跨 Worker 副本元数据。
 
@@ -12,35 +12,28 @@ page_tti_hours = 24
 page_access_checkpoint_interval_minutes = 1
 page_gc_interval_minutes = 10
 file_cleanup_interval_hours = 1
-# 以下批量限制仅用于水位淘汰，不限制 TTI GC 或 file_cleanup。
+# 以下批量限制用于水位淘汰和 Stale GC。
 page_gc_scan_batch_size = 65536
 page_gc_delete_batch_size = 1024
 page_gc_io_concurrency = 4
 ```
 
-24 小时仅为示例。环境变量为上述字段加 `TALON_WORKER_` 前缀并转为大写，
-例如 `TALON_WORKER_PAGE_TTI_HOURS=24`。环境变量覆盖 TOML；没有专用 CLI flag 或热更新。
-完整默认值见[配置参考](../reference/configuration.md)。
+24 小时仅为示例。对应环境变量为 `TALON_WORKER_PAGE_TTI_HOURS`。环境变量覆盖 TOML。
+通过 [watched Worker 配置](../reference/worker-dynamic-config.md) 可热更新 TTI。
+默认值见[配置参考](../reference/configuration.md#page_tti_hours)。
 
-#580 新增的 TOML 名 `page_ttl_ms` 和环境变量 `TALON_WORKER_PAGE_TTL_MS`
-现统一改为 `page_tti_hours` 和 `TALON_WORKER_PAGE_TTI_HOURS`，不保留旧名别名。
-如果已经使用 #580 的配置，升级时需同步改名并将毫秒值换算为小时；旧 TOML 字段会报未知字段错误，
-旧环境变量不再读取（未设置新名时沿用 TOML 或默认值 `0`）。过期语义和默认关闭行为不变。
+升级旧配置时同时更新 TOML 和环境变量。旧 TOML 名报未知字段错误，旧环境变量会被忽略。
 
-缓存维护时间配置统一使用分钟或小时，旧名不保留别名；TOML 字段和环境变量均需同步迁移。
-旧 TOML 字段会报未知字段错误，旧环境变量不再读取。
+| 旧配置名 | 当前配置名 |
+| --- | --- |
+| `page_ttl_ms`、`page_tti_ms` | `page_tti_hours` |
+| `page_access_checkpoint_interval_ms` | `page_access_checkpoint_interval_minutes` |
+| `page_gc_interval_ms` | `page_gc_interval_minutes` |
+| `file_cleanup_interval_ms` | `file_cleanup_interval_hours` |
+| `async_eviction_check_interval_secs` | `async_eviction_check_interval_minutes` |
 
-| 旧配置名 | 新配置名 | 新默认值 |
-| --- | --- | --- |
-| `page_tti_ms` | `page_tti_hours` | `0`（关闭） |
-| `page_access_checkpoint_interval_ms` | `page_access_checkpoint_interval_minutes` | `1` |
-| `page_gc_interval_ms` | `page_gc_interval_minutes` | `10` |
-| `file_cleanup_interval_ms` | `file_cleanup_interval_hours` | `1` |
-| `async_eviction_check_interval_secs` | `async_eviction_check_interval_minutes` | `1` |
-
-新配置只接受整数，迁移时需按目标单位重新选择数值，例如 `86400000` 毫秒改为 `24` 小时。
-GC 和文件清理改为每次完整扫描后分别等待 10 分钟、1 小时；不要直接沿用原先批次调度的数值。
-环境变量仍为 `TALON_WORKER_` 加新字段名的大写形式。请求超时、心跳和速率配置不受影响。
+新配置接受整数。例如，把 `86400000` 毫秒换算为 `24` 小时。TTI 和文件清理完成整轮扫描后再等待各自的间隔。
+环境变量使用 `TALON_WORKER_` 加当前字段名的大写形式。
 
 Rust 字段已改名为 `WorkerConfig::page_tti_hours`、`WorkerConfigPatch::page_tti_hours`
 和 `PageGcConfig::tti_ms`，调用方需同步更新。
@@ -48,10 +41,8 @@ Rust 字段已改名为 `WorkerConfig::page_tti_hours`、`WorkerConfigPatch::pag
 回收计数器的 `reason="ttl"` 改为 `reason="tti"`；自定义查询、面板和告警需同步更新。
 仓库内的告警规则已使用新名，混合版本部署期间自定义规则需兼顾两种名字。
 
-`page_tti_hours=0` 关闭 TTI 和访问时间 checkpoint，保留容量淘汰。命中时不取时间、
-不更新时间戳或 dirty 状态，仍保留读取/删除仲裁和容量策略的访问记录。
-开启 TTI 必须启用 paged L2，checkpoint 周期不能超过 TTI；其他周期、批量和并发配置必须为正数。
-`capacity_bytes=0` 只关闭容量淘汰，不关闭 TTI。
+`page_tti_hours=0` 关闭按闲置时间的淘汰。访问时间记录、checkpoint、容量淘汰和 Stale GC 继续运行。
+开启 TTI 需要 paged L2 或 Small Store，checkpoint 周期不得超过 TTI。
 
 ## 访问与回收语义
 
@@ -73,7 +64,7 @@ TTI GC 每轮完整扫描内存中的 page 元数据，并处理本轮所有回�
 I/O 并发和删除速率限制，并在删除前重新校验访问和读者状态。
 后台任务名为 `tti_gc`（原 `page_gc`）。除 TTI 过期回收外，它还重试容量/旧版本淘汰失败的 page 删除，并清理空目录，因此关闭 TTI 不会停掉整个任务。TTI 关闭后仅查询删除重试和空目录待办索引；健康状态不遍历 resident pages。现有 `page_gc_*` 配置和共享回收指标名称保持不变。
 
-首次启动即可扫描；一轮扫描及删除尝试完成后，再等待 `page_gc_interval_minutes`，默认 10 分钟。失败的删除留到下一轮重试。并发新加入或已越过游标位置的 page 可以留到下一轮。
+首次启动即可扫描；一轮扫描及删除尝试完成后，再等待 `page_gc_interval_minutes`。失败的删除留到下一轮重试。并发新加入或已越过游标位置的 page 可以留到下一轮。
 
 TTI 是异步回收条件，不是物理空间释放期限。扫描间隔、删除限速、失败重试及在途 FD
 都会影响空间释放延迟。容量淘汰可以在 TTI 到期前回收 page。

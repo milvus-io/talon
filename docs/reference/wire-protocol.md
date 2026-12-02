@@ -162,8 +162,7 @@ indices outside the corresponding request. An all-success reply has no entries.
 The worst-case reply fits within the control-frame limit without repeating paths.
 
 Each batch occupies one LOAD RPC admission permit. Single and batch LOADs share
-a worker-wide payload budget, `load_inflight_bytes` (default 1 GiB), rather than
-a fixed active-block limit. Paged LOADs schedule concurrent page-aligned ranges
+the [worker-wide payload budget](configuration.md#load_inflight_bytes). Paged LOADs schedule concurrent page-aligned ranges
 of up to 4 MiB (or one page if larger), shrinking the range to fit a smaller
 budget. Distinct pages in each range may commit concurrently. Whole-block LOADs
 reserve a full block. Reservations are held through retries and cache commits;
@@ -198,8 +197,8 @@ Existing non-LOAD messages retain their schema-6 encodings.
 
 LOAD uses the worker's configured origin HTTP retry policy. Transient failures
 (including S3 `429` and `503 SlowDown`) are retried within the block's concurrency
-permit, including backoff. Defaults are three retries, exponential backoff with
-full jitter (100 ms base, 5 s cap), and capped `Retry-After` hints in seconds.
+permit, including backoff with full jitter and capped `Retry-After` hints.
+See the [origin retry defaults](configuration.md#backend_max_retries).
 `403`, `404`, and `412` are not retried. A retry does not resend the batch or
 replay completed blocks; exhaustion is a block failure as described above.
 

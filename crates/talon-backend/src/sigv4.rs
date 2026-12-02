@@ -529,7 +529,6 @@ mod tests {
         };
         sign_request(&mut req, &creds, "us-east-1", "s3", &date);
 
-        // The caller header is preserved.
         assert_eq!(req.header("range"), Some("bytes=0-9"));
         // The SigV4 headers are present.
         assert_eq!(req.header("x-amz-date"), Some("20150830T123600Z"));

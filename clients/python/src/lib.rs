@@ -585,8 +585,7 @@ impl Client {
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        // Connections are pooled and closed when the client drops; nothing to
-        // do here, but the context-manager protocol is what Python users expect.
+        // The Python object owns the client and releases its connections on drop.
         false
     }
 }

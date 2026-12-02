@@ -750,7 +750,10 @@ mod tests {
             let gate = state.lock().await;
             let config = WorkerConfig {
                 async_eviction_enabled: true,
+                async_eviction_high_watermark: 0.9,
+                async_eviction_low_watermark: 0.8,
                 background_task_concurrency: 4,
+                stale_gc_enabled: false,
                 ownership_gc_enabled: false,
                 ..Default::default()
             };

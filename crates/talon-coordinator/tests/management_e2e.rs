@@ -211,7 +211,6 @@ async fn management_api_and_ui_serve_registered_cluster() {
     assert!(detail.body.contains("\"role\":\"worker\""));
     assert!(detail.body.contains("\"capacity_bytes\":1024"));
 
-    // A missing node is a clean 404.
     assert_eq!(http_get(admin, "/api/v1/nodes/absent", None).status, 404);
 
     // The OpenAPI contract is served.

@@ -71,8 +71,6 @@ impl DelayingHttpClient {
         Self {
             inner,
             config,
-            // Avoid a zero state (the LCG below still progresses, but a nonzero
-            // seed gives a more varied low-index sequence).
             rng_state: AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         }
     }

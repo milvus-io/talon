@@ -315,7 +315,6 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Fetch the range from the selected worker.
     let start = Instant::now();
     let bytes = fetch_range(&worker_addr, &object, args.offset, len, &namespace).await?;
     let elapsed = start.elapsed();

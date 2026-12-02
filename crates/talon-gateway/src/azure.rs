@@ -61,7 +61,7 @@ pub struct AzureAdapterConfig {
     pub block_size: u32,
     /// Maximum worker response chunk passed to one HTTP body frame.
     pub transfer_chunk_bytes: u32,
-    /// Route used until signed cache marks are implemented by #441.
+    /// Default route for ordinary object reads.
     pub default_route: GatewayRoute,
     /// Maximum active block-staging bindings tracked by one process.
     pub max_block_bindings: usize,

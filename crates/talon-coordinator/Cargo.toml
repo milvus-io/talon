@@ -15,8 +15,7 @@ default-run = "talon-coordinator"
 name = "talon-coordinator"
 path = "src/main.rs"
 
-# Documentation generator: renders the config reference from the ConfigVar
-# schemas. Build with --features etcd,kubernetes so backend keys are included.
+# Documentation generator: renders the complete ConfigVar reference.
 [[bin]]
 name = "talon-gen-config-docs"
 path = "src/bin/gen-config-docs.rs"

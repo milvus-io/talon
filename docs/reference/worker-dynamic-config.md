@@ -13,8 +13,8 @@ a ConfigMap does not prove that every Worker has applied it.
 
 The same TOML document supplies all ordinary startup settings and live tuning,
 using the existing `WorkerConfigPatch::from_toml` parser and field names.
-JSON configuration files are not supported. Backend credentials are rejected in
-this file and must come from Secrets. `node_id` and `advertise_addr` are rejected
+Backend credential fields are rejected in the shared TOML. Inject credentials
+through Secrets or configure workload identity. `node_id` and `advertise_addr` are rejected
 in the shared document, including empty strings. The deployment injects each Pod's
 IP through `TALON_WORKER_ADVERTISE_ADDR`; the stable Worker identity is read from
 its cache PVC's `worker_identity`. Explicit identity imports remain available

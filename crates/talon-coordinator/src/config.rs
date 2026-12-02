@@ -7,12 +7,18 @@ use talon_core::{
     ConfigVar, ControlTlsConfig, ControlTlsConfigPatch, ObjectNamespace, ObjectNamespacePolicy,
     Patch, MAX_STATUS_FIELD_BYTES,
 };
+use talon_metadata::DEFAULT_METADATA_PREFIX;
 
+use crate::state_store::state_defaults;
 #[cfg(feature = "kubernetes")]
 use crate::KubernetesConfig;
 use crate::{ClusterStateConfig, StateBackend};
 #[cfg(feature = "etcd")]
 use crate::{EtcdConfig, EtcdTlsConfig};
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:7000";
+const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:8000";
+const DEFAULT_CLUSTER_ID: &str = "default";
 
 fn merge_control_tls(
     higher: Option<ControlTlsConfigPatch>,
@@ -80,12 +86,12 @@ pub struct CoordinatorConfig {
 impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
-            listen: "127.0.0.1:7000".into(),
+            listen: DEFAULT_LISTEN.into(),
             control_listen: None,
-            admin_listen: "127.0.0.1:8000".into(),
-            admin_advertise: "127.0.0.1:8000".into(),
-            cluster_id: "default".into(),
-            node_id: "127.0.0.1:7000".into(),
+            admin_listen: DEFAULT_ADMIN_LISTEN.into(),
+            admin_advertise: DEFAULT_ADMIN_LISTEN.into(),
+            cluster_id: DEFAULT_CLUSTER_ID.into(),
+            node_id: DEFAULT_LISTEN.into(),
             control_tls: None,
             namespace_policy: None,
             state: ClusterStateConfig::default(),
@@ -125,7 +131,7 @@ pub struct MetadataConfig {
 
 #[cfg(feature = "etcd")]
 fn default_metadata_prefix() -> String {
-    talon_metadata::DEFAULT_METADATA_PREFIX.to_string()
+    DEFAULT_METADATA_PREFIX.to_string()
 }
 
 #[cfg(feature = "etcd")]
@@ -264,15 +270,24 @@ impl Patch for CoordinatorConfigPatch {
     }
 }
 
-/// Single source of truth for the coordinator's `TALON_COORDINATOR_*`
-/// environment variables. [`CoordinatorConfigPatch::from_env_with`] reads the
-/// names from this table, and the documentation generator renders it, so the
-/// configuration reference cannot drift from the parser.
-pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
+macro_rules! coordinator_env_schemas {
+    ($($setting:expr $(=> $feature:literal)?),* $(,)?) => {
+        /// Schema for the coordinator's `TALON_COORDINATOR_*` environment variables.
+        pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
+            $($(#[cfg(feature = $feature)])? $setting,)*
+        ];
+
+        /// Complete coordinator schema for generating the reference across all builds.
+        #[doc(hidden)]
+        pub const COORDINATOR_DOC_ENV_SCHEMA: &[ConfigVar] = &[$($setting,)*];
+    };
+}
+
+coordinator_env_schemas! {
     ConfigVar {
         env: "TALON_COORDINATOR_LISTEN",
         key: "listen",
-        default: Some("127.0.0.1:7000"),
+        default: Some(DEFAULT_LISTEN),
         cli: true,
         secret: false,
         help: "Control-plane bind address (workers/clients).",
@@ -288,7 +303,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_ADMIN_LISTEN",
         key: "admin_listen",
-        default: Some("127.0.0.1:8000"),
+        default: Some(DEFAULT_ADMIN_LISTEN),
         cli: true,
         secret: false,
         help: "Admin HTTP bind address: metrics, health, API, UI.",
@@ -304,7 +319,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_CLUSTER_ID",
         key: "cluster_id",
-        default: Some("default"),
+        default: Some(DEFAULT_CLUSTER_ID),
         cli: true,
         secret: false,
         help: "Logical cluster identity.",
@@ -360,7 +375,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_STATE_BACKEND",
         key: "state_backend",
-        default: Some("memory"),
+        default: Some(state_defaults::BACKEND_TEXT),
         cli: true,
         secret: false,
         help: "Shared-state backend: memory | etcd | kubernetes.",
@@ -368,7 +383,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_HA_ENABLED",
         key: "ha_enabled",
-        default: Some("false"),
+        default: Some(state_defaults::text::HA_ENABLED),
         cli: true,
         secret: false,
         help: "Enable active-active mode; rejects the memory backend.",
@@ -376,7 +391,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_REPLICAS",
         key: "coordinator_replicas",
-        default: Some("1"),
+        default: Some(state_defaults::text::COORDINATOR_REPLICAS),
         cli: true,
         secret: false,
         help: "Expected coordinator replica count.",
@@ -384,7 +399,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_HEARTBEAT_INTERVAL_MS",
         key: "heartbeat_interval_ms",
-        default: Some("5000"),
+        default: Some(state_defaults::text::HEARTBEAT_INTERVAL_MS),
         cli: true,
         secret: false,
         help: "Node heartbeat interval (ms).",
@@ -392,7 +407,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_UNHEALTHY_AFTER_MS",
         key: "unhealthy_after_ms",
-        default: Some("15000"),
+        default: Some(state_defaults::text::UNHEALTHY_AFTER_MS),
         cli: true,
         secret: false,
         help: "Silence before a node is unhealthy and last-good membership grace (ms); must exceed heartbeat.",
@@ -400,7 +415,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_LEASE_TTL_MS",
         key: "lease_ttl_ms",
-        default: Some("30000"),
+        default: Some(state_defaults::text::LEASE_TTL_MS),
         cli: true,
         secret: false,
         help: "Node lease TTL (ms); must exceed unhealthy_after.",
@@ -408,7 +423,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_REQUEST_TIMEOUT_MS",
         key: "request_timeout_ms",
-        default: Some("3000"),
+        default: Some(state_defaults::text::REQUEST_TIMEOUT_MS),
         cli: true,
         secret: false,
         help: "Deadline for one authoritative backend operation (ms).",
@@ -430,7 +445,6 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         help: "Reserved for X-Forwarded-For audit attribution; currently inert \
                because request audit logging is not implemented.",
     },
-    #[cfg(feature = "etcd")]
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_ENDPOINTS",
         key: "etcd.endpoints",
@@ -438,8 +452,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "Comma-separated etcd host:port endpoints.",
-    },
-    #[cfg(feature = "etcd")]
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_USERNAME",
         key: "etcd.username",
@@ -447,8 +460,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "etcd username (requires password).",
-    },
-    #[cfg(feature = "etcd")]
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_PASSWORD",
         key: "etcd.password",
@@ -456,8 +468,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: true,
         help: "etcd password; keep in a Secret, not the config file.",
-    },
-    #[cfg(feature = "etcd")]
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_CA_CERT_PATH",
         key: "etcd.tls.ca_cert_path",
@@ -465,8 +476,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "PEM CA certificate path; enables TLS.",
-    },
-    #[cfg(feature = "etcd")]
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_CLIENT_CERT_PATH",
         key: "etcd.tls.client_cert_path",
@@ -474,8 +484,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "PEM client certificate path; mutual TLS.",
-    },
-    #[cfg(feature = "etcd")]
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_ETCD_CLIENT_KEY_PATH",
         key: "etcd.tls.client_key_path",
@@ -483,7 +492,7 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "PEM client key path; mutual TLS.",
-    },
+    } => "etcd",
     ConfigVar {
         env: "TALON_COORDINATOR_METADATA_ENDPOINTS",
         key: "metadata.endpoints",
@@ -497,23 +506,22 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_COORDINATOR_METADATA_PREFIX",
         key: "metadata.prefix",
-        default: Some("/talon-metadata"),
+        default: Some(DEFAULT_METADATA_PREFIX),
         cli: false,
         secret: false,
         help: "Keyspace prefix for metadata-store records. Must stay disjoint from the \
                cluster-state prefix; the two stores have different durability \
                invariants (ADR 0003 §7).",
     },
-    #[cfg(feature = "kubernetes")]
     ConfigVar {
         env: "TALON_COORDINATOR_K8S_NAMESPACE",
         key: "kubernetes.namespace",
-        default: Some("talon"),
+        default: Some(state_defaults::KUBERNETES_NAMESPACE),
         cli: false,
         secret: false,
         help: "Namespace holding Talon Lease objects.",
-    },
-];
+    } => "kubernetes",
+}
 
 /// Env-var name constants, referenced by both the schema above and the parser
 /// below so the two can never disagree on a name.
@@ -884,6 +892,72 @@ impl CoordinatorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_schema_defaults_match_runtime_defaults() {
+        let config = CoordinatorConfig::default();
+        let state = config.state;
+        let settings = [
+            ("listen", config.listen),
+            ("admin_listen", config.admin_listen),
+            ("cluster_id", config.cluster_id),
+            ("state_backend", state.backend.to_string()),
+            ("ha_enabled", state.ha_enabled.to_string()),
+            (
+                "coordinator_replicas",
+                state.coordinator_replicas.to_string(),
+            ),
+            (
+                "heartbeat_interval_ms",
+                state.heartbeat_interval_ms.to_string(),
+            ),
+            ("unhealthy_after_ms", state.unhealthy_after_ms.to_string()),
+            ("lease_ttl_ms", state.lease_ttl_ms.to_string()),
+            ("request_timeout_ms", state.request_timeout_ms.to_string()),
+            ("metadata.prefix", DEFAULT_METADATA_PREFIX.to_string()),
+            #[cfg(feature = "kubernetes")]
+            (
+                "kubernetes.namespace",
+                KubernetesConfig::default().namespace,
+            ),
+        ];
+        #[cfg(feature = "etcd")]
+        assert_eq!(MetadataConfig::default().prefix, DEFAULT_METADATA_PREFIX);
+        for (key, default) in settings {
+            let setting = COORDINATOR_ENV_SCHEMA
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap();
+            assert_eq!(setting.default, Some(default.as_str()), "{key}");
+        }
+    }
+
+    #[test]
+    fn public_schema_preserves_feature_gated_rows() {
+        for (key, enabled) in [
+            ("etcd.endpoints", cfg!(feature = "etcd")),
+            ("etcd.username", cfg!(feature = "etcd")),
+            ("etcd.password", cfg!(feature = "etcd")),
+            ("etcd.tls.ca_cert_path", cfg!(feature = "etcd")),
+            ("etcd.tls.client_cert_path", cfg!(feature = "etcd")),
+            ("etcd.tls.client_key_path", cfg!(feature = "etcd")),
+            ("kubernetes.namespace", cfg!(feature = "kubernetes")),
+        ] {
+            assert_eq!(
+                COORDINATOR_ENV_SCHEMA
+                    .iter()
+                    .any(|setting| setting.key == key),
+                enabled,
+                "{key}"
+            );
+            assert!(
+                COORDINATOR_DOC_ENV_SCHEMA
+                    .iter()
+                    .any(|setting| setting.key == key),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn precedence_and_advertise_fallback_are_resolved() {

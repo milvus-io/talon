@@ -7,14 +7,6 @@
 //! --workspace` — including CI without `/dev/fuse` or libfuse — never needs the
 //! kernel bindings, while the mount binary opts in explicitly.
 //!
-//! This step ([#100]) is the **scaffold**: it wires the struct, its
-//! construction, and a `fuser::Filesystem` impl with the six read ops present
-//! but not yet dispatching (metadata callbacks land in #101, data in #102).
-//! Every method compiles and is ready to be filled in without touching the
-//! feature plumbing again.
-//!
-//! [#100]: https://github.com/milvus-io/talon/issues/100
-
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex};
@@ -113,8 +105,7 @@ fn request_groups(req: &fuser::Request<'_>) -> Vec<u32> {
 
 /// Convert a synthesized [`Attr`] into a `fuser::FileAttr`.
 ///
-/// Ownership is left to the mounting user via `uid`/`gid`. `blocks` is a
-/// 512-byte-unit count as POSIX expects.
+/// The inode supplies ownership. POSIX reports `blocks` in 512-byte units.
 pub(crate) fn to_file_attr(attr: Attr, _request_uid: u32, _request_gid: u32) -> fuser::FileAttr {
     let kind = match attr.kind {
         FileKind::Directory => fuser::FileType::Directory,
@@ -164,7 +155,7 @@ pub(crate) fn to_file_attr(attr: Attr, _request_uid: u32, _request_gid: u32) -> 
 /// (`FOPEN_KEEP_CACHE`), which currently relies on session immutability.
 pub const CANONICAL_MOUNT_VERSION: &str = "talon-mount-v1";
 
-/// A mountable Talon filesystem: the `fuser` adapter over the read path.
+/// Kernel FUSE adapter for Talon metadata and data operations.
 ///
 /// Holds the namespace tree ([`ReadOnlyFs`]) that answers metadata ops and the
 /// [`BlockReader`] that serves data ops. A Tokio [`Handle`](tokio::runtime::Handle)
@@ -1195,8 +1186,8 @@ impl fuser::Filesystem for TalonFuse {
     /// Set attributes. Size changes are written through as complete replacement
     /// objects before the visible inode and handle state is committed.
     ///
-    /// Other attribute sets are accepted as a no-op until the metadata model is
-    /// implemented, so `chmod`/`touch` do not fail unrelated write flows.
+    /// Read-write mounts also accept mode, ownership, and timestamp updates.
+    /// Read-only mounts return EROFS for attribute changes.
     #[allow(clippy::too_many_arguments)]
     fn setattr(
         &mut self,

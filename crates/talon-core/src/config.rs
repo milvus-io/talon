@@ -761,17 +761,17 @@ pub fn gcs_bearer_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-mod worker_defaults {
-    // Keep the typed Worker defaults and their public schema text in sync.
-    macro_rules! scalars {
-        ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
-            $(pub const $name: $ty = $value;)*
-            pub(super) mod text {
-                $(pub const $name: &str = stringify!($value);)*
-            }
-        };
-    }
+// Keep typed defaults and their public schema text in sync.
+macro_rules! scalar_defaults {
+    ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
+        $(pub const $name: $ty = $value;)*
+        pub(super) mod text {
+            $(pub const $name: &str = stringify!($value);)*
+        }
+    };
+}
 
+mod worker_defaults {
     pub const LISTEN: &str = "127.0.0.1:7001";
     pub const ADMIN_LISTEN: &str = "127.0.0.1:8001";
     pub const COORDINATOR: &str = "127.0.0.1:7000";
@@ -779,7 +779,7 @@ mod worker_defaults {
     pub const CACHE_DIRS: &str = "/var/cache/talon";
     pub const BACKEND: &str = "azure";
 
-    scalars! {
+    scalar_defaults! {
         HEARTBEAT_INTERVAL_MS: u64 = 5000,
         BLOCK_SIZE: u32 = 268435456,
         RESET_INCOMPATIBLE_CACHE: bool = true,
@@ -828,7 +828,7 @@ mod worker_defaults {
 
 pub(crate) use worker_defaults::BROKER_REQUEST_TIMEOUT_MS;
 pub use worker_defaults::{
-    BACKEND_MAX_RETRIES as DEFAULT_BACKEND_MAX_RETRIES,
+    BACKEND as DEFAULT_WORKER_BACKEND, BACKEND_MAX_RETRIES as DEFAULT_BACKEND_MAX_RETRIES,
     BACKEND_MIN_THROUGHPUT_BYTES as DEFAULT_BACKEND_MIN_THROUGHPUT_BYTES,
     BACKEND_RETRY_BASE_MS as DEFAULT_BACKEND_RETRY_BASE_MS,
     BACKEND_RETRY_MAX_DELAY_MS as DEFAULT_BACKEND_RETRY_MAX_DELAY_MS,
@@ -1438,7 +1438,7 @@ worker_environment! {
         secret: false,
         help: "L2 page size in bytes; 0 keeps whole-block L2, non-zero enables paged L2.",
     },
-    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: Some(worker_defaults::text::SMALL_OBJECT_THRESHOLD_BYTES), cli: false, secret: false, help: "Upper exclusive object size for packed storage; defaults to 1 MiB. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
+    SMALL_OBJECT_THRESHOLD_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES", key: "small_object_threshold_bytes", default: Some(worker_defaults::text::SMALL_OBJECT_THRESHOLD_BYTES), cli: false, secret: false, help: "Upper exclusive object size for packed storage. Zero disables the engine. Changing this value makes existing routing incompatible; reset_incompatible_cache controls whether startup clears it." },
     SMALL_OBJECT_SEGMENT_BYTES => ConfigVar { env: "TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES", key: "small_object_segment_bytes", default: Some(worker_defaults::text::SMALL_OBJECT_SEGMENT_BYTES), cli: false, secret: false, help: "Target packed segment size, including its index." },
     OWNERSHIP_GC_ENABLED => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_ENABLED", key: "ownership_gc_enabled", default: Some(worker_defaults::text::OWNERSHIP_GC_ENABLED), cli: false, secret: false, help: "Reclaim misplaced cache blocks on membership changes and hourly admission checks." },
     OWNERSHIP_GC_REPLICAS => ConfigVar { env: "TALON_WORKER_OWNERSHIP_GC_REPLICAS", key: "ownership_gc_replicas", default: Some(worker_defaults::text::OWNERSHIP_GC_REPLICAS), cli: false, secret: false, help: "Number of placement candidates to retain; must cover every reader replica count." },
@@ -1713,6 +1713,48 @@ worker_environment! {
         secret: true,
         help: "Credential exchange request for a legacy origin or explicit bucket. Use a table in ordinary TOML or JSON in the environment. For watched configuration, supply it through a Secret in the environment.",
     },
+}
+
+/// Environment-only settings read before Worker data-plane startup.
+pub mod worker_startup {
+    use super::ConfigVar;
+
+    pub const CONFIG: &str = "TALON_WORKER_CONFIG";
+    pub const FORCE_TOKIO_DATA_PLANE: &str = "TALON_WORKER_FORCE_TOKIO_DATA_PLANE";
+    pub const ORIGIN_IO: &str = "TALON_WORKER_ORIGIN_IO";
+    pub const ORIGIN_TLS: &str = "TALON_WORKER_ORIGIN_TLS";
+    pub const ORIGIN_TLS_MIN_VERSION: &str = "TALON_WORKER_ORIGIN_TLS_MIN_VERSION";
+    pub const ORIGIN_TLS_ENDPOINT_MIN_VERSIONS: &str =
+        "TALON_WORKER_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS";
+
+    pub const DEFAULT_ORIGIN_IO: &str = "uring";
+    pub const DEFAULT_ORIGIN_TLS: &str = "auto";
+    pub const DEFAULT_ORIGIN_TLS_MIN_VERSION: &str = "1.2";
+    pub const DEFAULT_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS: &str = "{}";
+
+    pub const SCHEMA: &[ConfigVar] = &[
+        setting(CONFIG, None, "Path to the shared startup and watched TOML file. Takes precedence over the legacy --config file selection."),
+        setting(FORCE_TOKIO_DATA_PLANE, Some("false"), "Pin the Tokio data plane with 1 or true. Requires origin I/O to use tokio."),
+        setting(ORIGIN_IO, Some(DEFAULT_ORIGIN_IO), "Origin transport: uring or tokio. The uring mode requires the native Monoio data plane."),
+        setting(ORIGIN_TLS, Some(DEFAULT_ORIGIN_TLS), "Origin TLS implementation: auto, rustls or ktls. The ktls mode requires uring."),
+        setting(ORIGIN_TLS_MIN_VERSION, Some(DEFAULT_ORIGIN_TLS_MIN_VERSION), "Minimum origin TLS version. A custom minimum requires uring."),
+        setting(ORIGIN_TLS_ENDPOINT_MIN_VERSIONS, Some(DEFAULT_ORIGIN_TLS_ENDPOINT_MIN_VERSIONS), "JSON map of per-endpoint TLS minimum versions. Endpoint overrides require uring."),
+    ];
+
+    const fn setting(
+        env: &'static str,
+        default: Option<&'static str>,
+        help: &'static str,
+    ) -> ConfigVar {
+        ConfigVar {
+            env,
+            key: "(env only)",
+            default,
+            cli: false,
+            secret: false,
+            help,
+        }
+    }
 }
 
 impl WorkerConfigPatch {
@@ -2655,15 +2697,26 @@ pub struct FuseConfig {
     pub readahead_blocks: u32,
 }
 
+mod fuse_defaults {
+    pub const MOUNTPOINT: &str = "/mnt/talon";
+    pub const COORDINATOR: &str = "127.0.0.1:7000";
+
+    scalar_defaults! {
+        BLOCK_SIZE: u32 = 268435456,
+        PLACEMENT_TTL_MS: u64 = 5000,
+        READAHEAD_BLOCKS: u32 = 4,
+    }
+}
+
 impl Default for FuseConfig {
     fn default() -> Self {
         Self {
-            mountpoint: PathBuf::from("/mnt/talon"),
-            coordinator: "127.0.0.1:7000".into(),
+            mountpoint: PathBuf::from(fuse_defaults::MOUNTPOINT),
+            coordinator: fuse_defaults::COORDINATOR.into(),
             namespace_prefix: String::new(),
-            block_size: 256 << 20,
-            placement_ttl_ms: 5_000,
-            readahead_blocks: 4,
+            block_size: fuse_defaults::BLOCK_SIZE,
+            placement_ttl_ms: fuse_defaults::PLACEMENT_TTL_MS,
+            readahead_blocks: fuse_defaults::READAHEAD_BLOCKS,
         }
     }
 }
@@ -2708,7 +2761,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_MOUNTPOINT",
         key: "mountpoint",
-        default: Some("/mnt/talon"),
+        default: Some(fuse_defaults::MOUNTPOINT),
         cli: true,
         secret: false,
         help: "Directory to mount the Talon filesystem at.",
@@ -2716,7 +2769,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_COORDINATOR",
         key: "coordinator",
-        default: Some("127.0.0.1:7000"),
+        default: Some(fuse_defaults::COORDINATOR),
         cli: true,
         secret: false,
         help: "Coordinator address for placement and membership.",
@@ -2732,7 +2785,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_BLOCK_SIZE",
         key: "block_size",
-        default: Some("268435456"),
+        default: Some(fuse_defaults::text::BLOCK_SIZE),
         cli: true,
         secret: false,
         help: "Logical block size (bytes); must match the cluster.",
@@ -2740,7 +2793,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_PLACEMENT_TTL_MS",
         key: "placement_ttl_ms",
-        default: Some("5000"),
+        default: Some(fuse_defaults::text::PLACEMENT_TTL_MS),
         cli: false,
         secret: false,
         help: "Placement-cache entry TTL (ms).",
@@ -2748,7 +2801,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_READAHEAD_BLOCKS",
         key: "readahead_blocks",
-        default: Some("4"),
+        default: Some(fuse_defaults::text::READAHEAD_BLOCKS),
         cli: false,
         secret: false,
         help: "Client-side readahead depth in blocks.",
@@ -2982,6 +3035,23 @@ mod tests {
             (key == worker_env::RESET_INCOMPATIBLE_CACHE).then(|| "invalid".to_owned())
         })
         .is_err());
+    }
+
+    #[test]
+    fn worker_environment_schema_covers_every_patch_lookup() {
+        use std::{cell::RefCell, collections::BTreeSet};
+        let parsed = RefCell::new(BTreeSet::new());
+        WorkerConfigPatch::from_env_with(|name| {
+            parsed.borrow_mut().insert(name.to_owned());
+            None
+        })
+        .unwrap();
+        let documented: BTreeSet<_> = WORKER_ENV_SCHEMA
+            .iter()
+            .filter(|setting| setting.key != "(env only)")
+            .map(|setting| setting.env.to_owned())
+            .collect();
+        assert_eq!(parsed.into_inner(), documented);
     }
 
     #[test]
@@ -4737,6 +4807,36 @@ token = "file-token"
         )
         .unwrap_err();
         assert!(error.to_string().contains("ca_cert_path"));
+    }
+
+    #[test]
+    fn fuse_public_schema_defaults_match_runtime_defaults() {
+        let config = FuseConfig::default();
+        let expected = [
+            (
+                "mountpoint",
+                Some(config.mountpoint.to_str().unwrap().to_owned()),
+            ),
+            ("coordinator", Some(config.coordinator)),
+            ("namespace_prefix", None),
+            ("block_size", Some(config.block_size.to_string())),
+            (
+                "placement_ttl_ms",
+                Some(config.placement_ttl_ms.to_string()),
+            ),
+            (
+                "readahead_blocks",
+                Some(config.readahead_blocks.to_string()),
+            ),
+        ];
+        assert!(config.namespace_prefix.is_empty());
+        for (key, default) in expected {
+            let setting = FUSE_ENV_SCHEMA
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap();
+            assert_eq!(setting.default, default.as_deref(), "{key}");
+        }
     }
 
     #[test]

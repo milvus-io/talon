@@ -1,5 +1,9 @@
 //! Native cache I/O and task ownership on the caller's existing Monoio ring.
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 mod aligned;
 pub use aligned::{AlignedBuf, Download, Payload};
@@ -89,23 +93,16 @@ async fn atomic_write_inner(
     direct: bool,
     measure_allocation: bool,
 ) -> io::Result<Option<u64>> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    atomic_write_with_candidates(path, bytes, direct, measure_allocation, |name| {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut name = name.to_os_string();
-        name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
-        path.with_file_name(name)
-    })
-    .await
+    atomic_write_with_sequence(path, bytes, direct, measure_allocation, &SEQUENCE).await
 }
 
-async fn atomic_write_with_candidates(
+async fn atomic_write_with_sequence(
     path: &Path,
     bytes: bytes::Bytes,
     direct: bool,
     measure_allocation: bool,
-    mut candidate: impl FnMut(&std::ffi::OsStr) -> std::path::PathBuf,
+    sequence: &AtomicU64,
 ) -> io::Result<Option<u64>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let parent = path
@@ -116,7 +113,10 @@ async fn atomic_write_with_candidates(
         .file_name()
         .ok_or_else(|| io::Error::other("cache file has no name"))?;
     let (staged, file) = loop {
-        let staged = candidate(name);
+        let next = sequence.fetch_add(1, Ordering::Relaxed);
+        let mut staged_name = name.to_os_string();
+        staged_name.push(format!(".tmp.{}.{next}", std::process::id()));
+        let staged = path.with_file_name(staged_name);
         match monoio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -201,23 +201,32 @@ mod tests {
     fn staging_collision_preserves_existing_file() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("block");
-        let occupied = root.path().join("occupied");
-        let available = root.path().join("available");
+        let pid = std::process::id();
+        let occupied = root.path().join(format!("block.tmp.{pid}.0"));
+        let available = root.path().join(format!("block.tmp.{pid}.1"));
+        let sequence = AtomicU64::new(0);
         std::fs::write(&occupied, b"owned by another writer").unwrap();
-        let mut candidates = [occupied.clone(), available.clone()].into_iter();
         monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
             .build()
             .unwrap()
-            .block_on(atomic_write_with_candidates(
-                &path,
-                bytes::Bytes::from_static(b"complete"),
-                false,
-                false,
-                |_| candidates.next().expect("unexpected staging candidate"),
-            ))
-            .unwrap();
+            .block_on(async {
+                monoio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    atomic_write_with_sequence(
+                        &path,
+                        bytes::Bytes::from_static(b"complete"),
+                        false,
+                        false,
+                        &sequence,
+                    ),
+                )
+                .await
+                .expect("staging collision must advance to the next candidate")
+                .unwrap();
+            });
 
-        assert!(candidates.next().is_none());
+        assert_eq!(sequence.load(Ordering::Relaxed), 2);
         assert_eq!(std::fs::read(path).unwrap(), b"complete");
         assert_eq!(std::fs::read(occupied).unwrap(), b"owned by another writer");
         assert!(!available.exists());

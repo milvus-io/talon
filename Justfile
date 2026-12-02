@@ -39,12 +39,12 @@ package-c OUTPUT="target/talon-c-sdk": prepare
 
 # Regenerate the configuration reference from the ConfigVar schemas.
 gen-config-docs: prepare
-    cargo run -q -p talon-coordinator --features etcd,kubernetes \
+    cargo run -q -p talon-coordinator \
       --bin talon-gen-config-docs -- docs/reference/configuration.md
 
 # Fail if the committed configuration reference is stale vs. the schemas.
 check-config-docs: prepare
-    cargo run -q -p talon-coordinator --features etcd,kubernetes \
+    cargo run -q -p talon-coordinator \
       --bin talon-gen-config-docs > /tmp/talon-config-ref.md
     diff -u docs/reference/configuration.md /tmp/talon-config-ref.md
 

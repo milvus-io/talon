@@ -49,23 +49,20 @@ Deployment and ephemeral claims. Follow the [rolling-upgrade runbook](../../../d
 before upgrading an existing release.
 Use `worker.rollingUpdate.partition` to advance one canary ordinal at a time.
 
-## Key values
+## Configuration defaults
 
-| Key | Default | Purpose |
-|-----|---------|---------|
-| `coordinator.backend` | `kubernetes` | State backend: `memory`/`kubernetes`/`etcd` |
-| `coordinator.replicas` | `3` | Coordinator replicas (forced to 1 for `memory`) |
-| `worker.enabled` | `true` | Deploy cache workers |
-| `worker.replicas` | `3` | Worker replicas |
-| `worker.topologySpreadWhenUnsatisfiable` | `ScheduleAnyway` | Worker hostname spread policy |
-| `worker.blockSizeBytes` | `268435456` | Cache block size in bytes |
-| `worker.capacityBytes` | `8589934592` | Per-worker cache capacity |
-| `worker.l1CapacityBytes` | `0` | L1 DRAM capacity; zero disables L1 |
-| `worker.l1PageSizeBytes` | `262144` | Fixed L1 DRAM page size |
-| `image.registry` / `image.tag` | `ghcr.io/milvus-io` / chart appVersion | Image source |
-| `serviceMonitor.enabled` | `false` | Prometheus Operator ServiceMonitor |
+[Chart values](values.yaml) define the deployment preset. The
+[binary configuration reference](../../../docs/reference/configuration.md)
+describes the defaults used outside that preset.
 
-See `values.yaml` for the full list.
+- Set both `coordinator.backend=memory` and `coordinator.replicas=1` for a
+  single-replica development deployment. Changing the backend alone retains
+  the preset replica count and the chart rejects the combination.
+- Use `worker.capacityBytes` and `worker.blockSizeBytes` to size cache
+  storage. Keep payload geometry aligned with clients.
+- Set `image.registry` and `image.tag` to select the image. The chart uses
+  its appVersion when the tag is omitted.
+- Set `serviceMonitor.enabled=true` when using Prometheus Operator.
 
 ## Validation
 

@@ -20,13 +20,19 @@ pub enum StateBackend {
     Kubernetes,
 }
 
-impl fmt::Display for StateBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl StateBackend {
+    const fn as_str(self) -> &'static str {
+        match self {
             Self::Memory => "memory",
             Self::Etcd => "etcd",
             Self::Kubernetes => "kubernetes",
-        })
+        }
+    }
+}
+
+impl fmt::Display for StateBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -64,16 +70,43 @@ pub struct ClusterStateConfig {
     pub request_timeout_ms: u64,
 }
 
+pub(crate) mod state_defaults {
+    use super::StateBackend;
+
+    pub const BACKEND: StateBackend = StateBackend::Memory;
+    pub const BACKEND_TEXT: &str = BACKEND.as_str();
+    pub const KUBERNETES_NAMESPACE: &str = "talon";
+
+    // Declare each scalar once for runtime configuration and schema output.
+    macro_rules! scalar_defaults {
+        ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
+            $(pub const $name: $ty = $value;)*
+            pub mod text {
+                $(pub const $name: &str = stringify!($value);)*
+            }
+        };
+    }
+
+    scalar_defaults! {
+        HA_ENABLED: bool = false,
+        COORDINATOR_REPLICAS: u16 = 1,
+        HEARTBEAT_INTERVAL_MS: u64 = 5000,
+        UNHEALTHY_AFTER_MS: u64 = 15000,
+        LEASE_TTL_MS: u64 = 30000,
+        REQUEST_TIMEOUT_MS: u64 = 3000,
+    }
+}
+
 impl Default for ClusterStateConfig {
     fn default() -> Self {
         Self {
-            backend: StateBackend::Memory,
-            ha_enabled: false,
-            coordinator_replicas: 1,
-            heartbeat_interval_ms: 5_000,
-            unhealthy_after_ms: 15_000,
-            lease_ttl_ms: 30_000,
-            request_timeout_ms: 3_000,
+            backend: state_defaults::BACKEND,
+            ha_enabled: state_defaults::HA_ENABLED,
+            coordinator_replicas: state_defaults::COORDINATOR_REPLICAS,
+            heartbeat_interval_ms: state_defaults::HEARTBEAT_INTERVAL_MS,
+            unhealthy_after_ms: state_defaults::UNHEALTHY_AFTER_MS,
+            lease_ttl_ms: state_defaults::LEASE_TTL_MS,
+            request_timeout_ms: state_defaults::REQUEST_TIMEOUT_MS,
         }
     }
 }

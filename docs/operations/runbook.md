@@ -103,12 +103,10 @@ flag** > **environment variable** > **config file (TOML)** > **default**.
 Backend-specific blocks (`[etcd]`, `[kubernetes]`) come from the TOML file or
 environment variables, not from CLI flags.
 
-The complete, authoritative list of every key, environment variable, default,
-and description — for the coordinator, worker, and FUSE client — is
-**generated from the code** and lives in the
-[configuration reference](../reference/configuration.md). It cannot drift from
-the parser. The operational notes below cover validation rules and backend
-setup that the table does not.
+The generated [configuration reference](../reference/configuration.md) lists
+Coordinator, Worker, and FUSE environment settings, startup switches, and binary
+defaults. See the [Gateway guide](object-store-gateway.md) for its settings and
+[Chart values](../../deploy/helm/talon/values.yaml) for Helm deployment defaults.
 
 **Validation** requires `heartbeat_interval < unhealthy_after < lease_ttl` and a
 non-zero request timeout; the memory backend is rejected under HA. Secrets
@@ -156,9 +154,9 @@ Secret; see §1.
 ### Derived deadlines
 
 - **Worker/coordinator removal**: a crashed node's record disappears at most
-  `lease_ttl` (default 30s) after its last accepted heartbeat.
-- **Unhealthy marking**: a node shows `unhealthy` after `unhealthy_after`
-  (default 15s) of silence, before removal.
+  `lease_ttl_ms` after its last accepted heartbeat.
+- **Unhealthy marking**: a node shows `unhealthy` after `unhealthy_after_ms`
+  of silence, before removal.
 - **Worker control failure grace**: after a detected control failure, readiness
   can survive until three heartbeat intervals after the last accepted status
   heartbeat (capped at 15s). Registration and retries do not renew this bound;
@@ -317,12 +315,11 @@ takes more than 10% of the configured TTI for >2m.
 
 1. Compare `talon_worker_page_gc_scan_seconds` with page count, invocation latency,
    disk latency, and deletion errors.
-2. Page GC completes a full pass per invocation. Review `page_gc_io_concurrency`,
+2. Page GC completes each pass across bounded scheduler slices. Review `page_gc_io_concurrency`,
    `background_io_concurrency`, and `background_delete_max_per_sec` against
    foreground request latency and available I/O capacity. `page_gc_interval_minutes`
-   controls the delay after a pass (default 10 minutes), not its scan work limit.
-   File cleanup also completes full passes and uses the independent
-   `file_cleanup_interval_hours` (default one hour).
+   controls the delay between complete passes. File cleanup completes its own
+   passes and uses the independent `file_cleanup_interval_hours`.
 3. Confirm subsequent scans complete faster. TTI determines eviction eligibility;
    it does not promise physical space release at a fixed deadline.
 
