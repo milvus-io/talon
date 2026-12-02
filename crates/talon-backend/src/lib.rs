@@ -16,6 +16,7 @@ pub mod azure_sharedkey;
 pub mod broker;
 pub mod credentials;
 pub mod delay;
+mod dns;
 pub mod endpoint;
 pub mod gcs;
 pub mod http;
