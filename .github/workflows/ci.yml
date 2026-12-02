@@ -22,9 +22,71 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
+  # Detect which areas a PR touches so the compile-heavy jobs below can be
+  # skipped when they have nothing to check. The `changes` job itself is cheap
+  # (a shallow checkout plus `git diff`), and every dependent job short-circuits
+  # to `true` on a push to main, so the full matrix always runs on merge.
+  changes:
+    name: changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      docs: ${{ steps.filter.outputs.docs }}
+      ui: ${{ steps.filter.outputs.ui }}
+      python: ${{ steps.filter.outputs.python }}
+      java: ${{ steps.filter.outputs.java }}
+      protocol: ${{ steps.filter.outputs.protocol }}
+      backend: ${{ steps.filter.outputs.backend }}
+      deploy: ${{ steps.filter.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          # PR: diff against the base branch tip. Push to main: diff against the
+          # commit that preceded it.
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - 'scripts/**'
+              - 'patches/**'
+              - 'clients/rust/**'
+              - '.github/workflows/ci.yml'
+            docs:
+              - 'docs/**'
+              - 'README.md'
+              - 'DESIGN.md'
+              - 'BENCHMARKS.md'
+              - 'CONTRIBUTING.md'
+              - 'typos.toml'
+              - 'lychee.toml'
+            ui:
+              - 'crates/talon-coordinator/ui/**'
+            python:
+              - 'clients/python/**'
+              - 'crates/talon-python/**'
+            java:
+              - 'clients/java/**'
+            protocol:
+              - 'crates/talon-transport/**'
+              - 'crates/talon-worker/**'
+            backend:
+              - 'crates/talon-backend/**'
+              - 'crates/talon-gateway/**'
+            deploy:
+              - 'deploy/**'
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
       - name: Prepare patched Monoio
@@ -39,6 +101,8 @@ jobs:
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
       - name: Prepare patched Monoio
@@ -54,6 +118,8 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
       - name: Prepare patched Monoio
@@ -77,6 +143,8 @@ jobs:
   fleet-ui:
     name: fleet UI behavior
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.ui == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -87,6 +155,8 @@ jobs:
   fuse-mount:
     name: fuse mount e2e
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     # The read-path unit/integration tests never touch the kernel (they use mock
     # TCP servers). This job mounts a real TalonFuse on /dev/fuse and reads a
     # file back through the kernel, asserting byte-exactness end to end — the one
@@ -165,47 +235,41 @@ jobs:
           -- --ignored --nocapture
 
   docs:
-    name: doc
+    name: docs build, drift and quality
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare patched Monoio
-        run: python3 scripts/prepare_monoio.py
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
-      - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features
-
-  docs-book:
-    name: mdbook build
-    runs-on: ubuntu-latest
-    # Ensures the mdBook documentation site always builds. Deployment to GitHub
-    # Pages happens separately (docs.yml) only on merge to main.
+    needs: changes
+    # Runs when the book/reference sources change, or when Rust code changes:
+    # `cargo doc` and the generated configuration/REST references both derive
+    # from the code.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.docs == 'true' || needs.changes.outputs.rust == 'true'
     env:
       MDBOOK_VERSION: "0.4.52"
     steps:
       - uses: actions/checkout@v4
       - name: Prepare patched Monoio
         run: python3 scripts/prepare_monoio.py
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@v2
+      - name: Spell check
+        uses: crate-ci/typos@master
+      - name: Link check
+        # Offline: validate internal / relative links only. External URLs are
+        # not fetched, so a slow or rate-limited third-party site (e.g. a
+        # timeout to etcd.io) can never turn the gate red on a false negative.
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --offline --no-progress
+            README.md DESIGN.md CONTRIBUTING.md BENCHMARKS.md
+            'docs/**/*.md' '.github/**/*.md'
+          fail: true
+      - name: Build docs
+        run: cargo doc --workspace --no-deps --all-features
       - name: Install mdBook
         run: cargo install mdbook --version ${MDBOOK_VERSION} --locked
       - name: Build the book
         run: mdbook build docs/book
-
-  config-docs:
-    name: reference docs drift
-    runs-on: ubuntu-latest
-    # The configuration and REST API references are generated from the code /
-    # OpenAPI spec. Fail if a committed copy is stale so docs cannot drift.
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare patched Monoio
-        run: python3 scripts/prepare_monoio.py
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
       - name: Configuration reference drift (default features)
         run: |
           cargo run -q -p talon-coordinator --bin talon-gen-config-docs > /tmp/config-ref.md
@@ -229,31 +293,11 @@ jobs:
             exit 1
           fi
 
-  docs-quality:
-    name: docs quality
-    runs-on: ubuntu-latest
-    # Documentation hygiene: spelling (typos) and links (lychee). Config lives
-    # in typos.toml and lychee.toml; run the same checks locally via
-    # `just spell` and `just linkcheck`.
-    steps:
-      - uses: actions/checkout@v4
-      - name: Spell check
-        uses: crate-ci/typos@master
-      - name: Link check
-        # Offline: validate internal / relative links only. External URLs are
-        # not fetched, so a slow or rate-limited third-party site (e.g. a
-        # timeout to etcd.io) can never turn the gate red on a false negative.
-        uses: lycheeverse/lychee-action@v2
-        with:
-          args: >-
-            --offline --no-progress
-            README.md DESIGN.md CONTRIBUTING.md BENCHMARKS.md
-            'docs/**/*.md' '.github/**/*.md'
-          fail: true
-
   etcd-contract:
     name: etcd backend contract
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     # Exercises the production etcd ClusterStateStore backend against a real
     # ephemeral etcd, as required by the state-store contract. etcd is launched
     # explicitly rather than as a service container because that image's
@@ -303,11 +347,12 @@ jobs:
   docker-build:
     name: docker image build
     runs-on: ubuntu-latest
+    needs: changes
     # Smoke-build every container image on PRs (no push) so a broken Dockerfile
     # fails CI. A merge to main runs the real, publishing build in
     # release-images.yml instead — running both would double the most expensive
     # job in the repo for no extra signal, so this job is PR-only.
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.deploy == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -356,6 +401,8 @@ jobs:
   helm:
     name: helm chart
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.deploy == 'true'
     # Lint and render the Talon chart across every state backend so a broken
     # template or invalid values fails CI. No cluster is required — helm renders
     # locally and we structurally validate the output.
@@ -418,6 +465,8 @@ jobs:
   s3-e2e:
     name: s3 backend and gateway e2e (localstack)
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.backend == 'true'
     # Exercises the real S3Backend (SigV4 signing + path-style endpoint) against
     # LocalStack, reading bytes an object actually contains. The test skips when
     # TALON_S3_TEST_ENDPOINT is unset; this job sets it after seeding the bucket.
@@ -469,6 +518,8 @@ jobs:
   gcs-e2e:
     name: gcs backend e2e (fake-gcs)
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.backend == 'true'
     # Exercises the real GcsBackend (bearer auth + endpoint override) against
     # fake-gcs-server, reading bytes an object actually contains. The test skips
     # when TALON_GCS_TEST_ENDPOINT is unset; this job sets it after seeding.
@@ -509,6 +560,8 @@ jobs:
   azure-e2e:
     name: azure backend and gateway e2e (azurite)
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.backend == 'true'
     # Exercises the real AzureBackend (Shared Key signing + path-style endpoint)
     # against Azurite, reading bytes an object actually contains. The test skips
     # when TALON_AZURE_TEST_ENDPOINT is unset; this job sets it after seeding.
@@ -557,6 +610,10 @@ jobs:
   python-client:
     name: python client
     runs-on: ubuntu-latest
+    needs: changes
+    # Also runs when the wire protocol or the worker binary (which the live
+    # cluster test drives) changes.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.python == 'true' || needs.changes.outputs.protocol == 'true'
     # Builds the wheel and drives it against a real coordinator, worker, and
     # blob origin. Mocks would only assert that the mocks behave as written; the
     # value of the binding is that it exercises the real protocol path.
@@ -592,6 +649,9 @@ jobs:
   java-client:
     name: java client
     runs-on: ubuntu-latest
+    needs: changes
+    # Also runs when the wire protocol or the worker binary changes.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.java == 'true' || needs.changes.outputs.protocol == 'true'
     # Two suites: conformance vectors, which guard the hand-written codec
     # against drift from the Rust implementation, and an end-to-end read against
     # a live cluster. The first is what makes a second protocol implementation
@@ -617,6 +677,8 @@ jobs:
   bench:
     name: bench (informational)
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     # Never blocks a merge: shared runners are too noisy for absolute-time
     # gating. This posts the baseline diff for visibility only.
     continue-on-error: true
@@ -636,6 +698,8 @@ jobs:
   coverage:
     name: coverage (informational)
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     # Informational. The workspace sits around 81% line coverage; the value of
     # this job is making the *per-file* numbers visible so gaps get noticed
     # (a new module landing at 0%, a rewrite dropping a file to half), not
@@ -667,6 +731,8 @@ jobs:
   audit:
     name: dependency advisories
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     # Blocking, unlike coverage: this has a crisp pass/fail. A crate in the tree
     # either carries an unacknowledged RUSTSEC advisory or it does not. Known
     # ones are acknowledged with a written justification in deny.toml.
@@ -685,6 +751,8 @@ jobs:
   rolling-upgrade:
     name: retained membership process acceptance
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
