@@ -350,8 +350,8 @@ the log reactor. The first mutation of a shared segment map may copy that map,
 so snapshotting still has CPU/memory cost. Small Store opens defer checkpoints
 until the recovered catalog has been activated and payloads reconciled. On
 shutdown the worker stops metadata snapshots, then attempts to durably seal
-every active data stream before the final access and catalog checkpoints.
-The resulting WAL remains replayable when the metadata snapshot was cancelled.
+every active data stream before the final advisory access flush. At the next
+open, the Catalog loads its latest published snapshot and replays the durable WAL.
 
 Publication writes and syncs the snapshot, syncs the metadata directory, atomically
 replaces `metadata/CURRENT` with the new snapshot and tail set, and syncs its

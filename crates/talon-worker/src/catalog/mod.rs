@@ -27,7 +27,7 @@ pub(crate) const DIRECTORY: &str = ".paged-catalog";
 const TRANSACTIONS: usize = 1024;
 
 /// A block's shard and first durable Begin sequence, local to one catalog.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct DiskId(NonZeroU64);
 
@@ -42,6 +42,16 @@ impl DiskId {
         Ok(Self(
             NonZeroU64::new((u64::from(shard) << 56) | sequence).unwrap(),
         ))
+    }
+
+    pub(crate) fn from_raw(raw: u64) -> Option<Self> {
+        NonZeroU64::new(raw)
+            .filter(|id| id.get() & Self::SEQUENCE_MASK != 0)
+            .map(Self)
+    }
+
+    pub(crate) fn raw(self) -> u64 {
+        self.0.get()
     }
 
     fn sequence(self) -> u64 {
@@ -92,7 +102,19 @@ impl Catalog {
         Self::with_service(&service, service.root(), transaction_budget(), None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_service(
+        service: &Arc<JournalService>,
+        root: &Path,
+        admission: Arc<tokio::sync::Semaphore>,
+        maintenance: Option<Arc<dyn talon_journal::Maintenance>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let catalog = Self::open_deferred(service, root, admission, maintenance)?;
+        catalog.start_checkpoints();
+        Ok(catalog)
+    }
+
+    pub(crate) fn open_deferred(
         service: &Arc<JournalService>,
         root: &Path,
         admission: Arc<tokio::sync::Semaphore>,
@@ -105,7 +127,10 @@ impl Catalog {
         let journal = service.open_stream_with_maintenance(
             relative,
             state,
-            StreamOptions::default(),
+            StreamOptions {
+                defer_checkpoints: true,
+                ..StreamOptions::default()
+            },
             maintenance,
         )?;
         let catalog = Arc::new(Self {
@@ -246,6 +271,15 @@ impl Catalog {
         Ok(())
     }
 
+    pub(crate) fn start_checkpoints(&self) {
+        self.journal.start_checkpoints();
+    }
+
+    pub(crate) fn stop_checkpoints(&self) {
+        self.journal.stop_checkpoints();
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint(&self) -> anyhow::Result<()> {
         Ok(self.journal.checkpoint().await?)
     }

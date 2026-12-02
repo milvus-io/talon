@@ -372,24 +372,61 @@ fn with_catalog_pages<T>(
         .then(|| f(key, PageSet::Catalog(geometry, entries.inline_age(slot))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointLock {
+    Wait,
+    Try,
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckpointContended;
+
+impl std::fmt::Display for CheckpointContended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("access checkpoint lock contended")
+    }
+}
+
+impl std::error::Error for CheckpointContended {}
+
+impl CheckpointLock {
+    pub fn lock<T>(
+        self,
+        wait: impl FnOnce() -> std::sync::LockResult<T>,
+        try_lock: impl FnOnce() -> std::sync::TryLockResult<T>,
+    ) -> Result<T, CheckpointContended> {
+        match self {
+            Self::Wait => Ok(wait().unwrap()),
+            Self::Try => crate::runtime::uncontended(try_lock()).ok_or(CheckpointContended),
+        }
+    }
+}
+
 fn with_legacy_pages<T>(
     entry: &DirectoryEntry,
     exclusive: bool,
+    lock: CheckpointLock,
     f: impl FnOnce(PageSet<'_>) -> T,
-) -> Option<T> {
-    let block = entry.resident.as_ref()?.block.read().unwrap();
-    let block = block.as_ref()?;
+) -> Result<Option<T>, CheckpointContended> {
+    let Some(entry) = &entry.resident else {
+        return Ok(None);
+    };
+    let block = lock.lock(|| entry.block.read(), || entry.block.try_read())?;
+    let Some(block) = block.as_ref() else {
+        return Ok(None);
+    };
     let IndexedUnits::Paged(table) = &block.units else {
-        return None;
+        return Ok(None);
     };
     let count = block.materialized_pages() as usize;
-    if exclusive {
+    let result = if exclusive {
         let rows = table.write().unwrap();
-        Some(f(PageSet::Legacy(&rows, table, count)))
+        f(PageSet::Legacy(&rows, table, count))
     } else {
-        let rows = table.read().unwrap();
-        Some(f(PageSet::Legacy(&rows, table, count)))
-    }
+        let rows = lock.lock(|| table.read(), || table.try_read())?;
+        f(PageSet::Legacy(&rows, table, count))
+    };
+    Ok(Some(result))
 }
 
 fn paged_key_at(entries: &Directory, catalog: bool, slot: usize) -> Option<&BlockKey> {
@@ -470,7 +507,7 @@ impl BlockIndex {
     }
 
     pub(crate) fn policy_scan_ceiling(&self) -> usize {
-        self.with_slot_ceiling(std::convert::identity)
+        self.entries.read().unwrap().slot_count()
     }
 
     pub(crate) fn ownership_admission_ceiling(&self) -> u64 {
@@ -510,9 +547,13 @@ impl BlockIndex {
         Some(candidate)
     }
 
-    pub(crate) fn with_slot_ceiling<T>(&self, capture: impl FnOnce(usize) -> T) -> T {
-        let entries = self.entries.read().unwrap();
-        capture(entries.slot_count())
+    pub(crate) fn checkpoint_slot_ceiling<T>(
+        &self,
+        lock: CheckpointLock,
+        capture: impl FnOnce(usize) -> T,
+    ) -> Result<T, CheckpointContended> {
+        let entries = lock.lock(|| self.entries.read(), || self.entries.try_read())?;
+        Ok(capture(entries.slot_count()))
     }
 
     /// Advance one occupied row. An occupied row without ordinary policy
@@ -1074,19 +1115,40 @@ impl BlockIndex {
     pub(crate) fn with_page_slot<T>(
         &self,
         slot: usize,
-        exclusive: bool,
         f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
     ) -> Option<T> {
+        self.page_slot(slot, false, CheckpointLock::Wait, f)
+            .unwrap()
+    }
+
+    pub(crate) fn checkpoint_pages<T>(
+        &self,
+        slot: usize,
+        lock: CheckpointLock,
+        f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
+    ) -> Result<Option<T>, CheckpointContended> {
+        self.page_slot(slot, lock == CheckpointLock::Wait, lock, f)
+    }
+
+    fn page_slot<T>(
+        &self,
+        slot: usize,
+        exclusive: bool,
+        lock: CheckpointLock,
+        f: impl FnOnce(&BlockKey, PageSet<'_>) -> T,
+    ) -> Result<Option<T>, CheckpointContended> {
         if self.catalog && exclusive {
-            return with_catalog_pages(&self.entries.write().unwrap(), slot, f);
+            let entries = self.entries.write().unwrap();
+            return Ok(with_catalog_pages(&entries, slot, f));
         }
-        let entries = self.entries.read().unwrap();
+        let entries = lock.lock(|| self.entries.read(), || self.entries.try_read())?;
         if self.catalog {
-            with_catalog_pages(&entries, slot, f)
-        } else {
-            let (key, entry) = entries.at(slot)?;
-            with_legacy_pages(entry, exclusive, |rows| f(key, rows))
+            return Ok(with_catalog_pages(&entries, slot, f));
         }
+        let Some((key, entry)) = entries.at(slot) else {
+            return Ok(None);
+        };
+        with_legacy_pages(entry, exclusive, lock, |rows| f(key, rows))
     }
 
     /// Locate and inspect the next occupied slot under the same directory lock.
@@ -1103,7 +1165,10 @@ impl BlockIndex {
         let pages = if self.catalog {
             with_catalog_pages(&entries, slot, |key, rows| f(slot, key, rows))
         } else {
-            with_legacy_pages(entry, false, |rows| f(slot, key, rows))
+            with_legacy_pages(entry, false, CheckpointLock::Wait, |rows| {
+                f(slot, key, rows)
+            })
+            .unwrap()
         };
         Some((slot, pages))
     }
@@ -1124,7 +1189,10 @@ impl BlockIndex {
         if self.catalog {
             with_catalog_pages(&entries, slot, |_, rows| f(slot, rows))
         } else {
-            with_legacy_pages(entries.get(id)?, exclusive, |rows| f(slot, rows))
+            with_legacy_pages(entries.get(id)?, exclusive, CheckpointLock::Wait, |rows| {
+                f(slot, rows)
+            })
+            .unwrap()
         }
     }
 
@@ -1691,7 +1759,8 @@ impl BlockIndex {
         }
         let cursor = entries.slot(&key).unwrap();
         if let Some(old) = replaced.filter(|old| old.paged) {
-            self.page_work.detached(&key, cursor, Some(&old.attached));
+            self.page_work
+                .detached(&key, cursor, Some(&old.attached), None);
         }
         if pages != 0 {
             self.page_work.mark_structural(&key, cursor);
@@ -1972,7 +2041,8 @@ impl BlockIndex {
         let slot = entries.get_mut(id)?;
         let entry = slot.resident.take()?;
         if entry.paged {
-            self.page_work.detached(&key, cursor, Some(&entry.attached));
+            self.page_work
+                .detached(&key, cursor, Some(&entry.attached), None);
         } else {
             entry.attached.store(false, Ordering::Release);
         }

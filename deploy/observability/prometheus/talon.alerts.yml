@@ -173,10 +173,14 @@ groups:
         expr: |
           (talon_worker_page_access_oldest_dirty_seconds > 3 * talon_worker_page_access_checkpoint_interval_seconds)
           or (
-            (talon_worker_page_access_dirty_blocks > 0)
+            (
+              (talon_worker_page_access_dirty_blocks > 0)
+              or (talon_worker_page_access_pending_deletions > 0)
+              or (talon_worker_page_access_pending_rebuild_shards > 0)
+            )
             and (
               ((time() - talon_worker_page_access_checkpoint_timestamp_seconds > 3 * talon_worker_page_access_checkpoint_interval_seconds) and (talon_worker_page_access_checkpoint_timestamp_seconds > 0))
-              or ((talon_worker_process_uptime_seconds > ignoring(namespace) group_right() (3 * talon_worker_page_access_checkpoint_interval_seconds)) and (talon_worker_page_access_checkpoint_timestamp_seconds == 0))
+              or ((talon_worker_process_uptime_seconds > ignoring(namespace, access_scope) group_right() (3 * talon_worker_page_access_checkpoint_interval_seconds)) and (talon_worker_page_access_checkpoint_timestamp_seconds == 0))
             )
           )
         for: 2m
@@ -185,7 +189,7 @@ groups:
           component: worker
         annotations:
           summary: "Page access checkpoints lag on {{ $labels.instance }}"
-          description: "Access records remain unsaved beyond three checkpoint periods; restart can cause early eviction and origin traffic. Check disk space, permissions and I/O latency."
+          description: "For two minutes, either the oldest pending work exceeded three checkpoint intervals, or work was pending and time since durable checkpoint progress exceeded that threshold. Before the first checkpoint, the latter branch uses worker uptime. Restart can cause early eviction and origin traffic."
           runbook_url: "https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag"
       - alert: TalonPageGcScanLag
         expr: (talon_worker_page_gc_scan_seconds > 0.1 * talon_worker_page_tti_seconds) and (talon_worker_page_tti_seconds > 0)

@@ -70,7 +70,8 @@ impl Catalog {
                         .append(Record::Resolve { transaction }, Ack::Durable),
                 ))?;
             }
-            futures::executor::block_on(tokio::task::unconstrained(self.journal.checkpoint()))?;
+            // Durable Resolve records finish recovery. Checkpoint scheduling
+            // starts after the residency index and access ages are restored.
             Ok(())
         })();
         if result.is_err() {

@@ -486,12 +486,12 @@ impl Directory {
                 if let Some(key) = &key {
                     if let Some(row) = self.rows.geometry(handle, kind) {
                         match page {
-                            None => self.page_work.detached(key, slot, None),
+                            None => self.page_work.detached(key, slot, None, row.disk_id),
                             Some(page) => {
                                 if let Some(state) = row.page_row(page, None) {
                                     if row.page_count() == 1 {
                                         // The final unlink also retires the disk directory.
-                                        self.page_work.detached(key, slot, None);
+                                        self.page_work.detached(key, slot, None, row.disk_id);
                                     } else {
                                         // Runtime single-page deletion claims
                                         // the page before unlinking it.

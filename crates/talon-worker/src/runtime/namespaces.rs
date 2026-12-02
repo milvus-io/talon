@@ -3,6 +3,7 @@ use super::*;
 use crate::cache_reset::incompatible;
 use crate::fd_cache::FdCache;
 use crate::page_access_store::CacheRootLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, path::Path, sync::RwLock};
 use talon_core::{NamespaceId, WorkerConfig, DEFAULT_NAMESPACE};
 
@@ -36,6 +37,7 @@ pub(super) struct NamespaceRuntimes {
     uring: bool,
     membership: Arc<Mutex<Option<Arc<MembershipSnapshot>>>>,
     membership_changed: tokio::sync::watch::Sender<()>,
+    checkpoints_stopped: AtomicBool,
     workers: RwLock<BTreeMap<CacheIdentity, Arc<WorkerRuntime>>>,
     initialize: tokio::sync::Mutex<()>,
     initializers: Arc<Mutations>,
@@ -174,7 +176,7 @@ impl NamespaceRuntimes {
             Some(&self.journal_service),
             Some(self.background_budget.clone()),
         )?;
-        let catalog = crate::catalog::Catalog::with_service(
+        let catalog = crate::catalog::Catalog::open_deferred(
             &self.journal_service,
             &root,
             self.catalog_admission.clone(),
@@ -312,6 +314,11 @@ impl NamespaceRuntimes {
                 {
                     let mut workers = registry.workers.write().unwrap();
                     worker.refresh_tti_gauge();
+                    if registry.checkpoints_stopped.load(Ordering::Acquire) {
+                        worker.stop_storage_checkpoints();
+                    } else {
+                        worker.store.start_catalog_checkpoints();
+                    }
                     workers.insert(identity, worker.clone());
                 }
                 registry.membership_changed.send_replace(());
@@ -352,6 +359,14 @@ fn existing_directory(path: &Path) -> std::io::Result<bool> {
 }
 
 impl WorkerRuntime {
+    fn stop_storage_checkpoints(&self) {
+        self.store.stop_catalog_checkpoints();
+        if let Some(small) = &self.small {
+            small.stop_checkpoints();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint_catalog(&self) -> anyhow::Result<()> {
         self.store.checkpoint_catalog().await
     }
@@ -412,6 +427,18 @@ impl Worker {
                 })
                 .collect()
         })
+    }
+
+    pub(super) fn stop_storage_checkpoints(&self) {
+        if let Some(registry) = &self.registry {
+            let workers = registry.workers.read().unwrap();
+            registry.checkpoints_stopped.store(true, Ordering::Release);
+            for worker in workers.values() {
+                worker.stop_storage_checkpoints();
+            }
+        } else {
+            self.default_runtime.stop_storage_checkpoints();
+        }
     }
 
     pub(super) async fn drain_namespace_initializers(&self) {
@@ -484,6 +511,7 @@ impl Worker {
             uring,
             membership: Arc::new(Mutex::new(None)),
             membership_changed: tokio::sync::watch::channel(()).0,
+            checkpoints_stopped: AtomicBool::new(false),
             workers: RwLock::new(BTreeMap::new()),
             initialize: tokio::sync::Mutex::new(()),
             initializers: Arc::new(Mutations::default()),
@@ -592,7 +620,12 @@ impl Worker {
                 }
             }
         }
-        let default_runtime = registry.workers.read().unwrap()[DEFAULT_NAMESPACE].clone();
+        let workers = registry.workers.read().unwrap();
+        for worker in workers.values() {
+            worker.store.start_catalog_checkpoints();
+        }
+        let default_runtime = workers[DEFAULT_NAMESPACE].clone();
+        drop(workers);
         Ok(Self {
             default_runtime,
             registry: Some(registry),
@@ -3619,16 +3652,26 @@ page_tti_hours = 2
         assert!(!dir.path().join(crate::catalog::DIRECTORY).exists());
         assert!(!Arc::ptr_eq(&identities[0].1.index, &identities[1].1.index));
         assert!(!Arc::ptr_eq(&identities[1].1.index, &identities[2].1.index));
+        let read_current = || {
+            identities.each_ref().map(|(_, worker, _)| {
+                std::fs::read(
+                    worker
+                        .store
+                        .root()
+                        .join(crate::catalog::DIRECTORY)
+                        .join("CURRENT"),
+                )
+                .unwrap()
+            })
+        };
+        let before = read_current();
         let background = super::super::background::WorkerBackground::start(root.clone(), &cfg);
         background.shutdown().await;
-        for (_, worker, _) in &identities {
-            assert!(worker
-                .store
-                .root()
-                .join(crate::catalog::DIRECTORY)
-                .join("snapshot.00000000000000000002")
-                .exists());
-        }
+        assert_eq!(
+            read_current(),
+            before,
+            "shutdown must leave catalog records in the WAL"
+        );
         drop(identities);
         drop(root);
         let root = open(dir.path(), &cfg, Arc::default());

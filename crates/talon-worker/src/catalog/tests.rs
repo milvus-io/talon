@@ -705,6 +705,35 @@ fn scoped(service: &Arc<JournalService>, scope: &str) -> Arc<Catalog> {
 }
 
 #[tokio::test]
+async fn catalog_checkpoints_wait_for_recovery_activation() {
+    let root = tempfile::tempdir().unwrap();
+    let service = service(Arc::new(CacheRootLock::acquire(root.path()).unwrap())).unwrap();
+    let catalog =
+        Catalog::open_deferred(&service, service.root(), transaction_budget(), None).unwrap();
+    let paged = store(&catalog);
+    let key = block(0);
+    paged
+        .commit_page(&key, PageIndex(0), 16, Bytes::from_static(b"data"))
+        .await
+        .unwrap();
+    let mut checkpoint = Box::pin(catalog.checkpoint());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), &mut checkpoint)
+            .await
+            .is_err()
+    );
+    catalog.start_checkpoints();
+    tokio::time::timeout(std::time::Duration::from_secs(5), checkpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        paged.get_page_bytes(&key, PageIndex(0), 4).await.unwrap(),
+        Bytes::from_static(b"data")
+    );
+}
+
+#[tokio::test]
 async fn scoped_catalogs_share_transaction_admission() {
     let root = tempfile::tempdir().unwrap();
     let service = service(Arc::new(CacheRootLock::acquire(root.path()).unwrap())).unwrap();
@@ -1002,6 +1031,7 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
         .commit_page(&id, PageIndex(2), 16, body.clone())
         .await
         .unwrap();
+    let disk = catalog.disk_id("paged", &id).unwrap().unwrap();
     let state = lifecycle.block(&id);
     let shard = disk_shard(&id);
     // An existing access base requires a delta tombstone.
@@ -1009,6 +1039,7 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
         shard,
         crate::page_access_shard::JournalState {
             generation: 1,
+            full: false,
             ..Default::default()
         },
     );
@@ -1041,8 +1072,11 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     let (_, membership, changed) = lifecycle.checkpoint_start(shard);
     assert!(changed);
     assert_eq!(
-        lifecycle.checkpoint_journal(shard, membership).1,
-        vec![id.clone()]
+        lifecycle
+            .checkpoint_journal(shard, membership, crate::index::CheckpointLock::Wait)
+            .unwrap()
+            .1,
+        vec![crate::page_access_shard::Address::Catalog(disk)]
     );
     paged
         .commit_page(&id, PageIndex(2), 16, body)

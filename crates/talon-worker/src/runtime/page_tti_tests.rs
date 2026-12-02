@@ -1,4 +1,5 @@
 use super::*;
+use crate::page_access_shard::Address;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use talon_core::ObjectStat;
@@ -284,7 +285,10 @@ async fn checkpoint_membership_scheduled_full_ticks_share_sparse_inventory() {
     assert_eq!(second_work, first_work);
     let dir = r.paged.as_ref().unwrap().dir_for(&later);
     let shard = crate::page_access_shard::load(dir.parent().unwrap(), 1, 16, 20_000).unwrap();
-    assert_eq!(shard.records[&later].records, [(0, 20_000)].into());
+    assert_eq!(
+        shard.records[&Address::standalone(&later)].records,
+        [(0, 20_000)].into()
+    );
 }
 
 #[tokio::test]
@@ -469,7 +473,10 @@ async fn access_only_checkpoint_failure_retries_without_structural_changes() {
         10100,
     )
     .unwrap();
-    assert_eq!(recovered.records[&id()].records[&0], 10100);
+    assert_eq!(
+        recovered.records[&Address::standalone(&id())].records[&0],
+        10100
+    );
     // Coalescing a durable timestamp must not schedule another shard rewrite.
     r.serve_range(&request(0, 1)).await.unwrap();
     assert_eq!(r.checkpoint_access_times().await.blocks, 0);
@@ -727,6 +734,7 @@ async fn background_service_collects_without_requests_and_shutdown_checkpoints()
     r.page_gc_config.interval_ms = 1;
     r.page_clock.set(10000);
     r.serve_range(&request(0, 16)).await.unwrap();
+    assert_eq!(r.checkpoint_access_times().await.blocks, 1);
     let r = Arc::new(r);
     r.page_clock.set(10101);
     let service = crate::runtime::WorkerBackground::start(
@@ -745,15 +753,13 @@ async fn background_service_collects_without_requests_and_shutdown_checkpoints()
     .unwrap();
     r.serve_range(&request(16, 16)).await.unwrap();
     service.shutdown().await;
-    assert!(r
-        .paged
-        .as_ref()
-        .unwrap()
-        .dir_for(&id())
-        .parent()
-        .unwrap()
-        .join("access.shard")
-        .exists());
+    let dir = r.paged.as_ref().unwrap().dir_for(&id());
+    let shard = crate::page_lifecycle::disk_shard(&id());
+    let recovery = crate::page_access_shard::load(dir.parent().unwrap(), shard, 16, 10101).unwrap();
+    assert_eq!(
+        recovery.records[&Address::standalone(&id())].records,
+        [(1, 10101)].into()
+    );
     assert_eq!(r.page_mutations.active_count(), 0);
 }
 
@@ -1401,7 +1407,15 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
                 )
                 .unwrap();
                 assert!(!recovery.corrupt);
-                assert_eq!(recovery.records.remove(&id()).unwrap().records.len(), 1);
+                assert_eq!(
+                    recovery
+                        .records
+                        .remove(&Address::standalone(&id()))
+                        .unwrap()
+                        .records
+                        .len(),
+                    1
+                );
                 assert_eq!(
                     r.serve_range(&request(0, 16)).await.unwrap(),
                     Bytes::from((0..16).collect::<Vec<u8>>())
@@ -1477,7 +1491,7 @@ async fn shard_checkpoint_preserves_clean_blocks_migrates_legacy_and_drops_delet
         .unwrap()
     };
     assert_eq!(
-        load().records[&b].records[&0],
+        load().records[&Address::standalone(&b)].records[&0],
         10000,
         "clean block must survive a sibling checkpoint"
     );
@@ -1489,7 +1503,7 @@ async fn shard_checkpoint_preserves_clean_blocks_migrates_legacy_and_drops_delet
         .unwrap();
     r.evict_page_candidate(candidate, 2).await.unwrap();
     r.checkpoint_access_times().await;
-    assert!(!load().records.contains_key(&a));
+    assert!(!load().records.contains_key(&Address::standalone(&a)));
     // A stale legacy record must not override the new shard, even on corruption.
     std::fs::write(dir.parent().unwrap().join("access.shard"), b"corrupt").unwrap();
     drop(r);
@@ -1569,7 +1583,10 @@ async fn cancelled_shard_checkpoint_keeps_publication_owned_and_serialized() {
         r.page_clock.now(),
     )
     .unwrap();
-    assert_eq!(recovered.records[&id()].records.len(), 1);
+    assert_eq!(
+        recovered.records[&Address::standalone(&id())].records.len(),
+        1
+    );
     assert!(r.page_lifecycle.get(&id()).unwrap().dirty().is_none());
 }
 
@@ -1726,7 +1743,10 @@ fn maintenance_rate_waits_release_blocking_threads_and_survive_caller_cancellati
                     )
                     .unwrap();
                     assert!(!recovered.corrupt);
-                    assert_eq!(recovered.records[&id()].records.len(), 1);
+                    assert_eq!(
+                        recovered.records[&Address::standalone(&id())].records.len(),
+                        1
+                    );
                 } else {
                     assert!(!orphan.exists());
                 }
@@ -1871,4 +1891,410 @@ async fn paged_constructor_checkpoints_and_restores_access() {
     ));
     assert_eq!(worker.current_tti_ms(), 3_600_000);
     assert_eq!(worker.gc_once().await.reclaimed, 0);
+}
+
+#[tokio::test]
+async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
+    use super::page_maintenance::ShutdownCheckpoint;
+    use crate::page_access_shard::{self, CheckpointTooLarge};
+
+    let root = tempfile::tempdir().unwrap();
+    let worker = runtime(root.path(), false, 0, 1000);
+    let retired = id();
+    let shard = crate::page_lifecycle::disk_shard(&retired);
+    let mut replacements = (1..)
+        .map(|n| BlockId {
+            offset: n * 256,
+            ..id()
+        })
+        .filter(|block| crate::page_lifecycle::disk_shard(block) == shard);
+    let first = replacements.next().unwrap();
+    let second = replacements.next().unwrap();
+    let put = |block, age| {
+        let worker = &worker;
+        async move {
+            worker.page_clock.set(age);
+            worker
+                .commit_fetched_page(block, PageIndex(0), 256, Bytes::from_static(&[1; 16]))
+                .await
+                .unwrap();
+        }
+    };
+    put(&retired, 10_000).await;
+    let dir = worker.paged.as_ref().unwrap().dir_for(&retired);
+    let dir = dir.parent().unwrap();
+    assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+    let snapshot = dir.join(page_access_shard::FILE_NAME);
+    let log = dir.join(page_access_shard::LOG_NAME);
+    let before = (
+        std::fs::read(&snapshot).unwrap(),
+        std::fs::read(&log).unwrap(),
+    );
+
+    let candidate = worker
+        .page_lifecycle
+        .get(&retired)
+        .unwrap()
+        .candidate(PageIndex(0))
+        .unwrap();
+    worker.evict_page_candidate(candidate, 2).await.unwrap();
+    put(&first, 20_000).await;
+    put(&second, 30_000).await;
+    let life = &worker.page_lifecycle;
+    let dirty = life.dirty_summary();
+    assert_eq!(dirty, (2, Some(20_000)));
+    assert_eq!(life.checkpoint_backlog(), (1, 0));
+
+    // Two one-page replacements (26 bytes each) and one 14-byte tombstone.
+    const LIMIT: usize = 64;
+    let mut inventory = None;
+    let budget =
+        ShutdownCheckpoint::new(tokio::time::Instant::now() + Duration::from_secs(5), 1024);
+    let shutdown = worker
+        .checkpoint_shard(shard, 1, &mut inventory, Some(&budget), LIMIT)
+        .await;
+    assert!(shutdown.unwrap_err().is::<CheckpointTooLarge>());
+    assert_eq!(life.dirty_summary(), dirty);
+    assert_eq!(life.checkpoint_backlog(), (1, 0));
+
+    let periodic = worker
+        .checkpoint_shard(shard, 1, &mut inventory, None, LIMIT)
+        .await;
+    assert!(periodic.unwrap_err().is::<CheckpointTooLarge>());
+    assert_eq!(life.dirty_summary(), dirty);
+    assert_eq!(life.checkpoint_backlog(), (1, 1));
+    assert_eq!(std::fs::read(&snapshot).unwrap(), before.0);
+    assert_eq!(std::fs::read(&log).unwrap(), before.1);
+
+    let (blocks, _) = worker
+        .checkpoint_shard(shard, 1, &mut inventory, None, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(blocks, 2);
+    assert_eq!(life.checkpoint_backlog(), (0, 0));
+    assert_eq!(life.dirty_summary(), (0, None));
+    assert_eq!(std::fs::metadata(snapshot).unwrap().len(), 20 + 52 + 8);
+    let recovery = page_access_shard::load(dir, shard, 16, 30_000).unwrap();
+    assert!(!recovery.corrupt);
+    assert!(!recovery
+        .records
+        .contains_key(&Address::standalone(&retired)));
+    worker.drain_page_mutations().await;
+    drop(worker);
+
+    let reopened = runtime(root.path(), false, 0, 1000);
+    for (block, age) in [(&first, 20_000), (&second, 30_000)] {
+        assert_eq!(
+            reopened.page_lifecycle.get(block).unwrap().last_access(0),
+            Some(age)
+        );
+    }
+    assert!(reopened.page_lifecycle.get(&retired).is_none());
+}
+
+/// Baseline TLNSHR01 contains a PageAccessStore record. TLNSHR02 wraps that
+/// snapshot with a generation shared by the TLNPAL01 log.
+fn write_legacy_shard(dir: &Path, block: &BlockId, with_log: bool) {
+    use crate::page_access_shard::{FILE_NAME, LOG_NAME};
+    use crate::page_access_store::{AccessSnapshot, PageAccessStore};
+    use xxhash_rust::xxh3::xxh3_64;
+
+    let record = |revision, age| {
+        PageAccessStore::encode(
+            block,
+            4096,
+            &AccessSnapshot {
+                revision,
+                sampled_at: age,
+                records: vec![(0, age)],
+            },
+        )
+        .unwrap()
+    };
+    let generation = 7_u64.to_le_bytes();
+    let mut snapshot = Vec::new();
+    if with_log {
+        snapshot.extend_from_slice(b"TLNSHR02");
+        snapshot.extend_from_slice(&generation);
+    }
+    let body_start = snapshot.len();
+    snapshot.extend_from_slice(b"TLNSHR01");
+    snapshot.extend_from_slice(&4096_u32.to_le_bytes());
+    snapshot.extend_from_slice(&1_u32.to_le_bytes());
+    let initial = record(1, 10_000);
+    snapshot.extend_from_slice(&(initial.len() as u32).to_le_bytes());
+    snapshot.extend_from_slice(&initial);
+    snapshot.extend_from_slice(&xxh3_64(&snapshot[body_start..]).to_le_bytes());
+    std::fs::write(dir.join(FILE_NAME), snapshot).unwrap();
+    if with_log {
+        let mut log = b"TLNPAL01".to_vec();
+        log.extend_from_slice(&generation);
+        let mut delta = vec![0]; // Merge this newer age into the snapshot record.
+        delta.extend_from_slice(&record(2, 11_000));
+        log.extend_from_slice(&(delta.len() as u32).to_le_bytes());
+        log.extend_from_slice(&xxh3_64(&delta).to_le_bytes());
+        log.extend_from_slice(&delta);
+        std::fs::write(dir.join(LOG_NAME), log).unwrap();
+    } else {
+        std::fs::remove_file(dir.join(LOG_NAME)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn legacy_shards_reset_ages_and_rebuild_without_refetching_cached_payload() {
+    let config = talon_core::WorkerConfig {
+        small_object_threshold_bytes: 0,
+        block_size: 4096,
+        l2_page_size_bytes: 4096,
+        backend: Some("s3".into()),
+        page_tti_hours: 0,
+        ..Default::default()
+    };
+    let open = |root: &Path| {
+        Worker::open_namespaces(
+            &config,
+            Arc::new(crate::page_access_store::CacheRootLock::acquire(root).unwrap()),
+            Arc::new(Origin::default()),
+            WorkerMetrics::new(config.capacity_bytes),
+        )
+        .unwrap()
+    };
+    let body = Bytes::from(vec![0x5a; 4096]);
+    let block = checkpoint_block(0);
+    for with_log in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let worker = open(root.path());
+        worker.page_clock.set(10_000);
+        worker
+            .commit_fetched_page(&block, PageIndex(0), 4096, body.clone())
+            .await
+            .unwrap();
+        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        let disk = worker
+            .paged
+            .as_ref()
+            .unwrap()
+            .catalog_dir_for(&block)
+            .unwrap();
+        let shard = disk.parent().unwrap();
+        let snapshot = shard.join(crate::page_access_shard::FILE_NAME);
+        worker.drain_page_mutations().await;
+        drop(worker);
+        write_legacy_shard(shard, &block, with_log);
+
+        let worker = open(root.path());
+        assert_eq!(
+            worker.page_lifecycle.get(&block).unwrap().last_access(0),
+            None
+        );
+        assert_eq!(worker.page_gc_metrics.corrupt.get(), 0);
+        assert_eq!(worker.page_gc_metrics.pending_rebuild_shards.get(), 1.0);
+        worker.page_clock.set(20_000);
+        assert_eq!(
+            worker
+                .cached_page(&block, PageIndex(0), 4096)
+                .await
+                .unwrap(),
+            Some(body.clone())
+        );
+        assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+        assert!(std::fs::read(snapshot).unwrap().starts_with(b"TLNSHR04"));
+        assert!(
+            std::fs::read(shard.join(crate::page_access_shard::LOG_NAME))
+                .unwrap()
+                .starts_with(b"TLNPAL03")
+        );
+        assert_eq!(worker.page_gc_metrics.pending_rebuild_shards.get(), 0.0);
+        worker.drain_page_mutations().await;
+        drop(worker);
+
+        let worker = open(root.path());
+        assert_eq!(worker.page_gc_metrics.corrupt.get(), 0);
+        assert_eq!(
+            worker.page_lifecycle.get(&block).unwrap().last_access(0),
+            Some(20_000)
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // Deliberately hold the row lock to exercise shutdown admission.
+async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appends() {
+    use super::page_maintenance::ShutdownCheckpoint;
+    use crate::index::CheckpointLock;
+    use crate::page_access_shard::{FRAME_HEADER, LOG_NAME, MAX_BYTES, PAGE_BYTES, RECORD_HEADER};
+    let roots = [
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    ];
+    let workers = roots
+        .each_ref()
+        .map(|root| runtime(root.path(), false, 0, 100));
+    for (i, worker) in workers.iter().enumerate() {
+        worker.page_clock.set(10_000);
+        worker.serve_range(&request(0, 16)).await.unwrap();
+        if i != 2 {
+            assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
+            worker.page_clock.set(20_000);
+            worker.serve_range(&request(0, 16)).await.unwrap();
+        }
+    }
+    let shard = crate::page_lifecycle::disk_shard(&id());
+    let gate = workers[0].page_lifecycle.checkpoint_gate(shard);
+    let lock = gate.lock().await;
+    let bytes = FRAME_HEADER + RECORD_HEADER + PAGE_BYTES;
+    let budget = Arc::new(ShutdownCheckpoint::new(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        bytes,
+    ));
+    assert_eq!(
+        workers[0].checkpoint_shutdown(budget.clone()).await.bytes,
+        0
+    );
+    assert_eq!(
+        workers[2].checkpoint_shutdown(budget.clone()).await.bytes,
+        0
+    );
+    assert!(budget.can_start());
+    drop(lock);
+    let life = &workers[0].page_lifecycle;
+    let (_, membership, _) = life.checkpoint_start(shard);
+    let (journal, _) = life
+        .checkpoint_journal(shard, membership, CheckpointLock::Wait)
+        .unwrap();
+    let dirty = life.dirty_summary();
+    let checkpoint_errors = workers[0].page_gc_metrics.checkpoint_errors.get();
+    let rows = workers[0].page_lifecycle.get(&id()).unwrap().hold_rows();
+    let held = rows.write().unwrap();
+    let skipped = tokio::time::timeout(
+        Duration::from_secs(1),
+        workers[0].checkpoint_shutdown(budget.clone()),
+    )
+    .await;
+    drop(held);
+    let skipped = skipped.expect("shutdown must try the page table lock");
+    assert_eq!((skipped.bytes, skipped.failures), (0, 0));
+    assert_eq!(life.dirty_summary(), dirty);
+    let (after, _) = life
+        .checkpoint_journal(shard, membership, CheckpointLock::Wait)
+        .unwrap();
+    assert_eq!(
+        (
+            after.generation,
+            after.snapshot_bytes,
+            after.log_bytes,
+            after.full
+        ),
+        (
+            journal.generation,
+            journal.snapshot_bytes,
+            journal.log_bytes,
+            journal.full
+        )
+    );
+    assert_eq!(
+        workers[0].page_gc_metrics.checkpoint_errors.get(),
+        checkpoint_errors
+    );
+    assert!(budget.can_start());
+
+    let dir = workers[0].paged.as_ref().unwrap().dir_for(&id());
+    let dir = dir.parent().unwrap();
+    let saved = dir.with_extension("saved");
+    std::fs::rename(dir, &saved).unwrap();
+    std::os::unix::fs::symlink(dir, dir).unwrap();
+    let error = workers[0]
+        .checkpoint_shard(shard, 1, &mut None, Some(&budget), MAX_BYTES)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::ELOOP)
+    );
+    assert_eq!(
+        workers[0]
+            .checkpoint_shutdown(budget.clone())
+            .await
+            .failures,
+        1
+    );
+    assert_eq!(
+        workers[0].page_gc_metrics.checkpoint_errors.get(),
+        checkpoint_errors + 1
+    );
+    assert_eq!(life.dirty_summary(), dirty);
+    assert!(budget.can_start());
+    std::fs::remove_file(dir).unwrap();
+    std::fs::rename(saved, dir).unwrap();
+
+    life.set_checkpoint_journal(
+        shard,
+        crate::page_access_shard::JournalState {
+            log_bytes: 1 << 20,
+            ..journal
+        },
+    );
+    assert_eq!(
+        workers[0].checkpoint_shutdown(budget.clone()).await.bytes,
+        0
+    );
+    life.set_checkpoint_journal(shard, journal);
+
+    let too_small = Arc::new(ShutdownCheckpoint::new(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        bytes - 1,
+    ));
+    assert_eq!(
+        workers[0]
+            .checkpoint_shutdown(too_small.clone())
+            .await
+            .bytes,
+        0
+    );
+    assert!(too_small.can_start());
+
+    let expired = Arc::new(ShutdownCheckpoint::new(tokio::time::Instant::now(), bytes));
+    assert_eq!(workers[0].checkpoint_shutdown(expired).await.bytes, 0);
+
+    let log = |worker: &WorkerRuntime| {
+        worker
+            .paged
+            .as_ref()
+            .unwrap()
+            .dir_for(&id())
+            .with_file_name(LOG_NAME)
+    };
+    let failed_log = log(&workers[0]);
+    std::fs::remove_file(&failed_log).unwrap();
+    std::fs::create_dir(failed_log).unwrap();
+    assert_eq!(
+        workers[0]
+            .checkpoint_shutdown(budget.clone())
+            .await
+            .failures,
+        1
+    );
+    assert!(!budget.can_start());
+    assert_eq!(workers[1].checkpoint_shutdown(budget).await.bytes, 0);
+    let log = log(&workers[1]);
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 20);
+
+    let budget = Arc::new(ShutdownCheckpoint::new(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        bytes,
+    ));
+    assert_eq!(
+        workers[1].checkpoint_shutdown(budget).await.bytes,
+        bytes as u64
+    );
+    let persisted =
+        crate::page_access_shard::load(log.parent().unwrap(), shard, 16, 20_000).unwrap();
+    assert_eq!(
+        persisted.records[&Address::standalone(&id())].records[&0],
+        20_000
+    );
 }
