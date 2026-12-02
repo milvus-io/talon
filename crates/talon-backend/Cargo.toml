@@ -17,7 +17,7 @@ zeroize = { version = "1", optional = true }
 webpki-roots = { version = "0.26", optional = true }
 http = { version = "1", optional = true }
 talon-telemetry.workspace = true
-talon-core.workspace = true
+talon-core = { workspace = true, features = ["dns-cache"] }
 # GCS answers listings with JSON (S3 and Azure use XML).
 serde_json.workspace = true
 arc-swap = "1.9"

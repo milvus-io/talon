@@ -163,7 +163,7 @@ impl MonoioClient {
                                 let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                                     vec![std::net::SocketAddr::new(ip, port)]
                                 } else {
-                                    crate::dns::DnsResolver::shared()
+                                    talon_core::dns_cache::DnsResolver::shared()
                                         .resolve_host(&host, &tokio)
                                         .await
                                         .map_err(|error| {

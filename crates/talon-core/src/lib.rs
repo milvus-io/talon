@@ -7,6 +7,8 @@ pub mod backend;
 pub mod block;
 pub mod config;
 pub mod control_identity;
+#[cfg(feature = "dns-cache")]
+pub mod dns_cache;
 pub mod error;
 pub mod key;
 pub mod metrics;
