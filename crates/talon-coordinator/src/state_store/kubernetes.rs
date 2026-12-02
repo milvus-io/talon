@@ -88,7 +88,7 @@ pub struct KubernetesConfig {
 impl Default for KubernetesConfig {
     fn default() -> Self {
         Self {
-            namespace: "talon".to_string(),
+            namespace: super::state_defaults::KUBERNETES_NAMESPACE.to_string(),
             cluster_id: String::new(),
             context: None,
         }

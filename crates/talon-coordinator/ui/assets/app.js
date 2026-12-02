@@ -2,7 +2,7 @@
 //
 // Vanilla ES2020, no framework, no build step, no external runtime dependency:
 // the file ships verbatim inside the coordinator binary and runs under a strict
-// CSP forbids inline handlers and eval.
+// CSP that forbids inline handlers and eval.
 "use strict";
 
 (function () {

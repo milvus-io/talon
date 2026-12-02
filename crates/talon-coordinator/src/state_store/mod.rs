@@ -23,6 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use talon_core::{NodeId, NodeStatus, NodeStatusError};
 
+pub(crate) use config::state_defaults;
 pub use config::{ClusterStateConfig, ConfigError, StateBackend};
 #[cfg(feature = "etcd")]
 pub use etcd::{EtcdConfig, EtcdConfigError, EtcdStateStore, EtcdTlsConfig, DEFAULT_ETCD_PREFIX};

@@ -373,7 +373,7 @@ kubelet sync period (about one minute by default) plus
 | `503` with `ServerBusy` or `ServiceUnavailable` | Origin unavailable, or cache fallback also unavailable. | Check origin reachability and scoped credentials; correlate `x-talon-request-id`. |
 | `504` / timeout error | Worker or request deadline elapsed. The gateway's own deadline returns `504` without the commit-state header. | Verify the outcome at the origin before retrying a write. For reads, check worker saturation, placement freshness, and network latency. |
 | `412` | Origin ETag changed or a client condition failed. | Re-resolve metadata; do not retry stale cached bytes. |
-| `500` with `x-talon-commit-state: indeterminate` | The origin transport reported an unconfirmed write after dispatch. | Inspect the authoritative object before deciding whether to retry. |
+| `500` with `x-talon-commit-state: indeterminate` | A write could not be confirmed. For Azure, the origin transport could not confirm a dispatched write. For S3, this also covers cases such as `CreateMultipartUpload` receiving `200` from the origin without a usable `UploadId`. | For S3 multipart creation, list incomplete uploads for the key at the origin and abort any orphan before retrying. For other writes, inspect the authoritative object or blob before retrying. |
 | `404` | Origin-authoritative object absence. | Verify namespace and key; cache does not override this result. |
 | `416` | Unsatisfiable or multi-range request. | Send one valid byte range. |
 | Cache errors increase while reads succeed | Infrastructure fallback is active. | Repair coordinator/workers before origin load becomes sustained. |

@@ -761,17 +761,17 @@ pub fn gcs_bearer_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-mod worker_defaults {
-    // Keep the typed Worker defaults and their public schema text in sync.
-    macro_rules! scalars {
-        ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
-            $(pub const $name: $ty = $value;)*
-            pub(super) mod text {
-                $(pub const $name: &str = stringify!($value);)*
-            }
-        };
-    }
+// Keep typed defaults and their public schema text in sync.
+macro_rules! scalar_defaults {
+    ($($name:ident: $ty:ty = $value:literal),* $(,)?) => {
+        $(pub const $name: $ty = $value;)*
+        pub(super) mod text {
+            $(pub const $name: &str = stringify!($value);)*
+        }
+    };
+}
 
+mod worker_defaults {
     pub const LISTEN: &str = "127.0.0.1:7001";
     pub const ADMIN_LISTEN: &str = "127.0.0.1:8001";
     pub const COORDINATOR: &str = "127.0.0.1:7000";
@@ -779,7 +779,7 @@ mod worker_defaults {
     pub const CACHE_DIRS: &str = "/var/cache/talon";
     pub const BACKEND: &str = "azure";
 
-    scalars! {
+    scalar_defaults! {
         HEARTBEAT_INTERVAL_MS: u64 = 5000,
         BLOCK_SIZE: u32 = 268435456,
         RESET_INCOMPATIBLE_CACHE: bool = true,
@@ -2673,7 +2673,7 @@ fn normalize_worker_advertise_addr(advertise_addr: String, listen: &str) -> Stri
 /// optional-field [`FuseConfigPatch`] folded across defaults < file < env < CLI.
 /// The FUSE client is read-only; these knobs tune where it mounts, which
 /// coordinator it asks for placement, and its client-side caching / readahead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuseConfig {
     /// Directory to mount the Talon filesystem at.
     pub mountpoint: PathBuf,
@@ -2697,15 +2697,26 @@ pub struct FuseConfig {
     pub readahead_blocks: u32,
 }
 
+mod fuse_defaults {
+    pub const MOUNTPOINT: &str = "/mnt/talon";
+    pub const COORDINATOR: &str = "127.0.0.1:7000";
+
+    scalar_defaults! {
+        BLOCK_SIZE: u32 = 268435456,
+        PLACEMENT_TTL_MS: u64 = 5000,
+        READAHEAD_BLOCKS: u32 = 4,
+    }
+}
+
 impl Default for FuseConfig {
     fn default() -> Self {
         Self {
-            mountpoint: PathBuf::from("/mnt/talon"),
-            coordinator: "127.0.0.1:7000".into(),
+            mountpoint: PathBuf::from(fuse_defaults::MOUNTPOINT),
+            coordinator: fuse_defaults::COORDINATOR.into(),
             namespace_prefix: String::new(),
-            block_size: 256 << 20,
-            placement_ttl_ms: 5_000,
-            readahead_blocks: 4,
+            block_size: fuse_defaults::BLOCK_SIZE,
+            placement_ttl_ms: fuse_defaults::PLACEMENT_TTL_MS,
+            readahead_blocks: fuse_defaults::READAHEAD_BLOCKS,
         }
     }
 }
@@ -2750,7 +2761,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_MOUNTPOINT",
         key: "mountpoint",
-        default: None,
+        default: Some(fuse_defaults::MOUNTPOINT),
         cli: true,
         secret: false,
         help: "Directory to mount the Talon filesystem at.",
@@ -2758,7 +2769,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_COORDINATOR",
         key: "coordinator",
-        default: None,
+        default: Some(fuse_defaults::COORDINATOR),
         cli: true,
         secret: false,
         help: "Coordinator address for placement and membership.",
@@ -2774,7 +2785,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_BLOCK_SIZE",
         key: "block_size",
-        default: None,
+        default: Some(fuse_defaults::text::BLOCK_SIZE),
         cli: true,
         secret: false,
         help: "Logical block size (bytes); must match the cluster.",
@@ -2782,7 +2793,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_PLACEMENT_TTL_MS",
         key: "placement_ttl_ms",
-        default: None,
+        default: Some(fuse_defaults::text::PLACEMENT_TTL_MS),
         cli: false,
         secret: false,
         help: "Placement-cache entry TTL (ms).",
@@ -2790,7 +2801,7 @@ pub const FUSE_ENV_SCHEMA: &[ConfigVar] = &[
     ConfigVar {
         env: "TALON_FUSE_READAHEAD_BLOCKS",
         key: "readahead_blocks",
-        default: None,
+        default: Some(fuse_defaults::text::READAHEAD_BLOCKS),
         cli: false,
         secret: false,
         help: "Client-side readahead depth in blocks.",
@@ -4796,6 +4807,36 @@ token = "file-token"
         )
         .unwrap_err();
         assert!(error.to_string().contains("ca_cert_path"));
+    }
+
+    #[test]
+    fn fuse_public_schema_defaults_match_runtime_defaults() {
+        let config = FuseConfig::default();
+        let expected = [
+            (
+                "mountpoint",
+                Some(config.mountpoint.to_str().unwrap().to_owned()),
+            ),
+            ("coordinator", Some(config.coordinator)),
+            ("namespace_prefix", None),
+            ("block_size", Some(config.block_size.to_string())),
+            (
+                "placement_ttl_ms",
+                Some(config.placement_ttl_ms.to_string()),
+            ),
+            (
+                "readahead_blocks",
+                Some(config.readahead_blocks.to_string()),
+            ),
+        ];
+        assert!(config.namespace_prefix.is_empty());
+        for (key, default) in expected {
+            let setting = FUSE_ENV_SCHEMA
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap();
+            assert_eq!(setting.default, default.as_deref(), "{key}");
+        }
     }
 
     #[test]

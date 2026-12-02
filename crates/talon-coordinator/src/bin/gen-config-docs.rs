@@ -13,10 +13,9 @@
 
 use std::io::Write;
 
-use serde_json::{json, Value};
-use talon_coordinator::{CoordinatorConfig, COORDINATOR_ENV_SCHEMA};
+use talon_coordinator::config::COORDINATOR_DOC_ENV_SCHEMA;
 use talon_core::config::worker_startup;
-use talon_core::{ConfigVar, FuseConfig, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
+use talon_core::{ConfigVar, FUSE_ENV_SCHEMA, WORKER_ENV_SCHEMA};
 
 fn main() -> std::io::Result<()> {
     let out = render();
@@ -47,58 +46,14 @@ binary defaults. Watched Worker TOML rejects backend credentials and node-local 
 identity settings. Use Secret injection or workload identity for watched deployments.\n\n",
     );
 
-    section(
-        &mut s,
-        "Coordinator",
-        COORDINATOR_ENV_SCHEMA,
-        &coordinator_defaults(),
-    );
-    section(&mut s, "Worker", WORKER_ENV_SCHEMA, &Value::Null);
-    section(
-        &mut s,
-        "Worker startup",
-        worker_startup::SCHEMA,
-        &Value::Null,
-    );
-    section(
-        &mut s,
-        "FUSE client",
-        FUSE_ENV_SCHEMA,
-        &serde_json::to_value(FuseConfig::default()).expect("FUSE defaults"),
-    );
+    section(&mut s, "Coordinator", COORDINATOR_DOC_ENV_SCHEMA);
+    section(&mut s, "Worker", WORKER_ENV_SCHEMA);
+    section(&mut s, "Worker startup", worker_startup::SCHEMA);
+    section(&mut s, "FUSE client", FUSE_ENV_SCHEMA);
     s
 }
 
-fn coordinator_defaults() -> Value {
-    let config = CoordinatorConfig::default();
-    let defaults = json!({
-        "listen": config.listen,
-        "admin_listen": config.admin_listen,
-        "cluster_id": config.cluster_id,
-        "state_backend": config.state.backend.to_string(),
-        "ha_enabled": config.state.ha_enabled,
-        "coordinator_replicas": config.state.coordinator_replicas,
-        "heartbeat_interval_ms": config.state.heartbeat_interval_ms,
-        "unhealthy_after_ms": config.state.unhealthy_after_ms,
-        "lease_ttl_ms": config.state.lease_ttl_ms,
-        "request_timeout_ms": config.state.request_timeout_ms,
-    });
-    #[cfg(any(feature = "etcd", feature = "kubernetes"))]
-    let mut defaults = defaults;
-    #[cfg(feature = "etcd")]
-    {
-        defaults["metadata.prefix"] = talon_metadata::DEFAULT_METADATA_PREFIX.into();
-    }
-    #[cfg(feature = "kubernetes")]
-    {
-        defaults["kubernetes.namespace"] = talon_coordinator::KubernetesConfig::default()
-            .namespace
-            .into();
-    }
-    defaults
-}
-
-fn section(s: &mut String, title: &str, schema: &[ConfigVar], defaults: &Value) {
+fn section(s: &mut String, title: &str, schema: &[ConfigVar]) {
     s.push_str(&format!("## {title}\n\n"));
     for v in schema {
         let secret = if v.secret { " 🔒" } else { "" };
@@ -107,12 +62,7 @@ fn section(s: &mut String, title: &str, schema: &[ConfigVar], defaults: &Value) 
         s.push_str(&format!("### `{heading}`{secret}\n\n"));
         s.push_str(&format!("{}\n\n", v.help));
         s.push_str(&format!("- **Environment variable:** `{}`\n", v.env));
-        let typed_default = match defaults.get(v.key) {
-            Some(value @ (Value::Bool(_) | Value::Number(_))) => Some(value.to_string()),
-            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
-            _ => None,
-        };
-        match v.default.or(typed_default.as_deref()) {
+        match v.default {
             Some(d) => s.push_str(&format!("- **Default:** `{d}`\n")),
             None => s.push_str("- **Default:** none\n"),
         }
@@ -133,12 +83,14 @@ fn section(s: &mut String, title: &str, schema: &[ConfigVar], defaults: &Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use talon_coordinator::CoordinatorConfig;
+    use talon_core::FuseConfig;
 
     #[test]
     fn renders_every_declared_environment_setting_once() {
         let reference = render();
         let schemas = [
-            COORDINATOR_ENV_SCHEMA,
+            COORDINATOR_DOC_ENV_SCHEMA,
             WORKER_ENV_SCHEMA,
             worker_startup::SCHEMA,
             FUSE_ENV_SCHEMA,
@@ -157,6 +109,20 @@ mod tests {
                 setting.env
             );
         }
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "etcd", feature = "kubernetes")))]
+    fn renders_the_metadata_prefix_default_without_backend_features() {
+        let reference = render();
+        let section = reference
+            .split_once("### `metadata.prefix`\n")
+            .unwrap()
+            .1
+            .split("\n### ")
+            .next()
+            .unwrap();
+        assert!(section.contains("- **Default:** `/talon-metadata`\n"));
     }
 
     #[test]

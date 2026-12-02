@@ -44,13 +44,7 @@ use crate::error::{MetadataBackend, MetadataError, MetadataResult};
 use crate::record::{InodeNumber, InodeRecord, LinkCount, NamespaceId, PathIndexEntry};
 use crate::revision::{MappingRevision, StoreRevision};
 use crate::transaction::{Operation, Precondition, Transaction, TransactionOutcome};
-use crate::{BackendHealth, MetadataStore};
-
-/// Default keyspace prefix for TMS records.
-///
-/// Deliberately distinct from `ClusterStateStore`'s `/talon`: §7 keeps the two
-/// stores separate even when they share an etcd cluster.
-pub const DEFAULT_METADATA_PREFIX: &str = "/talon-metadata";
+use crate::{BackendHealth, MetadataStore, DEFAULT_METADATA_PREFIX};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
