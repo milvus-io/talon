@@ -19,9 +19,15 @@ tracing-subscriber.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
 sha2.workspace = true
+moka = { version = "0.12", features = ["future"], optional = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+dns-cache = ["dep:moka", "dep:tokio"]
 
 [dev-dependencies]
 divan.workspace = true
+futures.workspace = true
 
 [[bench]]
 name = "core_benches"

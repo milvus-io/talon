@@ -9,7 +9,7 @@ description = "Reusable coordinator and worker data-plane client for Talon"
 
 [dependencies]
 talon-telemetry.workspace = true
-talon-core.workspace = true
+talon-core = { workspace = true, features = ["dns-cache"] }
 talon-transport.workspace = true
 bytes.workspace = true
 futures.workspace = true
