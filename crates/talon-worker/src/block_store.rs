@@ -241,7 +241,7 @@ impl WholeBlockStore {
         std::fs::create_dir_all(&root)?;
         let root = std::fs::canonicalize(root)?;
         let service = crate::catalog::service(lock).map_err(catalog_error)?;
-        let catalog = crate::catalog::Catalog::with_service(
+        let catalog = crate::catalog::Catalog::open_deferred(
             &service,
             &root,
             crate::catalog::transaction_budget(),
@@ -256,6 +256,7 @@ impl WholeBlockStore {
             catalog,
         )?;
         store.standalone = true;
+        store.start_catalog_checkpoints();
         Ok(store)
     }
 
@@ -383,6 +384,15 @@ impl WholeBlockStore {
         &self.root
     }
 
+    pub(crate) fn start_catalog_checkpoints(&self) {
+        self.catalog.start_checkpoints();
+    }
+
+    pub(crate) fn stop_catalog_checkpoints(&self) {
+        self.catalog.stop_checkpoints();
+    }
+
+    #[cfg(test)]
     pub(crate) async fn checkpoint_catalog(&self) -> anyhow::Result<()> {
         self.catalog.checkpoint().await
     }

@@ -1,11 +1,16 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
-use crate::block_key::{BlockIdentity, BlockKey};
-use crate::page_access_store::{AccessSnapshot, PageAccessStore};
+use crate::block_key::BlockKey;
+use crate::index::{CheckpointContended, CheckpointLock};
+use crate::page_access_shard::{
+    self, CheckpointTooLarge, JournalState, FRAME_HEADER, MAX_BYTES, RECORD_HEADER,
+};
+use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
 use crate::page_lifecycle::{
     CheckpointInventory, GcCandidate, PageSnapshot, PagedMutation, SHARDS,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 pub(super) struct CheckpointCursor {
@@ -16,9 +21,36 @@ pub(super) struct CheckpointCursor {
 struct PreparedCheckpoint {
     membership: u64,
     snapshots: Vec<PageSnapshot>,
-    journal: crate::page_access_shard::JournalState,
+    journal: JournalState,
     full: bool,
     bytes: Vec<u8>,
+}
+
+pub(super) struct ShutdownCheckpoint {
+    deadline: tokio::time::Instant,
+    remaining: AtomicUsize,
+}
+
+impl ShutdownCheckpoint {
+    pub(super) fn new(deadline: tokio::time::Instant, bytes: usize) -> Self {
+        Self {
+            deadline,
+            remaining: AtomicUsize::new(bytes),
+        }
+    }
+
+    pub(super) fn can_start(&self) -> bool {
+        tokio::time::Instant::now() < self.deadline
+            && self.remaining.load(Ordering::Relaxed) >= FRAME_HEADER + RECORD_HEADER
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
 }
 
 impl WorkerRuntime {
@@ -118,19 +150,21 @@ impl WorkerRuntime {
                 self.page_lifecycle.checkpoint_recovered(shard);
             }
             for slot in slots {
-                let Some(state) = self.page_lifecycle.recovery_block(slot) else {
+                let Some((address, state)) = self.page_lifecycle.recovery_entry(slot) else {
                     continue;
                 };
-                let id = state.id.materialize();
                 let recovered = match &mut recovered_shard {
-                    Some(shard) => shard.records.remove(&id).unwrap_or_else(|| {
+                    Some(shard) => shard.records.remove(&address).unwrap_or_else(|| {
                         crate::page_access_store::AccessRecovery {
                             corrupt: shard.corrupt,
                             ..Default::default()
                         }
                     }),
                     None if paged.journaled() => Default::default(),
-                    None => PageAccessStore::load(&paged.dir_for(&id), &id, paged.page_size(), now),
+                    None => {
+                        let id = state.id.materialize();
+                        PageAccessStore::load(&paged.dir_for(&id), &id, paged.page_size(), now)
+                    }
                 };
                 let (resident, missing) = state.restore_ages(&recovered.records);
                 if recovered.corrupt {
@@ -140,6 +174,7 @@ impl WorkerRuntime {
                 self.page_gc_metrics.missing.add(missing);
             }
         }
+        self.refresh_checkpoint_metrics();
     }
 
     pub(crate) async fn drain_page_mutations(&self) {
@@ -712,17 +747,28 @@ impl WorkerRuntime {
         while work.next().await.is_some() {}
     }
 
-    /// Explicit flush (including shutdown). Normal background work advances one
+    /// Explicit flush. Normal background work advances one
     /// shard per tick, spreading syncs over the configured checkpoint interval.
     pub async fn checkpoint_access_times(&self) -> CheckpointReport {
-        self.checkpoint_shards(true).await
+        self.checkpoint_shards(true, None).await
     }
 
     pub(crate) async fn checkpoint_next_shard(&self) -> CheckpointReport {
-        self.checkpoint_shards(false).await
+        self.checkpoint_shards(false, None).await
     }
 
-    async fn checkpoint_shards(&self, all: bool) -> CheckpointReport {
+    pub(super) async fn checkpoint_shutdown(
+        &self,
+        budget: Arc<ShutdownCheckpoint>,
+    ) -> CheckpointReport {
+        self.checkpoint_shards(true, Some(budget)).await
+    }
+
+    async fn checkpoint_shards(
+        &self,
+        all: bool,
+        shutdown: Option<Arc<ShutdownCheckpoint>>,
+    ) -> CheckpointReport {
         if self.paged.is_none() || !self.page_lifecycle.tracks_access() {
             return CheckpointReport::default();
         }
@@ -737,11 +783,23 @@ impl WorkerRuntime {
                 cursor.inventory = None;
             }
             for step in 0..if all { SHARDS } else { 1 } {
+                if shutdown.as_ref().is_some_and(|budget| !budget.can_start()) {
+                    break;
+                }
                 let shard = cursor.shard;
                 cursor.shard = (shard + 1) % SHARDS;
                 let remaining = if all { SHARDS - step } else { SHARDS - shard };
-                let _io = runtime.acquire_background_io(None).await;
-                let result = runtime.checkpoint_shard(shard, remaining, &mut cursor.inventory).await;
+                let _io = if shutdown.is_some() {
+                    let Ok(permit) = runtime.background_io_slots().clone().try_acquire_owned() else {
+                        break;
+                    };
+                    Some(permit)
+                } else {
+                    runtime.acquire_background_io(None).await
+                };
+                let result = runtime
+                    .checkpoint_shard(shard, remaining, &mut cursor.inventory, shutdown.as_deref(), MAX_BYTES)
+                    .await;
                 match result {
                     Ok((blocks, bytes)) => {
                         report.blocks += blocks;
@@ -760,25 +818,46 @@ impl WorkerRuntime {
             }
             if all || cursor.shard == 0 {
                 cursor.inventory = None;
-                runtime.refresh_checkpoint_metrics().await;
+                if shutdown.is_none() {
+                    runtime.refresh_checkpoint_metrics();
+                }
             }
             report
         }).await
     }
 
-    async fn checkpoint_shard(
+    pub(super) async fn checkpoint_shard(
         &self,
         shard: usize,
         remaining: usize,
         inventory: &mut Option<CheckpointInventory>,
+        shutdown: Option<&ShutdownCheckpoint>,
+        body_limit: usize,
     ) -> anyhow::Result<(usize, usize)> {
         let paged = self.paged.as_ref().expect("paged TTI");
         let gate = self.page_lifecycle.checkpoint_gate(shard);
-        let _guard = gate.lock().await;
+        let (_guard, lock) = if shutdown.is_some() {
+            let Ok(guard) = gate.try_lock() else {
+                return Ok((0, 0));
+            };
+            (guard, CheckpointLock::Try)
+        } else {
+            (gate.lock().await, CheckpointLock::Wait)
+        };
         let worker = self.clone();
         let mut round_inventory = inventory.take();
         let (round_inventory, prepared) = tokio::task::spawn_blocking(move || {
-            let prepared = worker.prepare_checkpoint(shard, remaining, &mut round_inventory);
+            let prepared =
+                worker.prepare_checkpoint(shard, remaining, &mut round_inventory, lock, body_limit);
+            if lock == CheckpointLock::Wait
+                && prepared
+                    .as_ref()
+                    .is_err_and(|error| error.is::<CheckpointTooLarge>())
+            {
+                // Dropped samples have restored dirty work. Leave tombstones
+                // pending and retry without them in the next full snapshot.
+                worker.page_lifecycle.require_checkpoint_rebuild(shard);
+            }
             (round_inventory, prepared)
         })
         .await
@@ -786,38 +865,61 @@ impl WorkerRuntime {
         // The remaining shards belong to the round, regardless of whether
         // this shard can prepare or publish its checkpoint.
         *inventory = round_inventory;
+        let prepared = match prepared {
+            Err(error) if error.is::<CheckpointContended>() => return Ok((0, 0)),
+            result => result?,
+        };
         let Some(PreparedCheckpoint {
             membership,
             snapshots,
             journal,
             full,
             bytes,
-        }) = prepared?
+        }) = prepared
         else {
             return Ok((0, 0));
         };
         let dir = paged.root().join(format!("{shard:02x}"));
-        let (journal, bytes) = crate::page_access_shard::flush(
+        if let Some(budget) = shutdown {
+            // Charge the complete append before even opening the log. An I/O
+            // error may have written some or all bytes, so never refund it.
+            if !bytes.is_empty() && !budget.reserve(bytes.len()) {
+                return Ok((0, 0));
+            }
+        }
+        let write_budget = shutdown.is_none().then(|| {
+            self.background_budget.clone().unwrap_or_else(|| {
+                crate::background::BackgroundBudget::new(&talon_core::WorkerConfig::default())
+            })
+        });
+        let flushed = page_access_shard::flush(
             &dir,
+            paged.page_size(),
             journal,
             full,
             bytes,
-            self.background_budget.as_deref(),
+            write_budget.as_deref(),
         )
-        .await?;
+        .await;
         let worker = self.clone();
-        let count = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            let (journal, bytes) = match flushed {
+                Ok(published) => published,
+                Err(error) => {
+                    worker.page_lifecycle.require_checkpoint_rebuild(shard);
+                    return Err(error);
+                }
+            };
             let count = snapshots.iter().filter(|sample| sample.resident).count();
             worker.page_lifecycle.set_checkpoint_journal(shard, journal);
             for sample in snapshots {
                 sample.commit();
             }
             worker.page_lifecycle.checkpoint_finished(shard, membership);
-            count
+            Ok((count, bytes))
         })
         .await
-        .expect("access checkpoint completion panicked");
-        Ok((count, bytes))
+        .expect("access checkpoint completion panicked")
     }
 
     fn prepare_checkpoint(
@@ -825,10 +927,15 @@ impl WorkerRuntime {
         shard: usize,
         remaining: usize,
         inventory: &mut Option<CheckpointInventory>,
+        lock: CheckpointLock,
+        body_limit: usize,
     ) -> anyhow::Result<Option<PreparedCheckpoint>> {
         let life = &self.page_lifecycle;
-        let (mut ceiling, mut membership, dirty) = life.checkpoint_start(shard);
-        let (journal, removed) = life.checkpoint_journal(shard, membership);
+        let (mut ceiling, mut membership, dirty) = life.checkpoint_start_with(shard, lock)?;
+        let (journal, removed) = life.checkpoint_journal(shard, membership, lock)?;
+        if matches!(lock, CheckpointLock::Try) && journal.compact() {
+            return Ok(None);
+        }
         let full = dirty && journal.compact();
         if full && inventory.is_none() {
             *inventory = Some(CheckpointInventory::gather(life, shard, remaining));
@@ -848,22 +955,16 @@ impl WorkerRuntime {
         if full {
             // The inventory can predate this gate by many ticks. Capture
             // the shard cut after gathering it, under directory -> shard order.
-            (ceiling, membership, _) = life.checkpoint_start(shard);
+            (ceiling, membership, _) = life.checkpoint_start_with(shard, lock)?;
         }
-        let mut retry = journal;
-        retry.full = true;
-        life.set_checkpoint_journal(shard, retry);
         let mut snapshots = Vec::new();
-        let mut size = 24;
+        let mut remaining_bytes = body_limit
+            .checked_sub(removed.len() * RECORD_HEADER)
+            .ok_or(CheckpointTooLarge)?;
         let mut sample_slot = |slot| -> anyhow::Result<()> {
-            if let Some(snapshot) = life.checkpoint_snapshot(
-                shard,
-                slot,
-                full,
-                membership,
-                &self.page_clock,
-                &mut size,
-            )? {
+            if let Some(snapshot) =
+                life.checkpoint_snapshot(shard, slot, full, membership, lock, &mut remaining_bytes)?
+            {
                 snapshots.push(snapshot);
             }
             Ok(())
@@ -877,7 +978,7 @@ impl WorkerRuntime {
         // used for deltas. Inventory slots have already had their sample.
         let mut cursor = 0;
         while cursor < ceiling {
-            for slot in life.checkpoint_dirty_slots(shard, &mut cursor, ceiling) {
+            for slot in life.checkpoint_dirty_slots(shard, &mut cursor, ceiling, lock)? {
                 if slots.binary_search(&(slot as u32)).is_err() {
                     sample_slot(slot)?;
                 }
@@ -888,36 +989,30 @@ impl WorkerRuntime {
         }
         let paged = self.paged.as_ref().expect("paged TTI");
         let dir = paged.root().join(format!("{shard:02x}"));
-        if !dir.exists() && snapshots.iter().all(|sample| !sample.resident) {
-            for sample in snapshots {
-                sample.commit();
+        if !dir.try_exists()? && snapshots.iter().all(|sample| !sample.resident) {
+            if matches!(lock, CheckpointLock::Wait) {
+                for sample in snapshots {
+                    sample.commit();
+                }
+                life.checkpoint_finished(shard, membership);
             }
-            life.checkpoint_finished(shard, membership);
             return Ok(None);
         }
-        let bytes = if full {
-            crate::page_access_shard::encode(
-                paged.page_size(),
-                snapshots
-                    .iter()
-                    .filter(|sample| sample.resident)
-                    .map(|sample| (sample.block.view(), &sample.snapshot)),
-            )?
-        } else {
-            let empty = AccessSnapshot {
-                revision: 0,
-                sampled_at: self.page_clock.now(),
-                records: Vec::new(),
-            };
-            crate::page_access_shard::encode_delta(
-                paged.page_size(),
-                removed.iter().map(|id| (id.view(), &empty, true)).chain(
+        let bytes = page_access_shard::prepare(
+            &dir,
+            paged.page_size(),
+            journal,
+            full,
+            removed
+                .into_iter()
+                .map(|address| (address, &[][..], true))
+                .chain(
                     snapshots
                         .iter()
-                        .map(|sample| (sample.block.view(), &sample.snapshot, sample.replace)),
+                        .filter(|sample| !full || sample.resident)
+                        .map(|sample| (sample.address, sample.records.as_slice(), sample.replace)),
                 ),
-            )?
-        };
+        )?;
         Ok(Some(PreparedCheckpoint {
             membership,
             snapshots,
@@ -927,11 +1022,16 @@ impl WorkerRuntime {
         }))
     }
 
-    async fn refresh_checkpoint_metrics(&self) {
+    fn refresh_checkpoint_metrics(&self) {
         let (remaining, since) = self.page_lifecycle.dirty_summary();
         let oldest = since.map_or(0, |since| self.page_clock.now().saturating_sub(since));
         self.page_gc_metrics.dirty_blocks.set(remaining as f64);
         self.page_gc_metrics.dirty_age.set(oldest as f64 / 1000.0);
+        let (deletions, rebuilds) = self.page_lifecycle.checkpoint_backlog();
+        self.page_gc_metrics.pending_deletions.set(deletions as f64);
+        self.page_gc_metrics
+            .pending_rebuild_shards
+            .set(rebuilds as f64);
     }
 }
 
@@ -1277,10 +1377,11 @@ mod tests {
         drop(worker);
         drop(catalog);
 
-        let (worker, _, _) = runtime(root.path());
+        let (worker, catalog, _) = runtime(root.path());
         let state = worker.page_lifecycle.block(&id);
         assert_eq!(state.last_access(0), Some(now));
         assert_eq!(state.last_access(2), Some(now + 1));
+        let disk = catalog.disk_id("paged", &id).unwrap().unwrap();
         let candidate = state.candidate(PageIndex(0)).unwrap();
         assert!(worker.evict_page_candidate(candidate, 2).await.is_some());
         assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
@@ -1293,7 +1394,9 @@ mod tests {
         let dir = paged.root().join(format!("{shard:02x}"));
         let snapshot =
             crate::page_access_shard::load(&dir, shard, paged.page_size(), now + 1).unwrap();
-        assert!(!snapshot.records.contains_key(&id));
+        assert!(!snapshot
+            .records
+            .contains_key(&page_access_shard::Address::Catalog(disk)));
         assert_eq!(worker.page_lifecycle.dirty_summary(), (0, None));
     }
 

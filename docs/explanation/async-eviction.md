@@ -72,17 +72,19 @@ disables that rate limit. MB means 1,000,000 bytes.
   directory stripe lock, then revalidates the directory before unlinking; rate
   waits do not block foreground fills in unrelated blocks on that stripe.
 
-Limits apply to scheduled maintenance and its final checkpoint flush. Startup
-recovery and foreground request/capacity work are outside these shared budgets.
+Limits apply to scheduled maintenance. Startup recovery and foreground
+request/capacity work are outside these shared budgets.
 Fair admission does not preempt a running invocation; a slow filesystem operation or
 low rate can delay other tasks, especially with task concurrency set to one.
 
 The scheduler stops admitting work on shutdown, finishes admitted invocations, drains
-owned mutations, then flushes dirty access metadata with the same disk budget.
-Admission stops as soon as the worker starts draining requests. Maintenance and
-the final checkpoint share the process's 20-second drain deadline with request
-and control handling. If the deadline expires, the process exits while retaining
-the cache-directory lock until termination; restart uses the last valid checkpoint.
+owned mutations, then gives advisory access deltas a shared one-second window.
+Paged deltas share 16 MiB across namespaces and scopes and try to acquire I/O
+slots without waiting. A shard that starts within the window can finish after
+it. Maintenance and access flushes share the process's 20-second drain deadline
+with request and control handling. If that deadline expires, the process exits
+while retaining the cache-directory lock until termination. Restart uses the
+last valid snapshot and replays the durable tail.
 Dropping the scheduler handle also stops admission and lets active batches finish.
 
 Metrics `talon_worker_background_task_active`,
@@ -253,4 +255,6 @@ dirty timestamp update per page/checkpoint registers its block; subsequent reads
 only update page atomics. Snapshot preparation consumes summaries before sampling,
 restoring them on failure, and preserves concurrent changes for the next pass.
 Dirty metrics traverse these summaries instead of rescanning every resident page.
-A dirty shard still writes its complete atomic snapshot; the disk format is unchanged.
+An initialized shard normally appends sparse `TLNPAL03` deltas for dirty pages,
+block replacements, and deletions. Rebuild and compaction publish a full compact
+`TLNSHR04` snapshot and reset the delta log.

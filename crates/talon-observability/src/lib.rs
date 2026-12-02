@@ -122,6 +122,8 @@ mod tests {
         "talon_worker_page_access_checkpoint_timestamp_seconds",
         "talon_worker_page_access_dirty_blocks",
         "talon_worker_page_access_oldest_dirty_seconds",
+        "talon_worker_page_access_pending_deletions",
+        "talon_worker_page_access_pending_rebuild_shards",
         "talon_worker_page_cleanup_errors_total",
         "talon_worker_page_cleanup_pending",
         "talon_worker_page_cleanup_scan_timestamp_seconds",

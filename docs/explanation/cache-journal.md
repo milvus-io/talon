@@ -180,7 +180,8 @@ Complete/Resolve records, pending intents, allocation accounting and startup
 reconciliation by exact data path. Begin and Complete/Resolve request `Durable`.
 Its business admission permit spans Begin, data I/O and Complete. Pending
 transaction IDs are explicit snapshot payload fields, not overloaded snapshot
-frame LSNs. Startup resolves pending operations and checkpoints before serving.
+frame LSNs. Startup appends each Resolve durably before serving. Periodic
+catalog checkpoints start after the residency index and access ages are restored.
 Whole and paged stores share this stream's failure status: a failed file mutation
 stops further catalog mutations until restart. Failed eviction preserves runtime
 residency and accounting. Small-store streams remain independent.
@@ -194,17 +195,16 @@ prefix without sealing the active segment. Snapshots retain its durable end and
 any pending tail; startup trims the tail before durably finalizing the prefix.
 Small Store starts checkpoints after catalog activation and payload
 reconciliation. Shutdown stops snapshots, attempts every stream's durable
-payload seal, then flushes bounded access deltas before the catalog checkpoint.
-Small objects are not also recorded in
-the paged catalog. Each adapter decides which state is safe to recover.
+payload seal, then flushes bounded advisory access deltas. On restart, catalog
+replay includes the durable WAL tail. Small objects have their own catalog. Each adapter decides which state is safe to recover.
 
 Background rate/I/O budgets belong to Worker policy. Shared snapshot/cleanup
 uses an optional crate-independent `Maintenance` hook whose futures run locally
 on the journal runtime (including its timers); it must not import
 Worker types or charge foreground log commits to the maintenance budget.
 Namespace initialization attaches the same Worker budget to each scoped
-catalog and its small-store stream before their writers start, including
-automatic checkpoints of a recovered tail and reconciliation checkpoints.
+catalog and its small-store stream before their writers start. The budget
+also covers automatic checkpoints of a recovered tail.
 Background startup preserves
 the namespace budget instead of replacing the default small-store budget.
 Small-store pressure reclamation checkpoints journal history when payload
@@ -244,7 +244,8 @@ runs per mode produced these median cache-recovery times:
 | Small store disabled | 20.975 s | 21.072 s |
 
 Cold runs used `sync` and Linux `drop_caches=3`, not a VM restart. All runs
-followed clean shutdown checkpoints. Capacity was 400 GiB, pages 1 MiB, blocks
+followed clean shutdown checkpoints in the earlier persistence implementation.
+Capacity was 400 GiB, pages 1 MiB, blocks
 256 MiB and segments 64 MiB. L1, TTI, stale GC and ownership GC were disabled;
 background byte throttling was disabled for checkpoint completion. Each of the
 twelve timed runs restored every object, and four groups of 17,123 sampled

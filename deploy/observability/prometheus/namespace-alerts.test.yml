@@ -24,15 +24,33 @@ tests:
         values: '0+0x20'
       - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="z"}'
         values: '0+0x20'
+      - series: 'talon_worker_page_access_checkpoint_interval_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '60+0x20'
+      - series: 'talon_worker_page_access_checkpoint_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_pending_deletions{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-deletion"}'
+        values: '0+0x5 1+0x14'
+      - series: 'talon_worker_page_access_checkpoint_interval_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '60+0x20'
+      - series: 'talon_worker_page_access_checkpoint_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_oldest_dirty_seconds{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '0+0x20'
+      - series: 'talon_worker_page_access_pending_rebuild_shards{instance="worker-1",job="talon-worker",namespace="a",access_scope="credential-rebuild"}'
+        values: '0+0x5 1+0x14'
       - series: 'talon_worker_page_cleanup_scan_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="a"}'
         values: '0+0x20'
       - series: 'talon_worker_page_cleanup_scan_timestamp_seconds{instance="worker-1",job="talon-worker",namespace="z"}'
         values: '0+60x20'
     alert_rule_test:
-      - eval_time: 8m
+      # Scoped work arrives at 6m with zero oldest age and worker uptime above the threshold.
+      - eval_time: 7m
         alertname: TalonPageAccessCheckpointLag
         exp_alerts:
-          - exp_labels:
+          - &startup_backlog
+            exp_labels:
               instance: worker-1
               job: talon-worker
               namespace: a
@@ -40,7 +58,33 @@ tests:
               component: worker
             exp_annotations:
               summary: Page access checkpoints lag on worker-1
-              description: 'Access records remain unsaved beyond three checkpoint periods; restart can cause early eviction and origin traffic. Check disk space, permissions and I/O latency.'
+              description: 'For two minutes, either the oldest pending work exceeded three checkpoint intervals, or work was pending and time since durable checkpoint progress exceeded that threshold. Before the first checkpoint, the latter branch uses worker uptime. Restart can cause early eviction and origin traffic.'
+              runbook_url: https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag
+      - eval_time: 8m
+        alertname: TalonPageAccessCheckpointLag
+        exp_alerts:
+          - *startup_backlog
+          - exp_labels:
+              instance: worker-1
+              job: talon-worker
+              namespace: a
+              access_scope: credential-deletion
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: Page access checkpoints lag on worker-1
+              description: 'For two minutes, either the oldest pending work exceeded three checkpoint intervals, or work was pending and time since durable checkpoint progress exceeded that threshold. Before the first checkpoint, the latter branch uses worker uptime. Restart can cause early eviction and origin traffic.'
+              runbook_url: https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag
+          - exp_labels:
+              instance: worker-1
+              job: talon-worker
+              namespace: a
+              access_scope: credential-rebuild
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: Page access checkpoints lag on worker-1
+              description: 'For two minutes, either the oldest pending work exceeded three checkpoint intervals, or work was pending and time since durable checkpoint progress exceeded that threshold. Before the first checkpoint, the latter branch uses worker uptime. Restart can cause early eviction and origin traffic.'
               runbook_url: https://github.com/milvus-io/talon/blob/main/docs/operations/runbook.md#page-access-checkpoint-lag
       - eval_time: 21m
         alertname: TalonPageCleanupScanStalled

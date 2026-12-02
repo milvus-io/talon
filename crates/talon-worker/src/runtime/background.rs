@@ -141,6 +141,9 @@ impl WorkerBackground {
                         ) {
                             namespace.checkpoint_next_shard().await;
                         }
+                        if *stop.borrow() {
+                            break;
+                        }
                         if due(
                             &last_small,
                             &namespace,
@@ -260,15 +263,11 @@ impl WorkerBackground {
     pub fn begin_shutdown(&self) {
         self.scheduler.begin_shutdown();
         self.worker.default_runtime().stop_background_heads();
-        for namespace in self.worker.namespace_runtimes() {
-            if let Some(small) = &namespace.small {
-                small.stop_checkpoints();
-            }
-        }
+        self.worker.stop_storage_checkpoints();
     }
 
-    /// Stop admission, finish active maintenance and owned mutations, then flush access metadata
-    /// using the same disk budget. External process shutdown deadlines still apply.
+    /// Drain active maintenance and durable payload mutations, then give
+    /// advisory access ages a shared shutdown window.
     pub async fn shutdown(self) {
         self.begin_shutdown();
         self.scheduler.shutdown().await;
@@ -287,7 +286,7 @@ impl WorkerBackground {
                 }
             }
         }
-        // All namespaces share one short window for advisory Small Store deltas.
+        // Small Store and paged access deltas share the deadline across namespaces.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         for namespace in &namespaces {
             if let Some(small) = &namespace.small {
@@ -301,11 +300,15 @@ impl WorkerBackground {
                 }
             }
         }
+        let budget = Arc::new(super::page_maintenance::ShutdownCheckpoint::new(
+            deadline,
+            16 << 20,
+        ));
         for namespace in namespaces {
-            namespace.checkpoint_access_times().await;
-            if let Err(error) = namespace.checkpoint_catalog().await {
-                tracing::error!(%error, "cache catalog shutdown checkpoint failed");
+            if !budget.can_start() {
+                break;
             }
+            namespace.checkpoint_shutdown(budget.clone()).await;
         }
     }
 }

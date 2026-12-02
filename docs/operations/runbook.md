@@ -296,13 +296,16 @@ under real traffic.
 
 ### page-access-checkpoint-lag
 
-**Alert:** `TalonPageAccessCheckpointLag` (warning) — dirty page access records
-remain unsaved beyond three configured checkpoint intervals for >2m. A restart
-can recover older access times and cause early eviction and extra origin reads.
+`TalonPageAccessCheckpointLag` warns after two minutes of either overdue dirty
+records or pending work without durable progress for three checkpoint intervals.
+Before the first successful checkpoint, the second condition uses Worker uptime.
+A restart can recover older access times and cause early eviction and extra origin reads.
 
 1. Check checkpoint error logs and
    `talon_worker_page_access_checkpoint_errors_total` alongside dirty age and
-   the last successful checkpoint timestamp.
+   the last successful checkpoint timestamp. Check
+   `talon_worker_page_access_pending_deletions` and
+   `talon_worker_page_access_pending_rebuild_shards` for work without dirty pages.
 2. Check free disk space, inodes, cache-root permissions, and file/directory
    sync latency. Restore filesystem access so scheduled checkpoints can retry.
 3. Confirm dirty age falls and the checkpoint timestamp advances after recovery.

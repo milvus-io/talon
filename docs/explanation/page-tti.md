@@ -133,23 +133,20 @@ paged/
       1.page
 ```
 
-page 数据文件格式不变。新快照用 `TLNSHR02` magic 和 generation 包裹原有 `TLNSHR01` 编码：page size、block 数量、
-长度前缀的 block 访问记录及整个文件的 XXH3-64 校验和。每条 block 记录沿用
-`TLNACC01` version 1 编码：完整 BlockId、page size、revision、采样 Unix ms、
-按 page index 排序的 `(u32 page, u64 last_access_ms)` 列表及独立校验和。
-恢复拒绝错误分片、重复 block、重复/越界 page、格式错误和部分损坏的快照。
-单分片快照主体上限为 64 MiB；超限保留 dirty 状态并报告 checkpoint 错误，不截断记录。
-`access.log` 使用 `TLNPAL01` magic 和相同 generation；每个 frame 带长度、XXH3-64 校验、
-合并/替换标记及上述 block 记录。普通访问合并脏 page 时间，结构变化替换整个 block，
-空替换记录删除 block。恢复先读基线，再顺序应用同 generation 的日志；不完整的 EOF frame
-保留此前有效记录，完整 frame 校验失败则丢弃本分片的访问时间。未来时间的增量使对应
-page 的旧时间失效，不退回基线中的旧值。旧 `TLNSHR01` 快照可读；降级版本不能读取
-新格式，可能提前回收缓存，但不影响 payload 格式。
+分片快照 `TLNSHR04` 和日志 `TLNPAL03` 都有 generation 和 page size。
+每个 block 记录使用固定长度的地址（类型字节与 64 位 `DiskId`）、操作类型和 page 数量，
+随后是按索引排序的稀疏 `(u32 page, u64 last_access_ms)`。独立 store 使用同目录名的哈希地址。
+快照有整文件 XXH3-64 校验，每次增量写入一条带长度和 XXH3-64 校验的分片日志记录。
+普通访问合并脏 page 的时间，结构变化替换整个 block 的年龄，空替换删除该地址的记录。
+单分片快照或单次增量的主体上限为 64 MiB，超限报告错误并保留待保存状态。
 
-启动时逐分片恢复访问时间；page 驻留状态来自 catalog replay。
-新文件不存在、损坏、缺少某条记录或包含未来时间时，该 page 没有有效访问时间，
-可由 TTI 回收，不会通过逐 block 打开旧 `access.meta` 恢复。
-独立旧格式 store 的兼容读取仍保留，但不用于 namespace Worker 的启动。
+启动先恢复 catalog 的驻留索引，再逐分片加载访问时间。只有同 generation 的日志可以应用到快照。
+日志尾部不完整时保留完整前缀，完整记录校验失败时丢弃该分片的年龄。未来时间会使对应 page
+的年龄无效。恢复只向 catalog 中现存的匹配 `DiskId` 和 page 写回年龄。
+
+旧 `TLNSHR01`、`TLNSHR02` 和 `TLNPAL01` 中的年龄在升级时被视为未知。
+普通后台周期会重建分片，现有 payload 仍可命中。开启 TTI 时，未知年龄的 page
+可能被提前回收。namespace Worker 启动不扫描旧 `access.meta`。
 
 访问只修改内存。索引的现有 page 策略条目同时持有稳定 page handle，L1/L2/sendfile
 命中在同一次索引查询中取得读取保护，不再查询生命周期 registry 或 block 内的 page 表。
@@ -169,13 +166,13 @@ TTI 开启时，每次成功读取仍取单调锚定时间；单次 sendfile 范
 后台通过[统一调度器](async-eviction.md)轮转 256 个分片，每批处理一个分片；
 批次完成后等待配置周期的 1/256（最小 1 ms）。同一 Worker 同时只有一个 checkpoint，
 写入按 64 KiB 分块，使用共享 `background_io_max_mb_per_sec` 预算，默认 8 MB/s（十进制）；
-实际全轮耗时可能因 I/O、数据规模和调度超过配置周期。显式 flush 和关闭时遍历全部
-分片，不等待后台 tick；关闭时保留共享预算，独立显式 flush 使用默认字节速率限制。未变脏且成员未变化的分片在构造快照前返回，不遍历 page，也不写盘。
+实际全轮耗时可能因 I/O、数据规模和调度超过配置周期。显式 flush 遍历全部分片。
+未变脏且成员未变化的分片在构造快照前返回。
 
-常规 flush 从现有 dirty 摘要中分批取得 block，每批最多 64 个，不扫描同分片的冷 block。
-在脏 block 内仍遍历其 page 状态以采样，但只编码脏 page；所以 CPU 成本取决于脏 block
-包含的 page 数量，写入量取决于脏 page 数量及 block 身份。结构变化发送完整 block 替换记录。
-已退役 block 的删除记录单独排队，每分片估算上限 1 MiB；溢出转为全量基线。
+常规 flush 从 dirty 摘要取得 block，每次持有索引锁最多采样 64 页，并在下一批采样前核对 block 实例。
+采样、完整分片编码与校验在 blocking 线程完成，然后才发布到磁盘。
+访问增量只编码脏 page，结构变化发送完整替换。每分片保留最多 8192 条已退役 block 的
+删除记录，溢出时重建基线。
 
 首次保存、启动后的首次 flush、写入失败后的重试和删除队列溢出会构造完整分片基线。
 日志达到 `max(1 MiB, ceil(基线大小 / 2))` 后，下次有待保存变化时合并为新基线；因此不再每分钟
@@ -247,13 +244,20 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
 - 启动先扫描 page、恢复访问时间和记账，再启动服务及后台任务。过期数据限速清理，
   不等待清空才接收请求。临时访问文件不作为有效 checkpoint；上述残留扫描会在启动时
   尝试一整轮，失败的路径留给后台重试。
-- 正常退出停止新后台调度，等待已有 mutation，尽力做最终 checkpoint，整体预算 10 秒。
-  最终保存不保证覆盖并发尾部请求；超时或 SIGKILL 都按最近有效 checkpoint 恢复。
+- 正常退出等待已接纳的维护和 mutation，随后各 namespace/scope 的 Small Store 和 paged
+  访问增量共享 1 秒窗口。Paged 增量另共用 16 MiB 写入额度。每个分片开始前检查时间，
+  跳过需要重建、合并或无法立即取得锁和 I/O 槽的分片。增量在打开日志前按完整编码大小
+  扣减额度，写入失败也会消耗额度。额度不足时可继续尝试后续分片。最终 paged 写入
+  使用此额度，定期任务继续使用共享字节限速。
+- 已开始的分片会完成采样、写入和同步，可能超过 1 秒。退出采样不清除 page 的 dirty 位，
+  因此遇到锁竞争或额度不足可以直接跳过。Worker 的 20 秒总退出时限适用于整个流程。
 - 同磁盘重启/failback 保留已保存年龄，incarnation、注册和 placement 变化不续期。
 - 新磁盘/其他 Worker 使用自己的缓存状态，miss 按现有路径回源；没有访问时间广播。
 - Coordinator 断连或后端暂不可用不暂停 TTI。后端不可用时，失去的缓存无法保证立即回填。
 - 初次开启时旧 page 没有访问记录，可能集中回收。按 Worker 小批开启并观察回源压力。
-- 回滚旧版后不执行 TTI；再次升级不补偿旧版或 TTI 关闭期间未保存的访问。
+- 回滚到无法读取 `TLNSHR04` 的版本后，已有缓存 payload 仍可读取，但新格式保存的年龄会变为未知。
+  如果回滚目标启用了 TTI，未知年龄会被视为已过期，可能提前回收缓存并增加回源流量。
+  回滚时按[滚动升级指南](../how-to/rolling-upgrade.md)在 canary 上观察提前回收和回源流量。
 - 当前服务使用首个 cache dir，本功能不新增多磁盘调度。
 
 <a id="diagnostics"></a>
@@ -266,8 +270,8 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
 - `tti_seconds`：配置的空闲过期时长；`0` 表示关闭按空闲时间回收。
 - `gc_reclaimed_total`、`gc_reclaimed_bytes_total`：成功回收；`reason=tti|capacity|superseded|backend_deleted|ownership`；`ownership` 来自stale GC 中的[归属清理任务](ownership-gc.md)。
 - `gc_delete_errors_total`、`gc_pending_retries`：删除故障和最近完整扫描看到的重试量。
-- `access_dirty_blocks`、`access_oldest_dirty_seconds`：从 dirty block 摘要统计的待保存状态，
-  包含待持久化的删除；无需再次遍历全部 pages。
+- `access_dirty_blocks`、`access_oldest_dirty_seconds`：待保存的 dirty block 数量和最早变更的年龄。
+- `access_pending_deletions`、`access_pending_rebuild_shards`：待保存的 block 删除数和待重建分片数。
 - `access_checkpoint_bytes_total`、`access_checkpoint_errors_total`、
   `access_checkpoint_timestamp_seconds`：保存流量、失败和最近成功时间。
 - `access_recovery_missing_total`、`access_recovery_corrupt_total`、
@@ -280,7 +284,8 @@ Worker 实际 Ready 并成功读取已有缓存，并覆盖异常退出恢复、
 残留清理持续失败或 15 分钟未完成一轮扫描时告警，持续时间均为 5 分钟。
 大容量缓存可能需要调整扫描预算或告警阈值；未知文件保留，需要人工确认后处理。
 
-checkpoint 年龄超过三个周期、扫描一轮超过 TTI 的 10%、删除持续失败或重试增长时告警。
+持续两分钟存在超龄 dirty block，或有待保存的工作且进度距上次成功已经超过三个 checkpoint
+周期时告警。从未成功时用 Worker 运行时间判断。
 这些是后台遍历观测值，并非每次访问同步维护的精确全局快照。
 
 保存故障先检查目录权限、磁盘空间、I/O 延迟及 fsync 错误；它不停止活进程的内存 TTI，

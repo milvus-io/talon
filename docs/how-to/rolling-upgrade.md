@@ -82,8 +82,8 @@ clients still use discovered individual Worker addresses.
 
 SIGTERM first closes request admission (including persistent sockets), removes
 readiness and withdraws this instance. Accepted requests and background disk
-mutations drain, access metadata is checkpointed, and the directory lock is
-released on exit. The runtime budget is 20 seconds; manifests allow 45 seconds
+mutations drain, advisory access deltas get a short flush window, and the
+directory lock is released on exit. The runtime budget is 20 seconds; manifests allow 45 seconds
 for termination. A deadline overrun terminates the whole process while the lock
 is still held, followed by normal crash recovery. Unacknowledged business writes
 may have uncertain outcomes and must not be blindly retried.
@@ -100,6 +100,12 @@ At each ordinal check:
 - Previously cached, valid bytes remain hits. Compare origin GET counts before
   and after restart; separate TTI expiry, eviction and corruption from identity
   changes. Check unavailable/timeout rates and caller fallback independently.
+
+The compact paged access format starts with unknown ages when upgrading from
+`TLNSHR01` or `TLNSHR02` with `TLNPAL01`. Existing payloads remain readable
+from the catalog. A rollback also leaves ages from the newer format unknown.
+If TTI is enabled, monitor early eviction and origin traffic on the canary
+while normal checkpoints rebuild the access metadata.
 
 Use `/api/v1/worker-discovery` for retained instance state; `/api/v1/nodes` remains
 the legacy leased-node view and is not the retained Worker inventory. Metrics
