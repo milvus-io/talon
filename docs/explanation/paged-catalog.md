@@ -111,10 +111,17 @@ Prepare/Commit names here correspond to the encoded `Begin`/`Complete` records.
 Store registration records page geometry. The first completed put creates the
 block record; removal of the last page retires that record. Snapshot block
 records contain block identity, Disk ID, logical length and page allocations.
-The Disk ID format encodes each block in one or more chunks of at most 1,024
-pages, so even the largest legal geometry stays below the journal frame limit.
-Continuation chunks must match the identity, Disk ID and length and advance
-beyond the previous page. Duplicates and out-of-order chunks fail recovery.
+A binary header records store geometry and counts logical rows and pending
+intents. Recovery uses the row count to reserve the lookup table, with the
+initial reservation capped at 1,048,576 rows before the counts are verified.
+Subsequent reservations grow with the restored rows. Row frames batch up to
+1,024 chunks with a batch-local dictionary of backends, buckets and object
+directory prefixes. A batch decodes independently and normally expands to at
+most 128 KiB. A large key may occupy its own frame up to the journal limit.
+Each block spans one or more chunks of at most 1,024 pages. Continuations must
+match the preceding identity, Disk ID and length and advance beyond the last
+page. Recovery rejects invalid lengths, prefix indices, row order and counts
+before journal replay begins.
 
 If a data mutation or journal operation fails, further catalog mutations fail
 until restart. This conservative boundary prevents reuse of a path with an
@@ -127,10 +134,26 @@ accepted work.
 The shared engine's `CURRENT` explicitly selects the authoritative snapshot and
 all logs required for recovery. Their discovery never lists the catalog or data
 directories. Common framing protects version, lengths, LSN/ordinal and payload;
-the adapter owns its JSON record schema. Complete checksum, schema, geometry or
-LSN failures stop recovery. Only an incomplete physical final-log tail can be
-truncated. Snapshot ordinal is separate from the journal LSN: pending transaction
-IDs are explicit fields of snapshot records.
+the adapter owns the catalog payload schema. The binary WAL uses fixed-size
+integers and length-prefixed UTF-8 identity fields. Admission obtains its exact
+payload size from string lengths and record fields before encoding. Complete
+checksum, schema, geometry or LSN failures stop recovery. Only an incomplete
+physical final-log tail can be truncated. Snapshot ordinal is separate from the
+journal LSN. Pending transaction IDs are explicit fields of snapshot records.
+
+An upgrade reads the previous Disk ID JSON snapshot and WAL in place. New WAL
+records are binary, so replay can encounter both encodings in one log. The
+first successful checkpoint publishes the binary snapshot and retains the
+required WAL tail under the same publication protocol. Payload paths and Disk
+IDs survive the upgrade. Incompatible formats older than the Disk ID catalog
+still follow the cache reset contract above.
+
+A JSON-only Worker rejects a cache after the first binary record becomes part
+of its recovery set, whether in the WAL or the snapshot. With
+`reset_incompatible_cache=false`, rollback fails startup and leaves payloads
+in place. With the setting enabled, the usual incompatible-cache reset discards
+cached payloads and metadata while preserving Worker identity. Use a separate
+empty cache root for a rollback that keeps the upgraded cache available.
 
 Recovery loads the snapshot, replays consecutive journal LSNs, then reconciles
 unfinished intents before serving traffic:
@@ -172,12 +195,15 @@ in journal options. Encoded replay bytes and pending batches are bounded.
 
 After replay and intent reconciliation, the runtime index attaches to the same
 directory used by the writer. Attachment restores Whole shadows whose Paged
-rows were deleted and initializes visible residency totals. The runtime
-initializes capacity policy state on the recovered rows before serving traffic.
-For ordinary residency, CLOCK walks occupied directory slots and examines the
-resident units in each slot. Namespace and scope discovery and access-time shard
-restoration still run at startup. Access timestamps remain sampled in
-`access.shard`. Ordinary read hits do not write residency log records.
+rows were deleted, then initializes visible residency, CLOCK membership and
+page age storage in one pass over the recovered rows. It updates capacity
+totals in one operation and builds a per-shard Disk ID to slot lookup for
+advisory access replay. Each shard keeps a checksummed `access.shard` and a
+matching-generation `access.log`. After validation and replay, recovered ages
+are applied only to pages still resident under the same Disk ID. Legacy or
+corrupt access checkpoints leave ages unknown and trigger a rebuild.
+Ordinary read hits do not write residency log records. See
+[page TTI](page-tti.md) for the access checkpoint lifecycle.
 
 Catalog deletion and recovery clean up the `disk-*.pages` directories.
 Background file cleanup still handles legacy empty directories and old temporary

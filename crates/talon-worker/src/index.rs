@@ -19,7 +19,7 @@ use crate::small_store::key::{SmallIdentity, SmallRef};
 mod catalog;
 mod compact_policy;
 mod directory;
-pub(crate) use directory::Directory;
+pub(crate) use directory::{Directory, PagedAccessRecovery};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};

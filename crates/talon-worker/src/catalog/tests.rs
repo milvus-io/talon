@@ -1273,3 +1273,278 @@ fn whole_geometry_rejects_page_operations_and_malformed_snapshots() {
         vec![(None, 4096)]
     );
 }
+
+#[test]
+fn binary_wal_lengths_are_exact_for_every_record_shape() {
+    let mut id = block(u64::MAX);
+    id.object.bucket = "桶".into();
+    id.object.object_path = "目录/\0/路".into();
+    id.version = Version::new("v\0é");
+    let mut records = vec![
+        Record::WholeStore {
+            path: "whole".into(),
+            page_size: 0,
+        },
+        Record::PagedStore {
+            path: "paged".into(),
+            page_size: 4,
+        },
+        Record::Complete {
+            transaction: 19,
+            allocated: u64::MAX,
+        },
+        Record::Resolve { transaction: 19 },
+    ];
+    for operation in [
+        Operation::Put { page: 3, len: 16 },
+        Operation::PutWhole { len: 16 },
+        Operation::DeletePage { page: 3 },
+        Operation::DeleteBlock,
+    ] {
+        for shard in [None, Some(200)] {
+            for disk_id in [None, DiskId::new(17, 200).ok()] {
+                records.push(Record::Begin {
+                    intent: model::Intent {
+                        store: "paged".into(),
+                        block: id.clone(),
+                        operation: operation.clone(),
+                        shard,
+                        disk_id,
+                    },
+                });
+            }
+        }
+    }
+    for record in records {
+        let bytes = State::encode(&record).unwrap();
+        assert_eq!(bytes.len(), State::encoded_len(&record).unwrap());
+        let json = serde_json::to_vec(&record).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&State::decode(&bytes).unwrap()).unwrap(),
+            json
+        );
+        assert_eq!(
+            serde_json::to_vec(&State::decode(&json).unwrap()).unwrap(),
+            json
+        );
+        if !matches!(
+            record,
+            Record::WholeStore { .. } | Record::PagedStore { .. }
+        ) {
+            assert!(State::decode(&bytes[..bytes.len() - 1]).is_err());
+            let mut trailing = bytes.to_vec();
+            trailing.push(0);
+            assert!(State::decode(&trailing).is_err());
+        }
+    }
+}
+
+/// Emit the old adapter payloads through the real framing and CURRENT writer.
+#[derive(Default)]
+struct JsonCatalog {
+    state: State,
+    snapshot: Vec<Bytes>,
+}
+
+impl Machine for JsonCatalog {
+    const APPLY_AFTER_SYNC: bool = true;
+    type Record = Record;
+    type SnapshotRecord = model::SnapshotRecord;
+    type Snapshot = std::vec::IntoIter<std::io::Result<Bytes>>;
+
+    fn encoded_len(record: &Record) -> std::io::Result<usize> {
+        Self::encode(record).map(|bytes| bytes.len())
+    }
+
+    fn encode(record: &Record) -> std::io::Result<Bytes> {
+        serde_json::to_vec(record)
+            .map(Bytes::from)
+            .map_err(model::invalid)
+    }
+
+    fn decode(bytes: &[u8]) -> std::io::Result<Record> {
+        serde_json::from_slice(bytes).map_err(model::invalid)
+    }
+
+    fn apply(&mut self, lsn: u64, record: Record) -> std::io::Result<()> {
+        self.state.apply(lsn, record)
+    }
+
+    fn snapshot(&self) -> std::io::Result<Self::Snapshot> {
+        Ok(self
+            .snapshot
+            .iter()
+            .cloned()
+            .map(Ok)
+            .collect::<Vec<_>>()
+            .into_iter())
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> std::io::Result<Self::SnapshotRecord> {
+        serde_json::from_slice(bytes).map_err(model::invalid)
+    }
+
+    fn restore(&mut self, record: Self::SnapshotRecord) -> std::io::Result<()> {
+        self.state.restore(record)
+    }
+}
+
+#[tokio::test]
+async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint() {
+    use model::{Block, Intent, SnapshotRecord};
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let scope = root.path();
+    let catalog_path = scope.join(DIRECTORY);
+    let id = block(0);
+    let shard = crate::page_lifecycle::disk_shard(&id) as u8;
+    let disk_id = DiskId::new(2, shard).unwrap();
+    let page_path = crate::paged_store::disk_dir(&scope.join("paged"), disk_id);
+    std::fs::create_dir_all(&page_path).unwrap();
+    for (page, data) in [(0, b"base"), (1, b"tail"), (2, b"lose")] {
+        std::fs::write(page_path.join(format!("{page}.page")), data).unwrap();
+    }
+    let intent = |page| Intent {
+        store: "paged".into(),
+        block: id.clone(),
+        operation: Operation::Put { page, len: 16 },
+        shard: Some(shard),
+        disk_id: None,
+    };
+    let fixture = JsonCatalog {
+        state: State::default(),
+        snapshot: [
+            SnapshotRecord::PagedStore {
+                path: "paged".into(),
+                page_size: 4,
+            },
+            SnapshotRecord::Block {
+                store: "paged".into(),
+                block: Block {
+                    id: BlockKey::new(&id),
+                    disk_id: Some(disk_id),
+                    len: 16,
+                    pages: [(0, 4096)].into(),
+                },
+                continuation: false,
+            },
+            SnapshotRecord::Pending {
+                transaction: 4,
+                intent: Intent {
+                    disk_id: Some(disk_id),
+                    ..intent(1)
+                },
+            },
+        ]
+        .into_iter()
+        .map(|record| serde_json::to_vec(&record).unwrap().into())
+        .collect(),
+    };
+    let service = super::service(Arc::new(CacheRootLock::acquire(scope).unwrap())).unwrap();
+    let legacy = service
+        .open_stream(PathBuf::from(DIRECTORY), fixture, StreamOptions::default())
+        .unwrap();
+    for (expected, record) in [
+        (
+            1,
+            Record::PagedStore {
+                path: "paged".into(),
+                page_size: 4,
+            },
+        ),
+        (2, Record::Begin { intent: intent(0) }),
+        (
+            3,
+            Record::Complete {
+                transaction: 2,
+                allocated: 4096,
+            },
+        ),
+        (4, Record::Begin { intent: intent(1) }),
+    ] {
+        assert_eq!(legacy.append(record, Ack::Durable).await.unwrap(), expected);
+    }
+    legacy.checkpoint().await.unwrap();
+    assert_eq!(
+        legacy
+            .append(
+                Record::Complete {
+                    transaction: 4,
+                    allocated: 4096
+                },
+                Ack::Durable
+            )
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        legacy
+            .append(Record::Begin { intent: intent(2) }, Ack::Durable)
+            .await
+            .unwrap(),
+        6
+    );
+    let staging = page_path.join("2.page.catalog.6");
+    std::fs::write(&staging, b"tmp").unwrap();
+    drop((legacy, service));
+
+    let catalog = open(scope);
+    let paged = store(&catalog);
+    assert!(!staging.exists());
+    assert!(!page_path.join("2.page").exists());
+    paged
+        .commit_page(&id, PageIndex(2), 16, Bytes::from_static(b"new!"))
+        .await
+        .unwrap();
+    drop((paged, catalog));
+    let log = catalog_path.join("journal.00000000000000000002");
+    let durable_len = std::fs::metadata(&log).unwrap().len();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"TLNJRN01\x04")
+        .unwrap();
+
+    let reject_rollback = || {
+        let current = std::fs::read(catalog_path.join("CURRENT")).unwrap();
+        let service = super::service(Arc::new(CacheRootLock::acquire(scope).unwrap())).unwrap();
+        let error = service
+            .open_stream(
+                PathBuf::from(DIRECTORY),
+                JsonCatalog::default(),
+                StreamOptions::default(),
+            )
+            .err()
+            .expect("old catalog must reject the new format");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(catalog_path.join("CURRENT")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(page_path.join("2.page")).unwrap(), b"new!");
+    };
+    reject_rollback(); // New WAL on the old JSON snapshot.
+    let verify_payloads = |catalog: Arc<Catalog>| {
+        let id = id.clone();
+        async move {
+            let paged = store(&catalog);
+            assert_eq!(catalog.disk_id("paged", &id).unwrap(), Some(disk_id));
+            for (page, expected) in [(0, b"base"), (1, b"tail"), (2, b"new!")] {
+                assert_eq!(
+                    paged.get_page_bytes(&id, PageIndex(page), 4).await.unwrap(),
+                    &expected[..]
+                );
+            }
+        }
+    };
+    let catalog = open(scope);
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), durable_len);
+    verify_payloads(catalog.clone()).await;
+    catalog.checkpoint().await.unwrap();
+    drop(catalog);
+    reject_rollback(); // New snapshot, even without a new WAL entry.
+    verify_payloads(open(scope)).await;
+}

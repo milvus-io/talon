@@ -1,9 +1,9 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
 use crate::block_key::BlockKey;
-use crate::index::{CheckpointContended, CheckpointLock};
+use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
 use crate::page_access_shard::{
-    self, CheckpointTooLarge, JournalState, FRAME_HEADER, MAX_BYTES, RECORD_HEADER,
+    self, Address, CheckpointTooLarge, JournalState, FRAME_HEADER, MAX_BYTES, RECORD_HEADER,
 };
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
@@ -76,7 +76,15 @@ impl WorkerRuntime {
     }
 
     /// Configure page idle collection and restore persisted ages before serving traffic.
-    pub fn with_page_gc(mut self, config: PageGcConfig) -> anyhow::Result<Self> {
+    pub fn with_page_gc(self, config: PageGcConfig) -> anyhow::Result<Self> {
+        self.with_recovered_page_gc(config, None)
+    }
+
+    pub(super) fn with_recovered_page_gc(
+        mut self,
+        config: PageGcConfig,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             config.interval_ms > 0
                 && config.checkpoint_interval_ms > 0
@@ -120,7 +128,7 @@ impl WorkerRuntime {
             small.enable_access_tracking()?;
         }
         if let Some(paged) = self.paged.as_ref() {
-            self.restore_paged_access(paged);
+            self.restore_paged_access(paged, recovered_pages);
         }
         self.page_gc_metrics
             .tti_seconds
@@ -133,11 +141,19 @@ impl WorkerRuntime {
         Ok(self)
     }
 
-    pub(super) fn restore_paged_access(&self, paged: &PagedBlockStore) {
+    fn restore_paged_access(
+        &self,
+        paged: &PagedBlockStore,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) {
         // Checkpoints also provide ages for enabling TTI through live settings.
         self.page_lifecycle.enable_access_tracking();
         let now = self.page_clock.now();
-        let slots = self.page_lifecycle.recovery_slots();
+        let slots = if recovered_pages.is_some() {
+            std::array::from_fn(|_| Vec::new())
+        } else {
+            self.page_lifecycle.recovery_slots()
+        };
         for (shard, slots) in slots.into_iter().enumerate() {
             let dir = paged.root().join(format!("{shard:02x}"));
             let mut recovered_shard =
@@ -146,8 +162,39 @@ impl WorkerRuntime {
                 self.page_lifecycle
                     .set_checkpoint_journal(shard, recovered.journal);
             }
-            if recovered_shard.is_some() || !slots.is_empty() {
+            let catalog = recovered_pages.as_ref().map(|pages| &pages[shard]);
+            if recovered_shard.is_some()
+                || !slots.is_empty()
+                || catalog.is_some_and(|blocks| !blocks.is_empty())
+            {
                 self.page_lifecycle.checkpoint_recovered(shard);
+            }
+            if let Some(blocks) = catalog {
+                let resident: u64 = blocks.values().map(|block| block.pages).sum();
+                let mut known = 0;
+                let mut future = 0;
+                if let Some(recovered) = recovered_shard {
+                    if recovered.corrupt {
+                        self.page_gc_metrics.corrupt.add(resident);
+                    }
+                    for (address, access) in recovered.records {
+                        let Address::Catalog(disk_id) = address else {
+                            continue;
+                        };
+                        let Some(block) = blocks.get(&disk_id) else {
+                            continue;
+                        };
+                        future += access.future as u64;
+                        if !access.records.is_empty() {
+                            known += self
+                                .page_lifecycle
+                                .restore_catalog_ages(block.slot, &access.records);
+                        }
+                    }
+                }
+                self.page_gc_metrics.future.add(future);
+                self.page_gc_metrics.missing.add(resident - known);
+                continue;
             }
             for slot in slots {
                 let Some((address, state)) = self.page_lifecycle.recovery_entry(slot) else {

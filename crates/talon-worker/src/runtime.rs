@@ -195,6 +195,11 @@ struct OwnershipLimits {
     small: Option<OwnershipLimit>,
 }
 
+enum RuntimeIndex {
+    Existing(Arc<BlockIndex>),
+    RecoveredCatalog(Arc<BlockIndex>),
+}
+
 impl WorkerRuntime {
     /// Create a request runtime over an initialized cache and backend.
     ///
@@ -244,7 +249,7 @@ impl WorkerRuntime {
             store,
             paged,
             None,
-            index,
+            RuntimeIndex::Existing(index),
             inflight,
             backend,
             block_size,
@@ -261,7 +266,7 @@ impl WorkerRuntime {
         store: WholeBlockStore,
         paged: Option<PagedBlockStore>,
         small: Option<Arc<SmallObjectStore>>,
-        index: Arc<BlockIndex>,
+        index: RuntimeIndex,
         inflight: Arc<InFlightLoads>,
         backend: Arc<dyn BackendStore>,
         block_size: u32,
@@ -272,7 +277,13 @@ impl WorkerRuntime {
         track_blocks: bool,
     ) -> Self {
         let lru_started = Instant::now();
-        index.prepare_runtime_recovery();
+        let (index, catalog_ready) = match index {
+            RuntimeIndex::Existing(index) => {
+                index.prepare_runtime_recovery();
+                (index, false)
+            }
+            RuntimeIndex::RecoveredCatalog(index) => (index, true),
+        };
         let mut units = Vec::new();
         let mut blocks = index.len();
         if let Some(small) = &small {
@@ -282,7 +293,10 @@ impl WorkerRuntime {
             }
             small.restore_policy_units(&index, &mut units, track_small_blocks);
         }
-        let lru = Arc::new(Lru::from_runtime(
+        if !catalog_ready {
+            index.enable_compact_policy(track_blocks);
+        }
+        let lru = Arc::new(Lru::from_recovered(
             index.clone(),
             units,
             blocks,

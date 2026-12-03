@@ -35,6 +35,7 @@ impl<V> PageMap<V> {
     pub fn contains_key(&self, key: &u32) -> bool {
         self.get(key).is_some()
     }
+    #[cfg(test)]
     pub fn first_key_value(&self) -> Option<(&u32, &V)> {
         match self {
             Self::One(one) => one.as_ref().map(|(k, v)| (k, v)),

@@ -34,6 +34,15 @@ impl BlockIndex {
         }
     }
 
+    pub(crate) fn attach_catalog_runtime(
+        &self,
+        page_size: u32,
+    ) -> std::io::Result<PagedAccessRecovery> {
+        let pages = self.entries.write().unwrap().attach_runtime(page_size)?;
+        self.compact_enabled.store(true, Ordering::Relaxed);
+        Ok(pages)
+    }
+
     pub(crate) fn uses_catalog(&self) -> bool {
         self.catalog
     }

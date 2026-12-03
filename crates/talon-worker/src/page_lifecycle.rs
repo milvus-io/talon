@@ -1674,6 +1674,23 @@ impl PageLifecycle {
         })
     }
 
+    /// Apply validated ages to a newly attached catalog row. Its other ages
+    /// are still unknown.
+    pub fn restore_catalog_ages(&self, slot: usize, records: &BTreeMap<u32, u64>) -> u64 {
+        self.index
+            .with_page_slot(slot, |_, rows| {
+                let mut known = 0;
+                for (&page, &age) in records {
+                    if let Some(row) = rows.get(page) {
+                        row.restore(Some(age));
+                        known += 1;
+                    }
+                }
+                known
+            })
+            .unwrap_or_default()
+    }
+
     /// Delta checkpoints jump directly between dirty group bits.
     pub fn checkpoint_dirty_slots(
         &self,

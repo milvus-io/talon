@@ -501,12 +501,13 @@ impl Disk {
                             }
                             let bytes = item?;
                             ordinal += 1;
-                            let encoded = frame::encode(ordinal, &bytes)?;
-                            if !buffer.is_empty() && buffer.len() + encoded.len() > 256 << 10 {
+                            if !buffer.is_empty()
+                                && buffer.len() + frame::HEADER + bytes.len() > 256 << 10
+                            {
                                 send.blocking_send(Ok(std::mem::take(&mut buffer).into()))
                                     .map_err(|_| stopped())?;
                             }
-                            buffer.extend_from_slice(&encoded);
+                            frame::encode_into(&mut buffer, ordinal, &bytes)?;
                         }
                         if !buffer.is_empty() {
                             send.blocking_send(Ok(buffer.into()))

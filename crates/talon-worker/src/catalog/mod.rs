@@ -3,9 +3,11 @@
 //! shared engine owns journal framing, checkpoint publication and the I/O ring.
 #[cfg(test)]
 mod benchmark;
+mod codec;
 mod model;
 mod reconcile;
 mod rows;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +54,10 @@ impl DiskId {
 
     pub(crate) fn raw(self) -> u64 {
         self.0.get()
+    }
+
+    pub(crate) fn shard(self) -> usize {
+        (self.raw() >> 56) as usize
     }
 
     fn sequence(self) -> u64 {
@@ -229,6 +235,16 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn startup_index(
+        &self,
+        page_size: u32,
+    ) -> std::io::Result<(Arc<crate::BlockIndex>, crate::index::PagedAccessRecovery)> {
+        let index = Arc::new(crate::BlockIndex::from_catalog(self.live.directory.clone()));
+        let pages = index.attach_catalog_runtime(page_size)?;
+        Ok((index, pages))
+    }
+
+    #[cfg(test)]
     pub(crate) fn index(&self, page_size: u32) -> crate::BlockIndex {
         self.live.index(page_size)
     }
