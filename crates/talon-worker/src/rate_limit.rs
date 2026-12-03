@@ -122,9 +122,8 @@ impl NamespaceRateLimiter {
         let overflow = (!policy.default.is_empty())
             .then(|| std::sync::Arc::new(NamespaceCells::from_limits(&policy.default)));
         let rule_overflow = policy
-            .namespace_rules
-            .iter()
-            .filter_map(|r| r.config.rate_limits)
+            .namespace_limit_rules()
+            .map(|(_, limits)| limits)
             .filter(|limits| !limits.is_empty())
             .map(|limits| {
                 (
@@ -177,7 +176,11 @@ impl NamespaceRateLimiter {
 
     pub(crate) fn has_policy(&self, policy: &RateLimitPolicy) -> bool {
         let current = self.replacement.load();
-        &current.as_deref().unwrap_or(self).policy == policy
+        current
+            .as_deref()
+            .unwrap_or(self)
+            .policy
+            .same_limits(policy)
     }
 
     pub(crate) fn startup_policy(&self) -> &RateLimitPolicy {

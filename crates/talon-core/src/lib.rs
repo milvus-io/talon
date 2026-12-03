@@ -18,6 +18,7 @@ pub mod namespace_rules;
 pub mod node;
 pub mod placement;
 pub mod rate_limit;
+mod rate_limit_config;
 pub mod request;
 pub mod status;
 pub mod store;

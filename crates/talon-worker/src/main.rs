@@ -849,16 +849,7 @@ async fn run_worker(
     // separate from origin-transfer retries and their shorter deadlines.
     // Discovery and refresh run on Tokio, outside the native origin ring.
     let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
-    let explicitly_configured = cfg.credentials_source.is_some()
-        || cfg.s3_access_key_id.is_some()
-        || cfg.s3_secret_access_key.is_some()
-        || cfg.s3_session_token.is_some()
-        || cfg.gcs_access_key_id.is_some()
-        || cfg.gcs_secret_access_key.is_some()
-        || cfg.azure_shared_key.is_some()
-        || cfg.credential_broker_url.is_some()
-        || cfg.credential_broker_request.is_some()
-        || cfg.credential_broker_timeout_ms.is_some()
+    let explicitly_configured = cfg.has_legacy_credentials()
         || azure_sas_from_env().is_some()
         || gcs_bearer_from_env().is_some();
 

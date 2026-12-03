@@ -78,6 +78,10 @@ impl DynamicConfig {
         self.status.clone()
     }
 
+    fn take_changed_status(&mut self) -> Option<ConfigReloadStatus> {
+        std::mem::take(&mut self.status_changed).then(|| self.status())
+    }
+
     pub fn record_error(&mut self, error: String) {
         let error: String = error.chars().take(256).collect();
         if self.status.last_error.as_ref() != Some(&error) {
@@ -263,8 +267,8 @@ pub async fn reload_once(
         Ok(Err(error)) => state.record_error(error.to_string()),
         Err(_) => state.record_error("configuration read timed out".into()),
     }
-    if std::mem::take(&mut state.status_changed) {
-        observability.set_config_reload_status(state.status());
+    if let Some(status) = state.take_changed_status() {
+        observability.set_config_reload_status(status);
     }
 }
 

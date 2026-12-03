@@ -21,11 +21,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::namespace_rules;
 use crate::status::MAX_STATUS_FIELD_BYTES;
 use crate::{
     Backend, ControlTlsConfig, ControlTlsConfigPatch, Error, ObjectNamespace,
     ObjectNamespacePolicy, RateLimitPolicy, Result,
 };
+
+pub use crate::namespace_rules::NamespaceCacheConfig;
 
 /// A configuration patch: a set of optionally-present overrides.
 ///
@@ -496,17 +499,20 @@ pub struct WorkerConfig {
     pub namespace_rules: Vec<crate::namespace_rules::NamespaceRule>,
 }
 
-/// Per-namespace cache overrides. Omitted fields inherit the worker defaults.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NamespaceCacheConfig {
-    pub l2_page_size_bytes: Option<u64>,
-    pub l1_page_size_bytes: Option<u64>,
-    pub page_tti_hours: Option<u64>,
-    pub page_access_checkpoint_interval_minutes: Option<u64>,
-    pub page_gc_interval_minutes: Option<u64>,
-    pub paged_miss_run_concurrency: Option<usize>,
-    pub rate_limits: Option<crate::MetricLimits>,
+/// Effective cache settings for one namespace.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedNamespaceCacheConfig {
+    pub l2_page_size_bytes: u64,
+    pub l1_page_size_bytes: u64,
+    pub page_tti_hours: u64,
+    pub page_access_checkpoint_interval_minutes: u64,
+    pub page_gc_interval_minutes: u64,
+    pub paged_miss_run_concurrency: usize,
+}
+
+/// Convert a configured decimal MB/s rate to bytes per second.
+pub const fn background_io_bytes_per_sec(mb_per_sec: u64) -> Option<u64> {
+    mb_per_sec.checked_mul(1_000_000)
 }
 
 impl WorkerConfig {
@@ -522,12 +528,9 @@ impl WorkerConfig {
         }
     }
 
-    /// Resolve connection defaults and validate explicit origins without sharing credentials.
-    pub fn resolved_buckets(&self) -> Result<Option<Vec<BucketConfig>>> {
-        let Some(buckets) = self.buckets.as_ref().filter(|buckets| !buckets.is_empty()) else {
-            return Ok(None);
-        };
-        if self.credentials_source.is_some()
+    /// Whether any legacy top-level credential field is explicitly configured.
+    pub fn has_legacy_credentials(&self) -> bool {
+        self.credentials_source.is_some()
             || self.s3_access_key_id.is_some()
             || self.s3_secret_access_key.is_some()
             || self.s3_session_token.is_some()
@@ -537,7 +540,14 @@ impl WorkerConfig {
             || self.credential_broker_url.is_some()
             || self.credential_broker_request.is_some()
             || self.credential_broker_timeout_ms.is_some()
-        {
+    }
+
+    /// Resolve connection defaults and validate explicit origins without sharing credentials.
+    pub fn resolved_buckets(&self) -> Result<Option<Vec<BucketConfig>>> {
+        let Some(buckets) = self.buckets.as_ref().filter(|buckets| !buckets.is_empty()) else {
+            return Ok(None);
+        };
+        if self.has_legacy_credentials() {
             return Err(Error::Other(
                 "buckets cannot be combined with top-level credential fields".into(),
             ));
@@ -652,46 +662,63 @@ impl WorkerConfig {
         Ok((defaults, buckets))
     }
 
-    /// Resolve cache settings without changing process-wide resource budgets.
+    /// Return a complete, validated worker configuration for one namespace.
     pub fn for_namespace(&self, namespace: &crate::NamespaceId) -> Result<Self> {
-        namespace
-            .validate()
-            .map_err(|e| Error::Other(e.to_string()))?;
+        let cache = self.namespace_cache_config(namespace)?;
         let mut result = self.clone();
         result.namespaces.clear();
         result.namespace_rules.clear();
-        let overrides = self.namespace_overrides(namespace.effective_name());
-        {
-            if let Some(value) = overrides.l2_page_size_bytes {
-                result.l2_page_size_bytes = value;
-            }
-            if let Some(value) = overrides.l1_page_size_bytes {
-                result.l1_page_size_bytes = value;
-            }
-            if let Some(value) = overrides.page_tti_hours {
-                result.page_tti_hours = value;
-            }
-            if let Some(value) = overrides.page_access_checkpoint_interval_minutes {
-                result.page_access_checkpoint_interval_minutes = value;
-            }
-            if let Some(value) = overrides.page_gc_interval_minutes {
-                result.page_gc_interval_minutes = value;
-            }
-            if let Some(value) = overrides.paged_miss_run_concurrency {
-                result.paged_miss_run_concurrency = value;
-            }
-        }
+        result.l2_page_size_bytes = cache.l2_page_size_bytes;
+        result.l1_page_size_bytes = cache.l1_page_size_bytes;
+        result.page_tti_hours = cache.page_tti_hours;
+        result.page_access_checkpoint_interval_minutes =
+            cache.page_access_checkpoint_interval_minutes;
+        result.page_gc_interval_minutes = cache.page_gc_interval_minutes;
+        result.paged_miss_run_concurrency = cache.paged_miss_run_concurrency;
         result.validate()?;
         Ok(result)
     }
 
+    /// Project cache settings from an already validated worker configuration.
+    pub fn namespace_cache_config(
+        &self,
+        namespace: &crate::NamespaceId,
+    ) -> Result<ResolvedNamespaceCacheConfig> {
+        namespace
+            .validate()
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let name = namespace.effective_name();
+        let defaults = NamespaceCacheConfig::default();
+        let own = self.namespaces.get(name).unwrap_or(&defaults);
+        Ok(ResolvedNamespaceCacheConfig {
+            l2_page_size_bytes: own.l2_page_size_bytes.unwrap_or(self.l2_page_size_bytes),
+            l1_page_size_bytes: own.l1_page_size_bytes.unwrap_or(self.l1_page_size_bytes),
+            page_tti_hours: self.namespace_tti_hours(name),
+            page_access_checkpoint_interval_minutes: own
+                .page_access_checkpoint_interval_minutes
+                .unwrap_or(self.page_access_checkpoint_interval_minutes),
+            page_gc_interval_minutes: own
+                .page_gc_interval_minutes
+                .unwrap_or(self.page_gc_interval_minutes),
+            paged_miss_run_concurrency: own
+                .paged_miss_run_concurrency
+                .unwrap_or(self.paged_miss_run_concurrency),
+        })
+    }
+
     pub fn namespace_overrides(&self, name: &str) -> NamespaceCacheConfig {
-        crate::namespace_rules::resolve(&self.namespace_rules, self.namespaces.get(name), name)
+        namespace_rules::resolve(&self.namespace_rules, self.namespaces.get(name), name)
     }
 
     pub fn namespace_tti_hours(&self, name: &str) -> u64 {
-        self.namespace_overrides(name)
-            .page_tti_hours
+        self.namespaces
+            .get(name)
+            .and_then(|own| own.page_tti_hours)
+            .or_else(|| {
+                namespace_rules::resolve_field(&self.namespace_rules, name, |rule| {
+                    rule.page_tti_hours
+                })
+            })
             .unwrap_or(self.page_tti_hours)
     }
 
@@ -2230,24 +2257,12 @@ impl WorkerConfig {
             namespaces: merged.namespaces.unwrap_or(d.namespaces),
             namespace_rules: merged.namespace_rules.unwrap_or(d.namespace_rules),
         };
-        cfg.rate_limits.namespace_rules = cfg.namespace_rules.clone();
-        if cfg.namespaces.values().any(|own| own.rate_limits.is_some())
-            || cfg
-                .namespace_rules
+        cfg.rate_limits.apply_namespace_limits(
+            &cfg.namespace_rules,
+            cfg.namespaces
                 .iter()
-                .any(|r| r.config.rate_limits.is_some())
-        {
-            if !cfg.rate_limits.enabled {
-                cfg.rate_limits.default = Default::default();
-                cfg.rate_limits.overrides.clear();
-            }
-            cfg.rate_limits.enabled = true;
-            for (name, own) in &cfg.namespaces {
-                if let Some(limits) = own.rate_limits {
-                    cfg.rate_limits.overrides.insert(name.clone(), limits);
-                }
-            }
-        }
+                .filter_map(|(name, own)| own.rate_limits.map(|limits| (name.as_str(), limits))),
+        );
         cfg.validate()?;
         Ok(cfg)
     }
@@ -2411,11 +2426,7 @@ impl WorkerConfig {
         ] {
             validate_batch_size(name, value)?;
         }
-        if self
-            .background_io_max_mb_per_sec
-            .checked_mul(1_000_000)
-            .is_none()
-        {
+        if background_io_bytes_per_sec(self.background_io_max_mb_per_sec).is_none() {
             return Err(Error::Other(
                 "background_io_max_mb_per_sec overflows bytes/s".into(),
             ));
