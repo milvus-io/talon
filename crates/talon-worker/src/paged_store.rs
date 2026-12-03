@@ -21,7 +21,8 @@
 //! the `(block, page)` context so the caller can trigger a page-level miss.
 //!
 
-use crate::catalog::DiskId;
+use crate::catalog::{DiskId, StoreKind};
+use crate::directory_sync::DirectorySync;
 use crate::fd_cache::{CachedFd, FdCache};
 use bytes::Bytes;
 use std::collections::hash_map::DefaultHasher;
@@ -53,16 +54,17 @@ pub(crate) fn disk_dir(root: &Path, id: DiskId) -> PathBuf {
     id.path(root, "pages")
 }
 
-pub(crate) fn remove_empty_disk_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_empty_disk_dir(dir: &Path) -> std::io::Result<bool> {
     match std::fs::remove_dir(dir) {
-        Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         result => result?,
     }
     match std::fs::File::open(dir.parent().unwrap()) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        file => file?.sync_all(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        file => file?.sync_all()?,
     }
+    Ok(true)
 }
 
 fn catalog_error(error: anyhow::Error) -> Error {
@@ -126,6 +128,7 @@ pub struct PagedBlockStore {
     fd_cache: Arc<FdCache>,
     root_lock: Option<Arc<crate::page_access_store::CacheRootLock>>,
     catalog: Option<(Arc<crate::catalog::Catalog>, String)>,
+    directory_sync: Arc<DirectorySync>,
 }
 
 impl PagedBlockStore {
@@ -160,25 +163,23 @@ impl PagedBlockStore {
         let path = dir.join(format!("{}.page", page.0));
         let invalidate = path.clone();
         let staged = dir.join(format!("{}.page.catalog.{}", page.0, transaction.id));
+        let directories = self.directory_sync.clone();
         let result: Result<u64> = if self.uring {
             let alignment = self.direct_alignment.expect("native store alignment");
             talon_uring::spawn_local(async move {
-                talon_uring::atomic_write_payload_staged(&path, &staged, payload, alignment)
+                directories
+                    .prepare_on_ring(disk_id, &dir, StoreKind::Paged)
+                    .await?;
+                talon_uring::atomic_write_payload_staged_in_dir(&path, &staged, payload, alignment)
                     .await
                     .map_err(Error::from)
             })
             .await
-            .map_err(|e| Error::Other(format!("journaled page task stopped: {e}")))?
+            .map_err(|e| Error::Other(format!("journaled page task stopped: {e}")))
+            .and_then(|result| result)
         } else {
             spawn_blocking_io(move || {
-                let dir = path.parent().unwrap();
-                std::fs::create_dir_all(dir)?;
-                for parent in [dir.parent().and_then(Path::parent), dir.parent()]
-                    .into_iter()
-                    .flatten()
-                {
-                    std::fs::File::open(parent)?.sync_all()?;
-                }
+                directories.prepare(disk_id, &dir, StoreKind::Paged)?;
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -228,7 +229,9 @@ impl PagedBlockStore {
             .begin(store, id, operation.clone())
             .await
             .map_err(catalog_error)?;
-        let dir = disk_dir(&self.root, transaction.disk_id);
+        let disk_id = transaction.disk_id;
+        let dir = disk_dir(&self.root, disk_id);
+        let directories = self.directory_sync.clone();
         self.fd_cache.invalidate_prefix(&dir);
         let result = spawn_blocking_io(move || {
             let (result, parent) = match operation {
@@ -247,6 +250,7 @@ impl PagedBlockStore {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         file => file?.sync_all()?,
                     }
+                    directories.forget_block(disk_id);
                     (std::fs::remove_dir(&dir), dir.parent().unwrap().to_owned())
                 }
                 _ => unreachable!(),
@@ -260,7 +264,11 @@ impl PagedBlockStore {
                 file => file?.sync_all()?,
             }
             if matches!(operation, crate::catalog::Operation::DeletePage { .. }) {
-                remove_empty_disk_dir(&dir)?;
+                let removed = remove_empty_disk_dir(&dir);
+                if !matches!(removed, Ok(false)) {
+                    directories.forget_block(disk_id);
+                }
+                removed?;
             }
             Ok(())
         })
@@ -408,6 +416,7 @@ impl PagedBlockStore {
             direct_alignment: None,
             root_lock: None,
             catalog: None,
+            directory_sync: Arc::default(),
             root,
             page_size,
             fd_cache,

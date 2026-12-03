@@ -43,6 +43,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) fn new(state: &State) -> Self {
         let pending = state.live.pending.read().unwrap();
+        let pending = &pending.transactions;
         let directory = state.live.directory.read().unwrap();
         let mut slabs: Vec<_> = directory.rows.slabs().collect();
         let overlap: Slab = directory.rows.overlap().map(Some).collect();
@@ -59,7 +60,7 @@ impl Snapshot {
             slabs: slabs.into_iter(),
             pending: pending
                 .iter()
-                .map(|(&id, intent)| (id, intent.clone()))
+                .map(|(&id, intent)| (id, (**intent).clone()))
                 .collect::<Vec<_>>()
                 .into_iter(),
             slot: 0,

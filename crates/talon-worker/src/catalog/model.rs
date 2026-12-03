@@ -12,7 +12,7 @@ use crate::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::Path,
     sync::{Arc, RwLock},
@@ -76,7 +76,71 @@ pub(super) struct State {
 #[derive(Clone, Default)]
 pub(super) struct LiveModel {
     pub(super) directory: Arc<RwLock<Directory>>,
-    pub(super) pending: Arc<RwLock<BTreeMap<u64, Intent>>>,
+    pub(super) pending: Arc<RwLock<PendingIntents>>,
+}
+
+#[derive(Default)]
+pub(super) struct PendingIntents {
+    pub(super) transactions: BTreeMap<u64, Arc<Intent>>,
+    whole: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
+    paged: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
+}
+
+impl Operation {
+    fn page(&self) -> Option<u32> {
+        match *self {
+            Self::Put { page, .. } | Self::DeletePage { page } => Some(page),
+            Self::PutWhole { .. } | Self::DeleteBlock => None,
+        }
+    }
+}
+
+impl PendingIntents {
+    pub(super) fn contains_whole(&self, block: &BlockId) -> bool {
+        self.whole.contains_key(block)
+    }
+
+    fn sibling_address(&self, kind: StoreKind, intent: &Intent) -> anyhow::Result<Option<DiskId>> {
+        let blocks = match kind {
+            StoreKind::Whole => &self.whole,
+            StoreKind::Paged => &self.paged,
+        };
+        let Some(operations) = blocks.get(&intent.block) else {
+            return Ok(None);
+        };
+        let (&first, &transaction) = operations.first_key_value().expect("active block");
+        let page = intent.operation.page();
+        anyhow::ensure!(
+            first.is_some() && page.is_some() && !operations.contains_key(&page),
+            "overlapping catalog mutation: caller must hold the page/block gate"
+        );
+        Ok(self.transactions[&transaction].disk_id)
+    }
+
+    fn insert(&mut self, transaction: u64, kind: StoreKind, intent: Intent) {
+        let blocks = match kind {
+            StoreKind::Whole => &mut self.whole,
+            StoreKind::Paged => &mut self.paged,
+        };
+        blocks
+            .entry(intent.block.clone())
+            .or_default()
+            .insert(intent.operation.page(), transaction);
+        self.transactions.insert(transaction, Arc::new(intent));
+    }
+
+    fn remove(&mut self, transaction: u64, kind: StoreKind, intent: &Intent) {
+        self.transactions.remove(&transaction);
+        let blocks = match kind {
+            StoreKind::Whole => &mut self.whole,
+            StoreKind::Paged => &mut self.paged,
+        };
+        let operations = blocks.get_mut(&intent.block).expect("active block");
+        operations.remove(&intent.operation.page());
+        if operations.is_empty() {
+            blocks.remove(&intent.block);
+        }
+    }
 }
 
 impl LiveModel {
@@ -84,21 +148,6 @@ impl LiveModel {
     pub(super) fn index(&self, page_size: u32) -> crate::BlockIndex {
         self.directory.write().unwrap().attach(page_size);
         crate::BlockIndex::from_catalog(self.directory.clone())
-    }
-
-    pub(super) fn finish(&self, transaction: u64, allocated: Option<u64>) -> anyhow::Result<()> {
-        let mut pending = self.pending.write().unwrap();
-        let intent = pending
-            .remove(&transaction)
-            .ok_or_else(|| anyhow::anyhow!("unknown catalog transaction"))?;
-        self.directory.write().unwrap().apply(
-            &intent.block,
-            StoreKind::from_path(&intent.store).expect("validated store"),
-            &intent.operation,
-            intent.disk_id,
-            allocated,
-        );
-        Ok(())
     }
 
     pub(super) fn disk_id(&self, kind: StoreKind, id: &BlockId) -> Option<DiskId> {
@@ -111,6 +160,34 @@ impl LiveModel {
 }
 
 impl State {
+    fn finish(&mut self, transaction: u64, allocated: Option<u64>) -> anyhow::Result<()> {
+        // The journal serializes record application and snapshot capture.
+        // Keep the intent visible to standalone reads until residency changes.
+        let intent = self
+            .live
+            .pending
+            .read()
+            .unwrap()
+            .transactions
+            .get(&transaction)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown catalog transaction"))?;
+        let kind = StoreKind::from_path(&intent.store).expect("validated store");
+        self.live.directory.write().unwrap().apply(
+            &intent.block,
+            kind,
+            &intent.operation,
+            intent.disk_id,
+            allocated,
+        );
+        self.live
+            .pending
+            .write()
+            .unwrap()
+            .remove(transaction, kind, &intent);
+        Ok(())
+    }
+
     fn apply_record(&mut self, lsn: u64, record: Record) -> anyhow::Result<()> {
         let paged_format = matches!(record, Record::PagedStore { .. });
         match record {
@@ -131,11 +208,6 @@ impl State {
                 store.page_size = page_size;
             }
             Record::Begin { mut intent } => {
-                let mut pending = self.live.pending.write().unwrap();
-                anyhow::ensure!(
-                    lsn > 0 && !pending.contains_key(&lsn),
-                    "invalid catalog transaction"
-                );
                 let store = self
                     .stores
                     .get(&intent.store)
@@ -160,32 +232,14 @@ impl State {
                         "invalid delete page"
                     );
                 }
-                let mut disk_id = None;
-                for other in pending
-                    .values()
-                    .filter(|other| other.store == intent.store && other.block == intent.block)
-                {
-                    let overlaps = match (&other.operation, &intent.operation) {
-                        (Operation::DeleteBlock | Operation::PutWhole { .. }, _)
-                        | (_, Operation::DeleteBlock | Operation::PutWhole { .. }) => true,
-                        (
-                            Operation::Put { page: a, .. } | Operation::DeletePage { page: a },
-                            Operation::Put { page: b, .. } | Operation::DeletePage { page: b },
-                        ) => a == b,
-                    };
-                    anyhow::ensure!(
-                        !overlaps,
-                        "overlapping catalog mutation: caller must hold the page/block gate"
-                    );
-                    disk_id = disk_id.or(other.disk_id);
-                }
-                disk_id = self
-                    .live
-                    .disk_id(
-                        StoreKind::from_path(&intent.store).expect("validated store"),
-                        &intent.block,
-                    )
-                    .or(disk_id);
+                let kind = StoreKind::from_path(&intent.store).expect("validated store");
+                let resident = self.live.disk_id(kind, &intent.block);
+                let mut pending = self.live.pending.write().unwrap();
+                anyhow::ensure!(
+                    lsn > 0 && !pending.transactions.contains_key(&lsn),
+                    "invalid catalog transaction"
+                );
+                let disk_id = resident.or(pending.sibling_address(kind, &intent)?);
                 if let Some(restored) = intent.disk_id {
                     anyhow::ensure!(
                         (1..=lsn).contains(&restored.sequence())
@@ -202,13 +256,13 @@ impl State {
                             .ok_or_else(|| anyhow::anyhow!("missing block shard"))?,
                     )?,
                 });
-                pending.insert(lsn, intent);
+                pending.insert(lsn, kind, intent);
             }
-            Record::Resolve { transaction } => self.live.finish(transaction, None)?,
+            Record::Resolve { transaction } => self.finish(transaction, None)?,
             Record::Complete {
                 transaction,
                 allocated,
-            } => self.live.finish(transaction, Some(allocated))?,
+            } => self.finish(transaction, Some(allocated))?,
         }
         Ok(())
     }

@@ -594,10 +594,13 @@ impl Directory {
         let after = self.usage(handle, page);
         if self.catalog_policy && (before.kind != after.kind || before.kind == Some(kind)) {
             let unit = page.map(|page| UnitKind::Page(PageIndex(page)));
-            if let Some(unit) = unit.filter(|_| before.kind == after.kind) {
-                self.compact.invalidate(slot, unit);
-            } else {
-                self.compact.invalidate_block(slot);
+            // Only the outgoing resident can have pins or eviction selections.
+            if before.affected_policy_units != 0 {
+                if let Some(unit) = unit.filter(|_| before.kind == after.kind) {
+                    self.compact.invalidate(slot, unit);
+                } else {
+                    self.compact.invalidate_block(slot);
+                }
             }
             if after.kind == Some(kind) && putting {
                 let geometry = self.resident_at(slot).unwrap().1;

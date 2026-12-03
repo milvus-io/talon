@@ -221,7 +221,7 @@ impl Catalog {
                     },
                 },
                 |state, id| {
-                    let disk_id = state.live.pending.read().unwrap()[&id]
+                    let disk_id = state.live.pending.read().unwrap().transactions[&id]
                         .disk_id
                         .expect("applied Begin has a disk ID");
                     move || (id, disk_id)
@@ -261,10 +261,7 @@ impl Catalog {
     // durable intent keeps its old address hidden until startup reconciliation.
     pub(crate) fn standalone_whole_disk_id(&self, block: &BlockId) -> Option<DiskId> {
         let pending = self.live.pending.read().unwrap();
-        if pending
-            .values()
-            .any(|intent| intent.store == "whole" && intent.block == *block)
-        {
+        if pending.contains_whole(block) {
             return None;
         }
         self.live.disk_id(StoreKind::Whole, block)

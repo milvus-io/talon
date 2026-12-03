@@ -12,6 +12,7 @@ pub mod capacity;
 mod catalog;
 pub mod connection_admission;
 mod data_error;
+mod directory_sync;
 pub mod eviction;
 mod fd_cache;
 pub mod flusher;

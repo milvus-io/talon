@@ -51,7 +51,6 @@ pub async fn atomic_write_payload_staged(
     payload: Payload,
     alignment: DirectIoAlignment,
 ) -> io::Result<u64> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing page parent"))?;
@@ -66,6 +65,21 @@ pub async fn atomic_write_payload_staged(
         file.sync_all().await?;
         file.close().await?;
     }
+    atomic_write_payload_staged_in_dir(path, staged, payload, alignment).await
+}
+
+/// Publish a journal-owned staged file in an existing directory whose
+/// ancestor links the caller has made durable.
+pub async fn atomic_write_payload_staged_in_dir(
+    path: &Path,
+    staged: &Path,
+    payload: Payload,
+    alignment: DirectIoAlignment,
+) -> io::Result<u64> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing page parent"))?;
     let (bytes, direct) = match payload.direct_bytes(alignment) {
         Some(bytes) => (bytes, true),
         None => (payload.into_bytes(), false),

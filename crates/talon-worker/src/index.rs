@@ -1568,13 +1568,11 @@ impl BlockIndex {
     pub(crate) fn whole_and_touch(&self, id: &BlockId) -> Option<Option<DiskId>> {
         if self.catalog {
             let entries = self.entries.read().unwrap();
-            let (_, geometry, _) = entries.resident(id)?;
-            if geometry.kind() != Some(StoreKind::Whole) {
-                return None;
-            }
+            let slot = entries.slot(id)?;
+            let (_, geometry, _) = entries.resident_at(slot)?;
             geometry
                 .policy_state(UnitKind::Whole)?
-                .touch(entries.clock(entries.slot(id)?));
+                .touch(entries.clock(slot));
             return Some(geometry.disk_id);
         }
         self.read_entry_with_policy(id, |entry, clock, legacy| {

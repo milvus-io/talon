@@ -17,7 +17,7 @@
 #[cfg(test)]
 mod journal_tests;
 
-use crate::catalog::DiskId;
+use crate::catalog::{DiskId, StoreKind};
 use crate::fd_cache::FdCache;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -88,6 +88,7 @@ pub struct WholeBlockStore {
     fd_cache: Arc<FdCache>,
     catalog: Arc<crate::catalog::Catalog>,
     catalog_path: String,
+    directory_sync: Arc<crate::directory_sync::DirectorySync>,
     standalone: bool,
     mutations: Arc<crate::page_gc::Mutations>,
     gates: Arc<[tokio::sync::RwLock<()>; 64]>,
@@ -144,12 +145,18 @@ impl WholeBlockStore {
                 let path = store.path_for(disk_id);
                 let invalidate = path.clone();
                 let staged = path.with_extension(format!("blk.catalog.{}", transaction.id));
+                let directories = store.directory_sync.clone();
                 let result: Result<u64> = if store.uring {
                     let alignment = store.direct_alignment.expect("native store alignment");
                     talon_uring::spawn_local(async move {
-                        talon_uring::atomic_write_payload_staged(&path, &staged, value, alignment)
-                            .await
-                            .map_err(Error::from)
+                        directories
+                            .prepare_on_ring(disk_id, path.parent().unwrap(), StoreKind::Whole)
+                            .await?;
+                        talon_uring::atomic_write_payload_staged_in_dir(
+                            &path, &staged, value, alignment,
+                        )
+                        .await
+                        .map_err(Error::from)
                     })
                     .await
                     .map_err(|error| Error::Other(format!("whole block task stopped: {error}")))
@@ -157,8 +164,7 @@ impl WholeBlockStore {
                 } else {
                     spawn_blocking_io(move || {
                         let dir = path.parent().unwrap();
-                        std::fs::create_dir_all(dir)?;
-                        std::fs::File::open(dir.parent().unwrap())?.sync_all()?;
+                        directories.prepare(disk_id, dir, StoreKind::Whole)?;
                         let mut file = std::fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
@@ -303,6 +309,7 @@ impl WholeBlockStore {
             fd_cache,
             catalog,
             catalog_path,
+            directory_sync: Arc::default(),
             standalone: false,
             mutations: Arc::new(crate::page_gc::Mutations::new(true)),
             gates: Arc::new(std::array::from_fn(|_| tokio::sync::RwLock::new(()))),

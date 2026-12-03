@@ -607,19 +607,66 @@ impl PagedMutation {
         self.index.with_pages(&self.id, true, |slot, rows| {
             let Some(row) = rows.get(page.0) else { return };
             if fill {
-                if access.is_some_and(|access| row.touch(access)) {
-                    self.index.page_work.mark(&self.id, slot, now, false);
-                }
-                let state = row.state.load(Ordering::Relaxed);
-                row.state
-                    .store((state & !RETRY) | ACCESSED, Ordering::Release);
-                if state & RETRY != 0 {
-                    self.index.page_work.cancel_retry(slot, page.0);
-                }
+                self.record_fill(slot, page, row, access, now);
             } else {
                 row.restore(access);
             }
         });
+    }
+
+    fn record_fill(
+        &self,
+        slot: usize,
+        page: PageIndex,
+        row: PageRow<'_>,
+        access: Option<u64>,
+        now: u64,
+    ) {
+        if access.is_some_and(|access| row.touch(access)) {
+            self.index.page_work.mark(&self.id, slot, now, false);
+        }
+        // Readers can pin and touch concurrently. Retry scheduling and
+        // checkpoint cuts that consume row state take the exclusive borrow.
+        let state = row
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |flags| {
+                Some((flags & !RETRY) | ACCESSED)
+            })
+            .unwrap();
+        if state & RETRY != 0 {
+            self.index.page_work.cancel_retry(slot, page.0);
+        }
+    }
+
+    /// Under the fill gate, register the published page and pin it for both
+    /// lifecycle and capacity eviction with a single directory lookup.
+    pub(crate) fn pin_catalog_fill(
+        &self,
+        page: PageIndex,
+        now: Option<u64>,
+    ) -> (Option<PageReadGuard>, Option<crate::eviction::LruPin>) {
+        self.index
+            .with_pages(&self.id, false, |slot, rows| {
+                let row = rows.get(page.0)?;
+                self.record_fill(slot, page, row, now, now.unwrap_or_default());
+                let read = PageReadGuard::acquire(
+                    &self.index,
+                    slot,
+                    page.0,
+                    std::iter::once((row.state, ())),
+                    |_, ()| {},
+                );
+                let pin = row.state.admitted().then(|| {
+                    crate::eviction::LruPin::compact(
+                        self.index
+                            .compact
+                            .guard(slot, crate::eviction::UnitKind::Page(page)),
+                    )
+                });
+                Some((read, pin))
+            })
+            .flatten()
+            .unwrap_or_default()
     }
 
     #[cfg(test)]

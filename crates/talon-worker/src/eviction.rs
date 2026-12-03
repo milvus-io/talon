@@ -464,6 +464,12 @@ pub struct Lru {
 /// A cancellation-safe capacity-policy pin.
 pub struct LruPin(PinOwner);
 
+impl LruPin {
+    pub(crate) fn compact(pin: compact::Pin) -> Self {
+        Self(PinOwner::Compact { _pin: pin })
+    }
+}
+
 enum PinOwner {
     Compact {
         _pin: compact::Pin,
@@ -878,7 +884,7 @@ impl Lru {
     pub fn pin_guard(self: &Arc<Self>, unit: CacheUnit) -> Option<LruPin> {
         let g = self.inner.lock().unwrap();
         if let Some(pin) = g.index.compact_pin_guard(&unit) {
-            return Some(LruPin(PinOwner::Compact { _pin: pin }));
+            return Some(LruPin::compact(pin));
         }
         let access = g.index.policy_get(&unit)?.access;
         Self::pin_legacy(&g, &unit).then(|| {
