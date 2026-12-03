@@ -54,6 +54,11 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              - 'rust-toolchain.toml'
+              - 'rustfmt.toml'
+              - 'Justfile'
+              - 'bench/**'
+              - 'test/**'
               - 'scripts/**'
               - 'patches/**'
               - 'clients/rust/**'
@@ -76,6 +81,7 @@ jobs:
             protocol:
               - 'crates/talon-transport/**'
               - 'crates/talon-worker/**'
+              - 'crates/talon-coordinator/**'
             backend:
               - 'crates/talon-backend/**'
               - 'crates/talon-gateway/**'
@@ -251,19 +257,6 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@v2
-      - name: Spell check
-        uses: crate-ci/typos@master
-      - name: Link check
-        # Offline: validate internal / relative links only. External URLs are
-        # not fetched, so a slow or rate-limited third-party site (e.g. a
-        # timeout to etcd.io) can never turn the gate red on a false negative.
-        uses: lycheeverse/lychee-action@v2
-        with:
-          args: >-
-            --offline --no-progress
-            README.md DESIGN.md CONTRIBUTING.md BENCHMARKS.md
-            'docs/**/*.md' '.github/**/*.md'
-          fail: true
       - name: Build docs
         run: cargo doc --workspace --no-deps --all-features
       - name: Install mdBook
@@ -292,6 +285,31 @@ jobs:
             echo "::error::docs/reference/rest-api.md is stale; run 'just gen-api-docs'"
             exit 1
           fi
+
+  docs-quality:
+    name: docs quality
+    runs-on: ubuntu-latest
+    # Documentation hygiene: spelling (typos) and links (lychee). Config lives
+    # in typos.toml and lychee.toml; run the same checks locally via
+    # `just spell` and `just linkcheck`. Kept separate from the compile-heavy
+    # `docs` job and intentionally ungated: typos scans the whole tree and the
+    # lychee args include `.github/**/*.md`, so a `.github/`-only or
+    # client-only edit must still be spell/link checked.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Spell check
+        uses: crate-ci/typos@master
+      - name: Link check
+        # Offline: validate internal / relative links only. External URLs are
+        # not fetched, so a slow or rate-limited third-party site (e.g. a
+        # timeout to etcd.io) can never turn the gate red on a false negative.
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --offline --no-progress
+            README.md DESIGN.md CONTRIBUTING.md BENCHMARKS.md
+            'docs/**/*.md' '.github/**/*.md'
+          fail: true
 
   etcd-contract:
     name: etcd backend contract
@@ -611,8 +629,8 @@ jobs:
     name: python client
     runs-on: ubuntu-latest
     needs: changes
-    # Also runs when the wire protocol or the worker binary (which the live
-    # cluster test drives) changes.
+    # Also runs when the wire protocol, the worker binary, or the coordinator
+    # (all exercised by the live-cluster test) changes.
     if: github.event_name != 'pull_request' || needs.changes.outputs.python == 'true' || needs.changes.outputs.protocol == 'true'
     # Builds the wheel and drives it against a real coordinator, worker, and
     # blob origin. Mocks would only assert that the mocks behave as written; the
@@ -650,7 +668,8 @@ jobs:
     name: java client
     runs-on: ubuntu-latest
     needs: changes
-    # Also runs when the wire protocol or the worker binary changes.
+    # Also runs when the wire protocol, the worker binary, or the coordinator
+    # (all exercised by the live-cluster test) changes.
     if: github.event_name != 'pull_request' || needs.changes.outputs.java == 'true' || needs.changes.outputs.protocol == 'true'
     # Two suites: conformance vectors, which guard the hand-written codec
     # against drift from the Rust implementation, and an end-to-end read against
