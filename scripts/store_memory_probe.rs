@@ -1,10 +1,8 @@
 use super::*;
-use crate::{
-    eviction::Lru,
-    page_lifecycle::PageLifecycle,
-};
+use crate::{eviction::Lru, page_lifecycle::PageLifecycle};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    mem::{align_of, size_of},
     sync::atomic::{AtomicIsize, Ordering::Relaxed},
 };
 use talon_core::{Backend, ObjectId, Version};
@@ -212,21 +210,14 @@ fn scenario(count: usize, pages: u32, tracked: bool, checkpoint: bool) {
 #[test]
 #[ignore = "manual retained-memory and type-layout analysis"]
 fn store_memory_breakdown() {
-    crate::block_key::memory_probe_layouts();
-    crate::index::memory_probe_layouts();
-    crate::eviction::memory_probe_layouts();
-    crate::page_lifecycle::memory_probe_layouts();
-    crate::catalog::rows::memory_probe_layouts();
-    crate::fd_cache::memory_probe_layouts();
-    crate::runtime::memory_probe_layouts();
-    for (name, size) in [
-        ("SnapshotBlock", std::mem::size_of::<Block>()),
-        ("SnapshotPageMap", std::mem::size_of::<PageMap<u64>>()),
-        ("Store", std::mem::size_of::<Store>()),
-        ("State", std::mem::size_of::<State>()),
-    ] {
-        eprintln!("LAYOUT|catalog|{name}|{size}|8");
+    report_layouts();
+    fn report<T>(name: &str) {
+        eprintln!("LAYOUT|catalog|{name}|{}|{}", size_of::<T>(), align_of::<T>());
     }
+    report::<Block>("SnapshotBlock");
+    report::<PageMap<u64>>("SnapshotPageMap");
+    report::<Store>("Store");
+    report::<State>("State");
     // Initialize process-wide timing and thread bookkeeping before the large fixtures.
     scenario(16, 1, true, false);
     for tracked in [false, true] {
