@@ -12,7 +12,7 @@ TYPES = {
     "block_key.rs": ["BlockKey", "Arc<str>"],
     "index.rs": ["DirectoryEntry", "LegacyPolicy", "Entry", "IndexedBlock", "ResidentMeta", "IndexedUnits", "UnitSlot", "PageUnit", "Option<PolicyState>", "Option<AccessHandle>", "RwLock<UnitSlot>"],
     "eviction.rs": ["SharedUnit", "AccessHandle", "Access", "PolicyState", "LegacyBlockActivity", "Inner"],
-    "page_lifecycle.rs": ["PageWord", "PageAge", "PageEntry", "PageRows", "PageReadGuard", "PageMutationGate", "PageWork", "DirtyGroup", "CheckpointShard", "talon_core::BlockId", "talon_core::ObjectId"],
+    "page_lifecycle/mod.rs": ["PageWord", "PageAge", "PageEntry", "PageRows", "PageReadGuard", "PageMutationGate", "PageWork", "DirtyGroup", "CheckpointShard", "talon_core::BlockId", "talon_core::ObjectId"],
     "catalog/rows.rs": ["BlockRow", "Option<BlockRow>", "BlockRows", "Geometry", "Pages", "InlinePage", "CompactPage", "PageRows", "SharedPages", "ChunkedPages"],
     "index/directory.rs": ["Directory", "CatalogRevisions", "AtomicU64", "u32"],
     "fd_cache.rs": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"],
@@ -30,7 +30,7 @@ FIELDS = {
         "PolicyState": "independent bytes revision pins",
         "LegacyBlockActivity": "pins revision access",
     },
-    "page_lifecycle.rs": {"PageEntry": "unit state", "PageRows": "rows ages"},
+    "page_lifecycle/mod.rs": {"PageEntry": "unit state", "PageRows": "rows ages"},
 }
 
 # The probe accesses private counters from the defining modules.

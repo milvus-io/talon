@@ -25,7 +25,7 @@ block 元数据             550.003 B
 
 - Linux x86_64，仓库固定 Rust 1.96.1，`wt-build` 开发容器，Cargo test profile。
 - 普通 paged 文件缓存，不含 small store；L1 关闭。配置默认值以该提交的
-  [WorkerConfig](../../crates/talon-core/src/config.rs) 为准。
+  [WorkerConfig](../../crates/talon-core/src/config/mod.rs) 为准。
 - bucket/path/version 分别为 16/96/32 B，`L = 144 B`；每 object 一个 block、一个 version。
 - 使用 16,384 个 block 分摊索引容量；catalog、index、policy 共享恢复出的 BlockKey。
   对象图通过真实 `restore_allocated`、`restore_policy_units`、`Lru::from_recovered` 构建。
@@ -107,7 +107,7 @@ catalog 页分配表叶节点 **144 B**、第二个 PageState **48 B**，以及�
 `PresentBitmap` 在当前 resident 表示中已删除，只在 API/恢复等临时表示中重建。
 
 源码：[PageMap](../../crates/talon-worker/src/page_table.rs)、
-[PageEntry/PageState](../../crates/talon-worker/src/page_lifecycle.rs)。
+[PageEntry/PageState](../../crates/talon-worker/src/page_lifecycle/mod.rs)。
 
 ## 默认维护功能增加的内存
 

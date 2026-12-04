@@ -13,7 +13,7 @@ default-run = "talon-coordinator"
 
 [[bin]]
 name = "talon-coordinator"
-path = "src/main.rs"
+path = "src/main/mod.rs"
 
 # Documentation generator: renders the complete ConfigVar reference.
 [[bin]]
