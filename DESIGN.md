@@ -105,7 +105,7 @@ runtimes), the default native origin engine rejects startup. Setting
 `TALON_WORKER_ORIGIN_IO=tokio` permits fallback to the Tokio accept loop;
 the capability probe and fallback are logged without relying on a version check.
 
-**Control plane and coordinator: Tokio.** `coordinator/main.rs` runs a
+**Control plane and coordinator: Tokio.** The [coordinator entry point](crates/talon-coordinator/src/main/mod.rs) runs a
 multi-threaded Tokio accept loop, as do the admin/UI/metrics endpoints. These
 are not the hot path and their ecosystems are Tokio-bound.
 

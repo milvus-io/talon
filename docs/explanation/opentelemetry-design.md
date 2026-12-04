@@ -105,7 +105,7 @@ flowchart TD
 | [BlockReader](../../crates/talon-cache-client/src/block_reader.rs) | placement/membership、副本尝试与刷新 | 每次网络尝试单独关联，不把重试折叠成一次 RPC |
 | [WorkerClient](../../crates/talon-cache-client/src/worker_client.rs) | 连接复用失败后可能重新连接重试 | RPC attempt 包括 checkout、必要连接和完整响应消费 |
 | [Coordinator](../../crates/talon-coordinator/src/main/proxy.rs) 的 proxy_to_worker/round_trip_worker | StatObject 代理到 Worker | 控制面必须传播上下文 |
-| [WorkerRuntime](../../crates/talon-worker/src/runtime.rs) 的 serve/serve_range | 解析版本，412 后失效并重新解析、重试 | 区分版本恢复和 HTTP 瞬态重试 |
+| [WorkerRuntime 的 serve/serve_range](../../crates/talon-worker/src/runtime/io/read.rs) | 解析版本，412 后失效并重新解析、重试 | 区分版本恢复和 HTTP 瞬态重试 |
 | WorkerRuntime 的 paged_block_range | 连续 leader page 合并为 run，run 有界并发，follower 等待共享加载 | page miss 数不等于 GET 数 |
 | WorkerRuntime 的 fetch_and_commit / fetch_and_commit_pages | 后端取数完成后再提交本地缓存 | GET 成功不代表回填提交成功 |
 | [InFlightLoads](../../crates/talon-worker/src/miss.rs) | 当前保存 LoadKey 到 Notify 的映射，guard drop 清理并唤醒 | 关联必须与实际 flight 生命周期一致 |
@@ -621,15 +621,15 @@ cache-only miss 属于该操作的预期结果类型，记录 outcome=cache_miss
 | clients/c/src/lib.rs | options/carrier 拷贝、spawn 的 dispatcher/context |
 | talon-cache-client/worker_client.rs、pool.rs | 每次 RPC attempt、checkout/connect、响应完整消费 |
 | talon-cache-client/coordinator_client.rs、block_reader.rs | 控制面传播、placement、retry/replica 关系 |
-| talon-coordinator/main.rs | SERVER span、proxy outbound CLIENT span |
+| talon-coordinator/src/main/[control.rs](../../crates/talon-coordinator/src/main/control.rs)、[proxy.rs](../../crates/talon-coordinator/src/main/proxy.rs) | SERVER span、proxy outbound CLIENT span |
 | talon-transport/frame.rs、codec.rs、data.rs、uring.rs | v1/v2 编解码及有界 carrier |
 | talon-worker/tokio_conn.rs、uring_conn.rs | 请求 scope、早期拒绝、send 和错误终态 |
-| talon-worker/runtime.rs | 版本解析、run/whole 回填、等待、提交摘要 |
+| [talon-worker/src/runtime/io/](../../crates/talon-worker/src/runtime/io/) | 版本解析、run/whole 回填、等待、提交摘要 |
 | talon-worker/miss.rs | 可选 flight 关联，保持业务 guard 生命周期 |
 | talon-worker/block_store.rs、paged_store.rs | blocking 排队和本地 I/O 明细 |
 | talon-backend/retry.rs | retry/backoff/timeout 原因和 attempt 关联 |
 | talon-backend/reqwest_client.rs | HTTP attempt、响应头、body、流式 drop |
-| talon-backend/s3.rs | 逻辑操作语义、范围校验、S3 request ID |
+| [talon-backend/src/s3/](../../crates/talon-backend/src/s3/) | 逻辑操作语义、范围校验、S3 request ID |
 | talon-gateway | HTTP parent 提取、origin forwarding、body 生命周期 |
 | talon-worker/main.rs 及其他 binary | provider、layer、配置、shutdown |
 
