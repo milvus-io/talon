@@ -671,19 +671,17 @@ impl SmallObjectStore {
                     }
                 }
             } else {
-                for token in pending.values() {
+                for token in pending {
                     flush.check()?;
-                    token.consume();
-                    if let Some(access) = prepare
-                        .lookup_entry(token.key())?
+                    let key = token.consume();
+                    if let Some(last_access) = prepare
+                        .lookup_entry(key)?
                         .and_then(|loc| loc.access)
+                        .and_then(|access| access.sample_dirty(&token))
                     {
-                        // Deleted/re-admitted keys have a different clock.
-                        if Arc::ptr_eq(access.clock(), token.clock()) {
-                            encode(&mut bytes, token.key(), access.last_access())?;
-                            if bytes.len() as u64 > flush.byte_limit() {
-                                return Err(io::ErrorKind::Interrupted.into());
-                            }
+                        encode(&mut bytes, key, last_access)?;
+                        if bytes.len() as u64 > flush.byte_limit() {
+                            return Err(io::ErrorKind::Interrupted.into());
                         }
                     }
                 }

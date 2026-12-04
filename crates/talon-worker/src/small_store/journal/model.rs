@@ -145,14 +145,14 @@ fn take_byte(b: &mut &[u8]) -> io::Result<u8> {
 
 pub(super) struct JournalMachine {
     pub(super) catalog: LiveCatalog,
-    restore: snapshot::Restore,
+    restore: Option<snapshot::Restore>,
 }
 
 impl JournalMachine {
     pub(super) fn new(catalog: LiveCatalog) -> Self {
         Self {
             catalog,
-            restore: Default::default(),
+            restore: Some(snapshot::Restore::default()),
         }
     }
 }
@@ -182,7 +182,7 @@ impl talon_journal::Machine for JournalMachine {
     }
 
     fn snapshot(&self) -> io::Result<Self::Snapshot> {
-        Ok(self.catalog.snapshot_model(snapshot::Snapshot::new))
+        Ok(snapshot::Snapshot::new(self.catalog.model_cut()))
     }
 
     fn decode_snapshot(bytes: &[u8]) -> io::Result<Self::SnapshotRecord> {
@@ -190,13 +190,19 @@ impl talon_journal::Machine for JournalMachine {
     }
 
     fn restore(&mut self, record: Self::SnapshotRecord) -> io::Result<()> {
-        self.catalog
-            .restore_model(|model| self.restore.apply(model, record))
+        self.restore
+            .as_mut()
+            .ok_or_else(|| invalid("snapshot already installed"))?
+            .apply(record)
     }
 
     fn finish_snapshot_restore(&mut self) -> io::Result<()> {
-        self.restore.finish()?;
-        self.restore = Default::default();
+        let restored = self
+            .restore
+            .take()
+            .ok_or_else(|| invalid("snapshot restore already finished"))?
+            .finish()?;
+        self.catalog.install_snapshot(restored);
         Ok(())
     }
 }

@@ -236,6 +236,12 @@ impl AccessHandle {
         }
         self.last_access()
     }
+
+    pub(crate) fn sample_dirty(&self, dirty: &DirtyAccess) -> Option<u64> {
+        // A deleted and re-admitted key has a different clock.
+        Arc::ptr_eq(self.clock(), dirty.clock()).then(|| self.last_access())
+    }
+
     pub(crate) fn last_access(&self) -> u64 {
         self.clock_opt()
             .map_or(0, |clock| clock.load(Ordering::Relaxed))
@@ -575,13 +581,7 @@ impl Default for LiveCatalog {
 }
 
 impl LiveCatalog {
-    pub(crate) fn for_replay() -> Self {
-        let model = Self::default();
-        model.catalog.write().unwrap().model.next = 1;
-        model
-    }
-
-    pub(crate) fn recovered_model(&self) -> Model {
+    pub(crate) fn model_cut(&self) -> Model {
         self.catalog.read().unwrap().model.clone()
     }
 
@@ -1385,18 +1385,13 @@ impl LiveCatalog {
         Ok(())
     }
 
-    pub(crate) fn snapshot_model<T>(&self, snapshot: impl FnOnce(&Model) -> T) -> T {
-        snapshot(&self.catalog.read().unwrap().model)
-    }
-
-    /// Replay owns the rows until recovery activates the resident lookup.
-    pub(crate) fn restore_model<T>(&self, restore: impl FnOnce(&mut Model) -> T) -> T {
+    pub(crate) fn install_snapshot(&self, model: Model) {
         let mut catalog = self.catalog.write().unwrap();
         assert!(
             !catalog.active,
             "snapshot restore requires an inactive catalog"
         );
-        restore(&mut catalog.model)
+        catalog.model = model;
     }
 }
 

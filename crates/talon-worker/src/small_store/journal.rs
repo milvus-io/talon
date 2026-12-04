@@ -329,7 +329,7 @@ impl Journal {
         std::fs::File::open(root.join("data"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
         let replay_started = std::time::Instant::now();
-        let shared = LiveCatalog::for_replay();
+        let shared = LiveCatalog::default();
         let handle = service.open_stream_with_maintenance(
             relative_metadata,
             JournalMachine::new(shared.clone()),
@@ -341,7 +341,7 @@ impl Journal {
         )?;
         let replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
         let clone_started = std::time::Instant::now();
-        let model = shared.recovered_model();
+        let model = shared.model_cut();
         let clone_ms = clone_started.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(root = %root.display(), segments = model.segments.len(),
             replay_ms, clone_ms, "small journal model restored");

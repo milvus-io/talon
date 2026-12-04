@@ -29,14 +29,10 @@ pub(crate) struct DirtyAccess {
     pending: AtomicBool,
 }
 impl DirtyAccess {
-    pub(crate) fn key(&self) -> &SmallKey {
-        &self.key
-    }
-
-    pub(crate) fn clock(&self) -> &Arc<AtomicU64> {
+    pub(super) fn clock(&self) -> &Arc<AtomicU64> {
         &self.clock
     }
-    pub(crate) fn touch(self: &Arc<Self>) {
+    pub(super) fn touch(self: &Arc<Self>) {
         // Every hit publishes its timestamp even when already pending. The
         // consumer resets before sampling, so a racing hit belongs to this or
         // the next flush; it cannot be cleared after the sample.
@@ -59,8 +55,9 @@ impl DirtyAccess {
         pending.keys.insert(identity, self.clone());
     }
 
-    pub(crate) fn consume(&self) {
+    pub(crate) fn consume(&self) -> &SmallKey {
         self.pending.swap(false, Ordering::AcqRel);
+        &self.key
     }
 }
 
@@ -92,8 +89,10 @@ impl DirtyQueue {
         self.overflow.swap(false, Ordering::AcqRel)
     }
 
-    pub(crate) fn take_pending(&self) -> HashMap<usize, Arc<DirtyAccess>> {
-        std::mem::take(&mut *self.pending.lock().unwrap()).keys
+    pub(crate) fn take_pending(&self) -> impl Iterator<Item = Arc<DirtyAccess>> {
+        std::mem::take(&mut *self.pending.lock().unwrap())
+            .keys
+            .into_values()
     }
 
     pub(crate) fn attach(
