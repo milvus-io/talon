@@ -18,10 +18,9 @@ pub struct SmallObjectStore {
     pub(super) root: PathBuf,
     fallback: Arc<SegmentStore>,
     pub(super) journal: Arc<journal::Journal>,
+    pub(super) catalog: catalog::LiveCatalog,
     allocation_unit: u64,
     pub(super) access_checkpoint: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    pub(crate) access_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     pub(super) access_dirty: Arc<super::access::DirtyQueue>,
     streams: RwLock<BTreeMap<usize, Stream>>,
     policy: std::sync::OnceLock<Arc<Lru>>,
@@ -106,11 +105,10 @@ impl SmallObjectStore {
         let store = Self {
             allocation_unit,
             access_checkpoint: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            access_pause: Mutex::default(),
             access_dirty: Arc::default(),
             root,
             fallback,
+            catalog: journal.share_catalog(),
             journal,
             streams: RwLock::new(streams),
             policy: std::sync::OnceLock::new(),
@@ -145,8 +143,7 @@ impl SmallObjectStore {
         );
         {
             let started = Instant::now();
-            let mut catalog = journal.catalog().0.write().unwrap();
-            catalog.reserve_recovery();
+            let mut catalog = journal.begin_catalog_recovery();
             for (&id, meta) in model
                 .segments
                 .iter()
@@ -163,13 +160,7 @@ impl SmallObjectStore {
                 });
                 stream.recover(id, meta, &mut catalog, compact)?;
             }
-            catalog.activate()?;
-            tracing::info!(
-                catalog_ms = started.elapsed().as_secs_f64() * 1000.0,
-                slots = catalog.lookup_capacity(),
-                compact,
-                "small catalog activated"
-            );
+            catalog.activate(started, compact)?;
         }
         for (id, allocated) in journal.finish_recovery(model)? {
             let state = recovered
@@ -272,7 +263,7 @@ impl SmallObjectStore {
         if !Self::validate_lookup_key(&id)? {
             return Ok(None);
         }
-        Ok(self.journal.catalog().lookup(&id))
+        Ok(self.catalog.lookup(&id))
     }
 
     fn validate_lookup_key(id: &super::key::SmallRef<'_>) -> io::Result<bool> {
@@ -292,7 +283,7 @@ impl SmallObjectStore {
         if !Self::validate_lookup_key(&id)? {
             return Ok(None);
         }
-        self.journal.catalog().lookup_read(&id, validate)
+        self.catalog.lookup_read(&id, validate)
     }
 
     pub(crate) fn touch_entry<T, E: From<io::Error>>(
@@ -365,7 +356,7 @@ impl SmallObjectStore {
                     AppendRecord::new(&id, value, store.fallback.segment_size, index.as_deref())?;
                 // Resolve after admission: another writer may have published on
                 // another ring while we waited.
-                if let Some((owner, _)) = store.journal.catalog().lookup_append(&record.key) {
+                if let Some((owner, _)) = store.catalog.lookup_append(&record.key) {
                     let stream = store.writer(owner).await?;
                     let _slot = stream
                         .append_slots
@@ -377,8 +368,7 @@ impl SmallObjectStore {
                     // Compaction may have moved the extent while we were
                     // waiting, but the guarded identity stays on this stream.
                     let (_, current) = store
-                        .journal
-                        .catalog()
+                        .catalog
                         .lookup_append(&record.key)
                         .filter(|(stream, _)| *stream == owner)
                         .ok_or_else(|| invalid("small object placement changed during append"))?;
@@ -543,7 +533,7 @@ impl SmallObjectStore {
         self.bind_index(index);
         if !track_clock {
             let streams = self.streams.read().unwrap();
-            self.journal.catalog().0.write().unwrap().enable_compact(
+            self.catalog.enable_compact(
                 streams
                     .iter()
                     .filter_map(|(&slot, stream)| stream.get().map(|_| slot)),
@@ -597,7 +587,7 @@ impl SmallObjectStore {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.journal.catalog().len()
+        self.catalog.len()
     }
 
     #[cfg(test)]
@@ -627,7 +617,7 @@ impl SmallObjectStore {
     /// moves credit from eligible segments to pending unlinks, then unlink
     /// either releases that allocation or transfers it to reader-retained bytes.
     pub(crate) async fn capacity_usage(&self) -> SmallStoreCapacity {
-        let relocation = access::Relocation::for_journal(&self.journal);
+        let relocation = self.journal.relocation();
         let mut usage = SmallStoreCapacity::default();
         for stream in self.streams() {
             let state = stream.state.lock().await;
@@ -723,6 +713,11 @@ impl SmallObjectStore {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_access_flush(&self, pause: Arc<super::tests::AppendPause>) {
+        *self.journal.control.access_pause.lock().unwrap() = Some(pause);
+    }
+
     pub(crate) async fn maintain_with_budget(
         self: &Arc<Self>,
         checkpoint: bool,
@@ -799,12 +794,9 @@ mod tests {
             store
                 .journal
                 .catalog()
+                .segment_recovery_state(segment)
+                .unwrap()
                 .0
-                .read()
-                .unwrap()
-                .active_segment(segment)
-                .unwrap()
-                .sealed
         );
     }
 
@@ -982,15 +974,15 @@ mod tests {
         assert!(generic.is_empty());
         reopened.assert_no_resident_policy_allocations();
         {
-            let catalog = reopened.journal.catalog().0.read().unwrap();
-            assert_eq!(catalog.compact_recovery_slots, 0);
+            let catalog = reopened.journal.catalog();
+            assert_eq!(catalog.compact_recovery_slots(), 0);
             for slot in 0..4 {
                 let expected = fixtures
                     .iter()
                     .rfind(|(stream, ..)| *stream == slot)
                     .unwrap()
                     .3;
-                assert_eq!(catalog.compact_totals[&slot], expected);
+                assert_eq!(catalog.compact_totals(slot), expected);
             }
         }
         for (_, block, payload, _) in fixtures {

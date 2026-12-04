@@ -26,13 +26,13 @@ const WRITE_BYTES: usize = 64 << 10;
 const SHUTDOWN_DELTA_BYTES: u64 = 16 << 20;
 
 #[derive(Clone, Copy)]
-enum Flush<'a> {
+pub(super) enum Flush<'a> {
     Periodic(Option<&'a watch::Receiver<bool>>),
     Shutdown { deadline: TokioInstant, bytes: u64 },
 }
 
 impl Flush<'_> {
-    fn allows_full(self) -> bool {
+    pub(super) fn allows_full(self) -> bool {
         matches!(self, Self::Periodic(_))
     }
 
@@ -56,7 +56,7 @@ impl Flush<'_> {
 
     // Race only resource waits. Submitted I/O and its durability step
     // finish under their existing grant.
-    async fn wait<T>(self, work: impl Future<Output = T>) -> io::Result<T> {
+    pub(super) async fn wait<T>(self, work: impl Future<Output = T>) -> io::Result<T> {
         self.check()?;
         match self {
             Self::Periodic(Some(stop)) => {
@@ -147,7 +147,7 @@ impl DirtyAccess {
 }
 
 #[derive(Clone, Copy)]
-struct DiskState {
+pub(super) struct DiskState {
     generation: u64,
     snapshot_bytes: u64,
     // Zero means there is no matching log. None means a full publication
@@ -156,7 +156,7 @@ struct DiskState {
     full: bool,
 }
 impl DiskState {
-    fn needs_full(self) -> bool {
+    pub(super) fn needs_full(self) -> bool {
         self.full
             || self.log_bytes.unwrap_or(0) >= MIN_COMPACT_BYTES.max(self.snapshot_bytes.div_ceil(2))
     }
@@ -173,33 +173,8 @@ impl Default for DiskState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Relocation {
-    Untracked,
-    Tracked,
-    AwaitingRepair,
-}
-
-impl Relocation {
-    pub(super) fn for_journal(journal: &journal::Journal) -> Self {
-        if !journal.catalog().0.read().unwrap().has_recency() {
-            Self::Untracked
-        } else if journal.access().relocation_appendable() {
-            Self::Tracked
-        } else {
-            Self::AwaitingRepair
-        }
-    }
-
-    pub(super) fn allows(self, records: usize) -> bool {
-        records == 0 || self != Self::AwaitingRepair
-    }
-}
-
 pub(super) struct Persistence {
     root: PathBuf,
-    // A relocation keeps the generation stable through metadata Replace.
-    relocation: tokio::sync::RwLock<()>,
     log_write: tokio::sync::Mutex<()>,
     disk: Mutex<DiskState>,
     bytes: AtomicU64,
@@ -214,7 +189,6 @@ impl Persistence {
         Ok(Self {
             bytes: AtomicU64::new(allocated(&root)?),
             root,
-            relocation: Default::default(),
             log_write: Default::default(),
             disk: Default::default(),
             allocation_dirty: Default::default(),
@@ -223,15 +197,42 @@ impl Persistence {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn replace_test_state(&self, state: DiskState) {
+        self.record_checkpoint(state);
+    }
+
+    #[cfg(test)]
+    pub(super) fn log_writer_idle(&self) -> bool {
+        self.log_write.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_allocation_sample(&self) {
+        self.fail_allocated.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocation_sample_pending(&self) -> bool {
+        self.allocation_dirty.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn with_log_writer_held(&self, work: impl Future<Output = ()>) {
+        self.mark_allocation_dirty();
+        let _writer = self.log_write.lock().await;
+        work.await;
+    }
+
     pub(super) fn allocated_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    fn state(&self) -> DiskState {
+    pub(super) fn state(&self) -> DiskState {
         *self.disk.lock().unwrap()
     }
 
-    fn checkpoint_interrupted(&self) {
+    pub(super) fn checkpoint_interrupted(&self) {
         self.disk.lock().unwrap().full = true;
     }
 
@@ -243,7 +244,7 @@ impl Persistence {
         self.allocation_dirty.store(true, Ordering::Relaxed);
     }
 
-    async fn refresh_after_checkpoint(
+    pub(super) async fn refresh_after_checkpoint(
         &self,
         flush: Flush<'_>,
         result: io::Result<()>,
@@ -273,22 +274,7 @@ impl Persistence {
         Ok(())
     }
 
-    pub(super) async fn hold_relocation_generation(
-        &self,
-        estimated_bytes: usize,
-        rows: usize,
-        budget: Option<&crate::background::BackgroundBudget>,
-    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        let mut generation = self.relocation.read().await;
-        if let Some(budget) = budget.filter(|_| estimated_bytes == 0 && self.has_base()) {
-            drop(generation);
-            budget.bytes(self.relocation_bytes(rows)).await;
-            generation = self.relocation.read().await;
-        }
-        generation
-    }
-
-    async fn write_keyed_checkpoint(
+    pub(super) async fn write_keyed_checkpoint(
         &self,
         mut state: DiskState,
         full: bool,
@@ -504,52 +490,64 @@ fn encode(bytes: &mut Vec<u8>, key: &dyn SmallIdentity, last: u64) -> io::Result
     format::frame(bytes, &record)
 }
 
+impl Persistence {
+    pub(super) fn restore_keyed_access(
+        &self,
+        apply_ages: impl FnOnce(HashMap<CacheUnit, u64>) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let bytes = match std::fs::read(self.root.join(FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut state = DiskState::default();
+        let mut ages = HashMap::new();
+        if let Some(body) = bytes.strip_prefix(LEGACY) {
+            decode(body, &mut ages)?;
+        } else {
+            let mut body = bytes
+                .strip_prefix(MAGIC)
+                .ok_or_else(|| invalid("small access snapshot version"))?;
+            state.generation = format::u64(&mut body)?;
+            state.snapshot_bytes = bytes.len() as u64;
+            decode(body, &mut ages)?;
+            match std::fs::read(self.root.join(LOG)) {
+                Ok(log) => {
+                    let mut body = log
+                        .strip_prefix(LOG_MAGIC)
+                        .ok_or_else(|| invalid("small access log version"))?;
+                    let generation = format::u64(&mut body)?;
+                    if generation == state.generation {
+                        state.full = decode_log(body, &mut ages)?;
+                        state.log_bytes = Some(log.len() as u64);
+                    }
+                    // A crash after snapshot publication may leave the old
+                    // log. The new snapshot already covers it; do not replay it.
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        state.full |= apply_ages(ages)?;
+        self.record_checkpoint(state);
+        Ok(())
+    }
+}
+
 impl SmallObjectStore {
     /// Startup only, after policy reconstruction. Validate both files before
     /// applying any ages; corruption gives fresh windows without losing payloads.
     pub(super) fn restore_access(&self) {
-        let result = (|| -> io::Result<()> {
-            let bytes = match std::fs::read(self.root.join(FILE)) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            let mut state = DiskState::default();
-            let mut ages = HashMap::new();
-            if let Some(body) = bytes.strip_prefix(LEGACY) {
-                decode(body, &mut ages)?;
-            } else {
-                let mut body = bytes
-                    .strip_prefix(MAGIC)
-                    .ok_or_else(|| invalid("small access snapshot version"))?;
-                state.generation = format::u64(&mut body)?;
-                state.snapshot_bytes = bytes.len() as u64;
-                decode(body, &mut ages)?;
-                match std::fs::read(self.root.join(LOG)) {
-                    Ok(log) => {
-                        let mut body = log
-                            .strip_prefix(LOG_MAGIC)
-                            .ok_or_else(|| invalid("small access log version"))?;
-                        let generation = format::u64(&mut body)?;
-                        if generation == state.generation {
-                            state.full = decode_log(body, &mut ages)?;
-                            state.log_bytes = Some(log.len() as u64);
-                        }
-                        // A crash after snapshot publication may leave the old
-                        // log. The new snapshot already covers it; do not replay it.
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
+        let result = self.journal.restore_keyed_access(|ages| {
             let mut matched = 0;
+            let mut dirty = false;
             for (id, last) in ages {
                 if let Some(access) = self.lookup_entry(&id)?.and_then(|loc| loc.access) {
                     access.restore(last);
                     matched += 1;
                     // Persist repaired zero/future ages rather than resetting
                     // their idle window again on every subsequent restart.
-                    state.full |= last == 0 || last > access.last_access();
+                    dirty |= last == 0 || last > access.last_access();
                 }
             }
             let residents: usize = self
@@ -559,10 +557,8 @@ impl SmallObjectStore {
                 .sum();
             // A payload may have sealed after the last access flush. Its fresh
             // recovery age must be saved even if it is never read again.
-            state.full |= matched < residents;
-            self.journal.access().record_checkpoint(state);
-            Ok(())
-        })();
+            Ok(dirty || matched < residents)
+        });
         if let Err(error) = result {
             tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
         }
@@ -681,13 +677,12 @@ impl SmallObjectStore {
     ) -> io::Result<()> {
         let _gate = flush.wait(self.access_checkpoint.lock()).await?;
         self.enable_access_tracking()?;
-        let persistence = self.journal.access();
         let result = if self.has_recency() {
-            self.checkpoint_compact_access(budget, flush).await
+            self.journal.checkpoint_compact_access(budget, flush).await
         } else {
             self.checkpoint_keyed_access(budget, flush).await
         };
-        persistence.refresh_after_checkpoint(flush, result).await
+        self.journal.finish_access_checkpoint(flush, result).await
     }
 
     async fn checkpoint_keyed_access(
@@ -708,12 +703,9 @@ impl SmallObjectStore {
             let flush = shutdown.map_or(Flush::Periodic(stop.as_ref()), |(deadline, bytes)| {
                 Flush::Shutdown { deadline, bytes }
             });
-            let persistence = prepare.journal.access();
-            let mut state = persistence.state();
-            let overflow = prepare.access_dirty.overflow.swap(false, Ordering::AcqRel);
-            let full = overflow || state.needs_full();
-            // An interrupted flush may have consumed dirty state.
-            persistence.checkpoint_interrupted();
+            let (mut state, full) = prepare.journal.prepare_keyed_checkpoint(|| {
+                prepare.access_dirty.overflow.swap(false, Ordering::AcqRel)
+            });
             if full && !flush.allows_full() {
                 return Ok(None);
             }
@@ -767,19 +759,9 @@ impl SmallObjectStore {
             return Ok(());
         };
         #[cfg(test)]
-        self.pause_access_flush().await;
+        self.journal.control.pause_access_flush().await;
         self.journal
-            .access()
             .write_keyed_checkpoint(state, full, bytes, budget, flush)
             .await
-    }
-
-    #[cfg(test)]
-    async fn pause_access_flush(&self) {
-        let pause = self.access_pause.lock().unwrap().take();
-        if let Some((entered, release)) = pause {
-            entered.notify_one();
-            release.notified().await;
-        }
     }
 }

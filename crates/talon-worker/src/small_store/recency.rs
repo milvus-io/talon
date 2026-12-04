@@ -1,7 +1,7 @@
 //! Access times live beside catalog rows. Journal snapshots share the packed
 //! records without retaining a copy of the live access times.
 
-use super::catalog::{Address, Catalog, LiveModel};
+use super::catalog::{Address, Catalog};
 use super::journal::Model;
 use crate::eviction::access_millis;
 use std::collections::{BTreeMap, BTreeSet};
@@ -262,35 +262,21 @@ impl Change {
     }
 }
 
-// Publish each ring's relocation source under the catalog lock used for
-// dirty sampling and address replacement.
-pub(super) struct Relocating<'a> {
-    model: &'a LiveModel,
-    source: u64,
-}
-
-impl<'a> Relocating<'a> {
-    pub fn new(model: &'a LiveModel, source: u64) -> Self {
-        let mut catalog = model.0.write().unwrap();
-        let inserted = catalog.recency.as_mut().unwrap().relocating.insert(source);
-        debug_assert!(inserted);
-        Self { model, source }
-    }
-}
-
-impl Drop for Relocating<'_> {
-    fn drop(&mut self) {
-        let mut catalog = self.model.0.write().unwrap();
-        catalog
-            .recency
-            .as_mut()
-            .unwrap()
-            .relocating
-            .remove(&self.source);
-    }
-}
-
 impl Catalog {
+    pub(super) fn register_relocation(&mut self, source: u64) {
+        let inserted = self.recency.as_mut().unwrap().relocating.insert(source);
+        debug_assert!(inserted);
+    }
+
+    pub(super) fn unregister_relocation(&mut self, source: u64) {
+        self.recency.as_mut().unwrap().relocating.remove(&source);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_relocating(&self, source: u64) -> bool {
+        self.recency.as_ref().unwrap().relocating.contains(&source)
+    }
+
     pub(super) fn restore_recency_rows(
         &self,
         id: u64,

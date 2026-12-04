@@ -290,9 +290,10 @@ async fn compaction_drains_each_delete_wave_before_publication() {
         let (locked, ready) = std::sync::mpsc::sync_channel(0);
         let (release, released) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _catalog = catalog.0.write().unwrap();
-            locked.send(()).unwrap();
-            released.recv_timeout(Duration::from_secs(5))
+            catalog.with_catalog_writer(|| {
+                locked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5))
+            })
         });
         ready.recv_timeout(limit).unwrap();
         let ahead = budget.bytes(QUEUED_BYTES);
@@ -325,13 +326,9 @@ async fn compaction_drains_each_delete_wave_before_publication() {
             store
                 .journal
                 .catalog()
-                .0
-                .read()
+                .segment_recovery_state(staged)
                 .unwrap()
-                .active_segment(staged)
-                .unwrap()
-                .records
-                .len(),
+                .1,
             COPIED - wave,
             "staging must retain the current row until its tombstone is paid for"
         );
@@ -426,13 +423,13 @@ async fn failed_source_delete_stops_compaction_and_clears_tracking() {
 
 pub(super) async fn staged_compaction_id(store: &SegmentStore) -> u64 {
     let state = store.state.lock().await;
-    let catalog = store.journal.catalog().0.read().unwrap();
-    let staged = *catalog
-        .journal_segments(0..=u64::MAX)
-        .map(|(id, _)| id)
+    store
+        .journal
+        .catalog()
+        .journaled_segment_ids()
+        .into_iter()
         .find(|id| !state.segments.contains_key(id))
-        .expect("staged segment is journaled but unpublished");
-    staged
+        .expect("staged segment is journaled but unpublished")
 }
 
 fn id(name: &str) -> BlockId {
@@ -459,7 +456,7 @@ async fn legacy_and_trailer_records_survive_the_same_checkpoint() {
     let legacy = id("legacy");
     let current = id("current");
     let (journal, _) = journal::Journal::open(dir.path().to_owned(), None, None).unwrap();
-    journal.catalog().0.write().unwrap().activate().unwrap();
+    journal.catalog().activate_empty().unwrap();
     journal.start_checkpoints();
     let segment = journal.allocate().unwrap();
     let path = journal.data_path(segment);
