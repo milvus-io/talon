@@ -980,6 +980,6 @@ bounded_queue_memory ≤ queue_slots × bounded_max_record_bytes + 固定批处�
 - [Tokio handler](../../crates/talon-worker/src/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/uring_conn.rs)、[ring 启动](../../crates/talon-worker/src/uring_serve.rs)
 - [Whole block store](../../crates/talon-worker/src/block_store.rs)、[paged store](../../crates/talon-worker/src/paged_store.rs)
 - [S3 backend](../../crates/talon-backend/src/s3/mod.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/reqwest_client.rs)
-- [Worker metrics](../../crates/talon-worker/src/observability.rs)、[现有部署资产说明](../../deploy/observability/README.md)
+- [Worker metrics](https://github.com/milvus-io/talon/blob/81e09496cc13cf270d1f919a56d109f6888b105f/crates/talon-worker/src/observability.rs)、[现有部署资产说明](../../deploy/observability/README.md)
 
 外部规范链接位于对应设计段落，仅用于约束传播、span 和 SDK 使用方式；Talon 专有字段、协议 v2 和预算数值均为本文设计，不是 OpenTelemetry 标准提供的现成功能。

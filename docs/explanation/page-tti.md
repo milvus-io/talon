@@ -73,7 +73,8 @@ TTI 是异步回收条件，不是物理空间释放期限。扫描间隔、删�
 
 | 模块 | 职责 |
 | --- | --- |
-| `page_lifecycle` | 分片 block registry、稳定 page handle、原子读取保护与时间、可恢复扫描游标 |
+| `index/pages` / `residency/page_state` | resident page 行、读取 pin、原子状态与访问时间 |
+| `page_lifecycle` | page 回收和 checkpoint 的可恢复扫描 |
 | `page_access_store` / `page_access_shard` | 旧 block 元数据恢复、分片快照与 access journal、cache root 独占锁 |
 | `page_cleanup` | 物理目录游标扫描、崩溃临时文件和无 page 目录的限量清理 |
 | `page_gc` | 配置、mutation 所有权、指标 |
