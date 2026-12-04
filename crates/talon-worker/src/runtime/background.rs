@@ -37,7 +37,7 @@ impl WorkerBackground {
             async move {
                 for namespace in w.namespace_runtimes() {
                     namespace
-                        .gc_small_idle_at(crate::eviction::access_millis())
+                        .gc_small_idle_at(crate::clock::access_millis())
                         .await;
                     namespace.maintain_small_background().await;
                 }
@@ -116,7 +116,7 @@ impl WorkerBackground {
                     .chain([gc.checkpoint_interval_ms, global_gc.checkpoint_interval_ms])
                     .min()
                     .unwrap()
-                    / crate::page_lifecycle::SHARDS as u64)
+                    / crate::index::pages::SHARDS as u64)
                     .max(1),
             );
             let last_checkpoint = Arc::new(Mutex::new(HashMap::new()));
@@ -136,7 +136,7 @@ impl WorkerBackground {
                             &last,
                             &namespace,
                             (namespace.page_gc_config.checkpoint_interval_ms
-                                / crate::page_lifecycle::SHARDS as u64)
+                                / crate::index::pages::SHARDS as u64)
                                 .max(1),
                         ) {
                             namespace.checkpoint_next_shard().await;

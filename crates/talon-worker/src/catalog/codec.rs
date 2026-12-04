@@ -1,7 +1,7 @@
 //! Catalog payloads. The journal supplies checksums, framing and ordering.
 use super::{
-    model::{invalid, Intent, Operation, Record},
-    DiskId,
+    model::{invalid, Intent, Record},
+    DiskId, Operation,
 };
 use crate::block_key::{BlockIdentity, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};

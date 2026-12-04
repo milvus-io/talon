@@ -1,9 +1,11 @@
+use super::pages::{PageWork, SHARDS};
+use super::rows::{BlockRow, BlockRows, Geometry, Operation};
 use super::DirectoryEntry;
 use crate::block_key::{BlockIdentity, BlockKey};
-use crate::catalog::{BlockRow, BlockRows, DiskId, Geometry, Operation, StoreKind};
-use crate::eviction::{access_millis, compact::CompactPolicy, UnitKind};
-use crate::page_lifecycle::{PageWork, SHARDS};
-use crate::page_state::PageAge;
+use crate::clock::access_millis;
+use crate::residency::page_state::PageAge;
+use crate::residency::{compact::CompactPolicy, unit::UnitKind};
+use crate::storage_address::{DiskId, StoreKind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -487,7 +489,7 @@ impl Directory {
         id: &talon_core::BlockId,
         kind: StoreKind,
         operation: &Operation,
-        disk_id: Option<crate::catalog::DiskId>,
+        disk_id: Option<DiskId>,
         allocated: Option<u64>,
     ) {
         let handle = match self.rows.handle(id) {

@@ -31,11 +31,10 @@ pub mod page_access_store;
 mod page_cleanup;
 pub mod page_gc;
 mod page_lifecycle;
-mod page_state;
-mod page_table;
 pub mod paged_store;
 pub mod rate_limit;
 mod recovery;
+mod residency;
 pub mod runtime;
 pub mod sendfile;
 pub mod small_store;
@@ -51,6 +50,7 @@ pub mod uring_serve;
 pub mod wal;
 pub mod wal_checkpoint;
 pub mod wal_commit;
+mod worker_metrics;
 pub mod write_cache;
 
 pub use block_store::WholeBlockStore;
@@ -62,7 +62,7 @@ pub use index::{BlockIndex, Presence};
 pub use loader::{LoadOutcome, LoadTask, LoaderPool};
 pub use memory_store::{MemoryInsert, MemoryPageKey, MemoryStore};
 pub use miss::{touched_pages, Admission, InFlightGuard, InFlightLoads, LoadKey};
-pub use observability::{serve_admin, WorkerMetrics, WorkerObservability, WorkerReadiness};
+pub use observability::{serve_admin, WorkerObservability, WorkerReadiness};
 pub use paged_store::PagedBlockStore;
 pub use rate_limit::{NamespaceRateLimiter, Throttled};
 pub use runtime::{ServeOutcome, Worker, WorkerRuntime};
@@ -72,6 +72,7 @@ pub use sendfile::{
 #[cfg(target_os = "linux")]
 pub use splice::{ingest_put, splice_to_file};
 pub use staging::{Checksum, Stager};
+pub use worker_metrics::WorkerMetrics;
 pub use write_cache::{FlushItem, WriteCache};
 
 pub mod dynamic_config;

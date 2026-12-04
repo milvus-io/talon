@@ -47,10 +47,10 @@ use talon_transport::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
 use talon_transport::{codec, ControlMessage, ObjectEntry, MAX_CONTROL_PAYLOAD_LEN};
 
 use crate::data_error::{origin_result, CacheMiss};
-use crate::{catalog::DiskId, index::BlockShape};
+use crate::{catalog::DiskId, index::BlockShape, worker_metrics::WorkerMetrics};
 use crate::{
     miss::touched_pages, BlockIndex, CacheUnit, InFlightLoads, LoadKey, Lru, MemoryInsert,
-    MemoryStore, NamespaceRateLimiter, PagedBlockStore, WholeBlockStore, WorkerMetrics,
+    MemoryStore, NamespaceRateLimiter, PagedBlockStore, WholeBlockStore,
 };
 
 /// Default lifetime of a cached resolved object version.

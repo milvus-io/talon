@@ -1,13 +1,31 @@
 //! Snapshot-friendly slabs for durable file residency.
-use super::{DiskId, StoreKind};
 use crate::block_key::{BlockIdentity, BlockKey};
-use crate::eviction::UnitKind;
 use crate::lookup::Lookup;
-use crate::page_state::{PageAge, PageRow, PageWord};
+use crate::residency::page_state::{PageAge, PageRow, PageWord};
+use crate::residency::unit::UnitKind;
+use crate::storage_address::{DiskId, StoreKind};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use talon_core::PageIndex;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Operation {
+    Put { page: u32, len: u64 },
+    PutWhole { len: u64 },
+    DeletePage { page: u32 },
+    DeleteBlock,
+}
+
+impl Operation {
+    pub(crate) fn page(&self) -> Option<u32> {
+        match *self {
+            Self::Put { page, .. } | Self::DeletePage { page } => Some(page),
+            Self::PutWhole { .. } | Self::DeleteBlock => None,
+        }
+    }
+}
 
 const SLAB_ROWS: usize = 256;
 const OCCUPANCY_WORDS: usize = SLAB_ROWS / u64::BITS as usize;

@@ -1,10 +1,25 @@
-use super::{checksum_len, format, journal::Record, key_codec, keys::Keys};
+use super::key::{SmallIdentity, SmallKey};
+use super::{checksum_len, format, key_codec, keys::Keys};
 use crate::block_key::ObjectRef;
-use crate::small_store::key::SmallIdentity;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
 use std::sync::OnceLock;
+
+#[derive(Clone)]
+pub(crate) struct Record {
+    pub key: SmallKey,
+    pub len: u64,
+    /// Legacy records carry the checksum here. New records have an on-disk trailer.
+    pub checksum: Option<u64>,
+}
+
+impl Record {
+    #[cfg(test)]
+    pub(crate) fn stored_len(&self) -> u64 {
+        self.len + checksum_len(self.checksum)
+    }
+}
 
 const OFFSET_BITS: u32 = 26;
 const OFFSET_LIMIT: u32 = 1 << OFFSET_BITS;
@@ -152,7 +167,7 @@ enum Checksums {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Records {
+pub(crate) struct Records {
     rows: Rows,
     checksums: Checksums,
     keys: Keys,
@@ -160,7 +175,7 @@ pub(super) struct Records {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Metadata {
+pub(crate) struct Metadata {
     pub offset: u64,
     pub len: u64,
     pub checksum: Option<u64>,
@@ -173,7 +188,7 @@ impl Metadata {
     }
 }
 
-pub(super) fn key_hash(key: &dyn SmallIdentity) -> u32 {
+pub(crate) fn key_hash(key: &dyn SmallIdentity) -> u32 {
     static HASH: OnceLock<RandomState> = OnceLock::new();
     HASH.get_or_init(RandomState::new).hash_one(key.view()) as u32
 }
@@ -504,7 +519,7 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::small_store::key::SmallKey;
+    use crate::residency::packed::key::SmallKey;
     use talon_core::{Backend, BlockId, ObjectId, Version};
 
     fn record(path: &str) -> Record {
@@ -587,7 +602,7 @@ mod tests {
             ordinary.len = 8;
             records.insert(0, ordinary.clone()).unwrap();
             block.offset = source_offset;
-            let exact = crate::eviction::CacheUnit::ExactRange(block);
+            let exact = crate::residency::unit::CacheUnit::ExactRange(block);
             records
                 .insert(
                     16,
@@ -700,7 +715,7 @@ mod tests {
         let prefix = "路径/".repeat(100);
         let mut expected = Vec::new();
         for i in 0..64_u64 {
-            let key = crate::eviction::CacheUnit::ExactRange(BlockId::new(
+            let key = crate::residency::unit::CacheUnit::ExactRange(BlockId::new(
                 ObjectId::new(Backend::Azure, "桶\0", format!("{prefix}{i}")),
                 i << 40,
                 i as u32 + 1,

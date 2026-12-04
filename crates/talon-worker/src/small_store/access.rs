@@ -5,7 +5,6 @@ mod compact;
 mod tests;
 
 use super::*;
-use crate::eviction::AccessHandle;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{watch, OwnedSemaphorePermit};
@@ -20,8 +19,6 @@ const MAGIC: &[u8; 8] = b"TLSA0002";
 const LOG_MAGIC: &[u8; 8] = b"TLSL0001";
 const HEADER: u64 = 16;
 const MIN_COMPACT_BYTES: u64 = 1 << 20;
-const MAX_DIRTY_KEYS: usize = 262_144;
-const MAX_DIRTY_BYTES: usize = 64 << 20;
 const WRITE_BYTES: usize = 64 << 10;
 const SHUTDOWN_DELTA_BYTES: u64 = 16 << 20;
 
@@ -90,59 +87,6 @@ impl Flush<'_> {
             }
         })
         .await
-    }
-}
-
-#[derive(Default)]
-struct Pending {
-    keys: HashMap<usize, Arc<DirtyAccess>>,
-    bytes: usize,
-}
-
-#[derive(Default)]
-pub(super) struct DirtyQueue {
-    pending: Mutex<Pending>,
-    overflow: AtomicBool,
-    enabled: AtomicBool,
-}
-
-/// Attached to packed read tokens when access tracking is enabled. The
-/// queue owns metadata, never a payload pin; the weak back-reference avoids a cycle.
-pub(crate) struct DirtyAccess {
-    key: SmallKey,
-    clock: Arc<AtomicU64>,
-    queue: Weak<DirtyQueue>,
-    pending: AtomicBool,
-}
-impl DirtyAccess {
-    pub(crate) fn clock(&self) -> &Arc<AtomicU64> {
-        &self.clock
-    }
-    pub(crate) fn touch(self: &Arc<Self>) {
-        // Every hit publishes its timestamp even when already pending. The
-        // consumer resets before sampling, so a racing hit belongs to this or
-        // the next flush; it cannot be cleared after the sample.
-        if self.pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let Some(queue) = self.queue.upgrade() else {
-            return;
-        };
-        let mut pending = queue.pending.lock().unwrap();
-        let identity = Arc::as_ptr(self) as usize;
-        if !pending.keys.contains_key(&identity) {
-            let bytes = format::key_len(&self.key) + std::mem::size_of::<Self>() + 64;
-            if pending.keys.len() >= MAX_DIRTY_KEYS || pending.bytes + bytes > MAX_DIRTY_BYTES {
-                queue.overflow.store(true, Ordering::Release);
-                return;
-            }
-            pending.bytes += bytes;
-        }
-        pending.keys.insert(identity, self.clone());
-    }
-
-    pub(crate) fn consume(&self) {
-        self.pending.swap(false, Ordering::AcqRel);
     }
 }
 
@@ -566,7 +510,7 @@ impl SmallObjectStore {
 
     /// Startup/configuration only; normal flushes do not walk resident keys.
     pub(crate) fn enable_access_tracking(&self) -> io::Result<()> {
-        if self.access_dirty.enabled.swap(true, Ordering::AcqRel) {
+        if self.access_dirty.enable() {
             return Ok(());
         }
         if self.has_recency() {
@@ -594,7 +538,7 @@ impl SmallObjectStore {
 
     pub(crate) fn track_access(&self, id: &(impl SmallStoreKey + ?Sized)) -> io::Result<()> {
         format::validate_key(&id.view())?;
-        if !self.access_dirty.enabled.load(Ordering::Acquire) {
+        if !self.access_dirty.enabled() {
             return Ok(());
         }
         if self.has_recency() {
@@ -621,15 +565,7 @@ impl SmallObjectStore {
     }
 
     fn attach_access(&self, key: SmallKey, access: AccessHandle, dirty: bool) -> AccessHandle {
-        let token = Arc::new(DirtyAccess {
-            key,
-            clock: access.clock().clone(),
-            queue: Arc::downgrade(&self.access_dirty),
-            pending: AtomicBool::new(false),
-        });
-        if dirty {
-            token.touch();
-        }
+        let token = self.access_dirty.attach(key, access.clock().clone(), dirty);
         access.track_small(token)
     }
 
@@ -703,14 +639,14 @@ impl SmallObjectStore {
             let flush = shutdown.map_or(Flush::Periodic(stop.as_ref()), |(deadline, bytes)| {
                 Flush::Shutdown { deadline, bytes }
             });
-            let (mut state, full) = prepare.journal.prepare_keyed_checkpoint(|| {
-                prepare.access_dirty.overflow.swap(false, Ordering::AcqRel)
-            });
+            let (mut state, full) = prepare
+                .journal
+                .prepare_keyed_checkpoint(|| prepare.access_dirty.take_overflow());
             if full && !flush.allows_full() {
                 return Ok(None);
             }
             flush.check()?;
-            let pending = std::mem::take(&mut *prepare.access_dirty.pending.lock().unwrap());
+            let pending = prepare.access_dirty.take_pending();
             let mut bytes = Vec::new();
             if full {
                 state.generation = state
@@ -735,15 +671,16 @@ impl SmallObjectStore {
                     }
                 }
             } else {
-                for token in pending.keys.values() {
+                for token in pending.values() {
                     flush.check()?;
                     token.consume();
-                    if let Some(access) =
-                        prepare.lookup_entry(&token.key)?.and_then(|loc| loc.access)
+                    if let Some(access) = prepare
+                        .lookup_entry(token.key())?
+                        .and_then(|loc| loc.access)
                     {
                         // Deleted/re-admitted keys have a different clock.
-                        if Arc::ptr_eq(access.clock(), &token.clock) {
-                            encode(&mut bytes, &token.key, access.last_access())?;
+                        if Arc::ptr_eq(access.clock(), token.clock()) {
+                            encode(&mut bytes, token.key(), access.last_access())?;
                             if bytes.len() as u64 > flush.byte_limit() {
                                 return Err(io::ErrorKind::Interrupted.into());
                             }

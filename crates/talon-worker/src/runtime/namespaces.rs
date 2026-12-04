@@ -3844,14 +3844,12 @@ page_tti_hours = 2
         let block_dir = paged.dir_for(&block);
         let shard_dir = block_dir.parent().unwrap();
         let shard = crate::storage_address::disk_shard(&block);
-        let slot = worker
-            .index
-            .with_pages(&block, false, |slot, _| slot)
-            .unwrap();
-        let (address, _) = worker.page_lifecycle.recovery_entry(slot).unwrap();
+        let slot = worker.index.with_pages(&block, false, |slot, _| slot);
+        let (address, _) = worker.page_lifecycle.recovery_entry(slot.unwrap()).unwrap();
         assert!(matches!(address, Address::Catalog(_)));
         let (mut journal, _) = worker
-            .page_lifecycle
+            .index
+            .page_work()
             .checkpoint_journal(shard, 0, CheckpointLock::Wait)
             .unwrap();
         // Remove the baseline ages, then replay a valid, a future and a
@@ -3882,7 +3880,7 @@ page_tti_hours = 2
         assert_eq!(worker.page_gc_metrics.missing.get(), 2);
         assert_eq!(worker.page_gc_metrics.future.get(), 1);
         assert_eq!(worker.page_gc_metrics.corrupt.get(), 0);
-        assert_eq!(worker.page_lifecycle.checkpoint_backlog().1, 1);
+        assert_eq!(worker.index.page_work().checkpoint_backlog().1, 1);
     }
 
     #[tokio::test]

@@ -10,8 +10,12 @@ use super::StagedSegment;
 use super::{directory::Directory, CacheUnit};
 use super::{format, invalid};
 use crate::background::BackgroundBudget;
+pub(super) use crate::residency::packed::{
+    records::Record,
+    segments::{Event, Model, SegmentMeta},
+};
 use bytes::Bytes;
-pub(super) use model::{Event, Model, Record, SegmentMeta};
+use model::JournalMachine;
 use std::{
     collections::{BTreeMap, HashMap},
     io,
@@ -139,7 +143,7 @@ impl FullCheckpoint<'_> {
 
 pub(super) struct Journal {
     root: PathBuf,
-    handle: Handle<LiveCatalog>,
+    handle: Handle<JournalMachine>,
     catalog: LiveCatalog,
     pub(super) readers: Arc<tokio::sync::RwLock<()>>,
     access: Persistence,
@@ -328,7 +332,7 @@ impl Journal {
         let shared = LiveCatalog::for_replay();
         let handle = service.open_stream_with_maintenance(
             relative_metadata,
-            shared.clone(),
+            JournalMachine::new(shared.clone()),
             StreamOptions {
                 defer_checkpoints: true,
                 ..StreamOptions::default()

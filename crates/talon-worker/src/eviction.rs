@@ -15,346 +15,29 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use crate::small_store::directory::Directory;
-use crate::small_store::policy::SmallAccess;
+pub use crate::residency::packed::catalog::AccessHandle;
+use crate::residency::packed::catalog::{
+    directory::Directory, PolicyEntry, PolicyState, SmallAccess, SmallEvictionScan,
+};
+pub(crate) use crate::residency::unit::StaleBlockCandidate;
+use talon_core::BlockId;
+#[cfg(test)]
+use talon_core::PageIndex;
 #[cfg(test)]
 use talon_core::Version;
-use talon_core::{BlockId, PageIndex};
 
-pub(crate) mod compact;
+use crate::clock::access_millis;
+use crate::residency::compact;
 mod recovery;
 pub(crate) use recovery::RecoveredUnit;
 
-/// A single evictable cache unit.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum CacheUnit {
-    /// A whole block, evicted as one unit.
-    Whole(BlockId),
-    /// One exact byte range; block offset and size are the requested coordinates.
-    ExactRange(BlockId),
-    /// One page of a paged block.
-    Page(BlockId, PageIndex),
-}
-
-impl CacheUnit {
-    pub(crate) fn block(&self) -> &BlockId {
-        match self {
-            Self::Whole(block) | Self::ExactRange(block) | Self::Page(block, _) => block,
-        }
-    }
-}
-
-use crate::block_key::{BlockIdentity, BlockKey, ObjectRef};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum UnitKind {
-    Whole,
-    ExactRange,
-    Page(PageIndex),
-}
-
-impl UnitKind {
-    pub(crate) fn order(self) -> u64 {
-        match self {
-            Self::Whole => 0,
-            Self::ExactRange => 1,
-            Self::Page(page) => u64::from(page.0) + 2,
-        }
-    }
-
-    pub(crate) fn from_order(order: u64) -> Self {
-        match order {
-            0 => Self::Whole,
-            1 => Self::ExactRange,
-            _ => Self::Page(PageIndex((order - 2) as u32)),
-        }
-    }
-}
-
-pub(crate) trait UnitKey {
-    fn block(&self) -> &dyn BlockIdentity;
-    fn kind(&self) -> UnitKind;
-    fn shared_block(&self) -> BlockKey {
-        BlockKey::new(self.block())
-    }
-}
-impl UnitKey for CacheUnit {
-    fn block(&self) -> &dyn BlockIdentity {
-        self.block()
-    }
-    fn kind(&self) -> UnitKind {
-        match self {
-            Self::Whole(_) => UnitKind::Whole,
-            Self::ExactRange(_) => UnitKind::ExactRange,
-            Self::Page(_, page) => UnitKind::Page(*page),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SharedUnit {
-    pub block: BlockKey,
-    pub kind: UnitKind,
-}
-impl UnitKey for SharedUnit {
-    fn block(&self) -> &dyn BlockIdentity {
-        &self.block
-    }
-    fn kind(&self) -> UnitKind {
-        self.kind
-    }
-    fn shared_block(&self) -> BlockKey {
-        self.block.clone()
-    }
-}
-impl SharedUnit {
-    pub(crate) fn materialize(&self) -> CacheUnit {
-        match self.kind {
-            UnitKind::Page(page) => CacheUnit::Page(self.block.materialize(), page),
-            UnitKind::Whole => CacheUnit::Whole(self.block.materialize()),
-            UnitKind::ExactRange => CacheUnit::ExactRange(self.block.materialize()),
-        }
-    }
-}
-impl From<CacheUnit> for SharedUnit {
-    fn from(unit: CacheUnit) -> Self {
-        Self {
-            block: BlockKey::new(unit.block()),
-            kind: unit.kind(),
-        }
-    }
-}
-
-/// Stable recency token for one resident unit. Keeping this token does not pin
-/// data. After removal it cannot affect a new admission of the same identity.
-#[derive(Clone)]
-pub struct AccessHandle(Access);
-
-#[derive(Clone)]
-enum Access {
-    Page(Arc<OrdinaryReference>, Option<Arc<AtomicU64>>, u64),
-    Tracked(
-        Arc<OrdinaryReference>,
-        Arc<crate::small_store::DirtyAccess>,
-        u64,
-    ),
-    Small(
-        Arc<crate::small_store::policy::SmallAccess>,
-        Option<Arc<AtomicU64>>,
-        Option<Arc<crate::small_store::DirtyAccess>>,
-    ),
-}
-
-#[derive(Default)]
-pub(crate) struct OrdinaryReference {
-    recency: AtomicU64,
-}
-
-impl OrdinaryReference {
-    pub(crate) fn policy_generation(&self) -> u64 {
-        let old = self
-            .recency
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                Some(
-                    (old & !1)
-                        .checked_add(2)
-                        .expect("policy generation exhausted"),
-                )
-            })
-            .unwrap();
-        (old & !1) + 2
-    }
-    pub(crate) fn retire_policy(&self, generation: u64) {
-        let _ = self
-            .recency
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                (current & !1 == generation).then(|| {
-                    generation
-                        .checked_add(2)
-                        .expect("policy generation exhausted")
-                })
-            });
-    }
-    pub(crate) fn referenced(&self, generation: u64) -> bool {
-        self.recency.load(Ordering::Relaxed) == generation | 1
-    }
-    pub(crate) fn reference(&self, generation: u64) {
-        let _ = self.recency.compare_exchange(
-            generation,
-            generation | 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-    }
-    pub(crate) fn take_reference(&self, generation: u64) -> bool {
-        self.recency
-            .compare_exchange(
-                generation | 1,
-                generation,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-    }
-}
-
-/// Anchored wall time: monotonic within a process and portable across restarts.
-pub(crate) fn access_millis() -> u64 {
-    static CLOCK: OnceLock<crate::clock::AccessClock> = OnceLock::new();
-    CLOCK.get_or_init(crate::clock::AccessClock::new).now()
-}
-
-impl Default for AccessHandle {
-    fn default() -> Self {
-        Self::new(true)
-    }
-}
-
-impl AccessHandle {
-    pub(crate) fn with_state(state: Arc<OrdinaryReference>, clock: Option<Arc<AtomicU64>>) -> Self {
-        let generation = state.policy_generation();
-        Self(Access::Page(state, clock, generation))
-    }
-    #[cfg(test)]
-    fn page_state(&self) -> &Arc<OrdinaryReference> {
-        match &self.0 {
-            Access::Page(state, ..) | Access::Tracked(state, ..) => state,
-            Access::Small(..) => unreachable!("small-object token has no page state"),
-        }
-    }
-
-    pub(crate) fn small(&self) -> Option<&Arc<crate::small_store::policy::SmallAccess>> {
-        match &self.0 {
-            Access::Small(small, ..) => Some(small),
-            _ => None,
-        }
-    }
-    pub(crate) fn for_small(small: Arc<crate::small_store::policy::SmallAccess>) -> Self {
-        Self(Access::Small(small, None, None))
-    }
-    pub(crate) fn retire(&self) {
-        match &self.0 {
-            Access::Page(state, _, generation) | Access::Tracked(state, _, generation) => {
-                state.retire_policy(*generation)
-            }
-            Access::Small(small, ..) => small.retire(),
-        }
-    }
-    fn same_admission(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Access::Small(a, ..), Access::Small(b, ..)) => Arc::ptr_eq(a, b),
-            (
-                Access::Page(a, _, ga) | Access::Tracked(a, _, ga),
-                Access::Page(b, _, gb) | Access::Tracked(b, _, gb),
-            ) => ga == gb && Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-    fn referenced(&self) -> bool {
-        match &self.0 {
-            Access::Page(state, _, generation) | Access::Tracked(state, _, generation) => {
-                state.referenced(*generation)
-            }
-            Access::Small(small, ..) => small.referenced(),
-        }
-    }
-    fn take_reference(&self) -> bool {
-        match &self.0 {
-            Access::Page(state, _, generation) | Access::Tracked(state, _, generation) => {
-                state.take_reference(*generation)
-            }
-            Access::Small(small, ..) => small.take_reference(),
-        }
-    }
-    pub(crate) fn new(track_clock: bool) -> Self {
-        Self::with_state(
-            Arc::default(),
-            track_clock.then(|| Arc::new(AtomicU64::new(access_millis()))),
-        )
-    }
-    fn clock_opt(&self) -> Option<&Arc<AtomicU64>> {
-        match &self.0 {
-            Access::Page(_, clock, _) | Access::Small(_, clock, _) => clock.as_ref(),
-            Access::Tracked(_, dirty, _) => Some(dirty.clock()),
-        }
-    }
-    fn dirty(&self) -> Option<&Arc<crate::small_store::DirtyAccess>> {
-        match &self.0 {
-            Access::Tracked(_, dirty, _) => Some(dirty),
-            Access::Small(_, _, dirty) => dirty.as_ref(),
-            _ => None,
-        }
-    }
-    pub(crate) fn clock(&self) -> &Arc<AtomicU64> {
-        self.clock_opt().expect("access tracking enabled")
-    }
-    pub(crate) fn tracks_clock(&self) -> bool {
-        self.clock_opt().is_some()
-    }
-    pub(crate) fn enable_clock(mut self) -> Self {
-        match &mut self.0 {
-            Access::Page(_, clock, _) | Access::Small(_, clock, _) => {
-                clock.get_or_insert_with(|| Arc::new(AtomicU64::new(access_millis())));
-            }
-            Access::Tracked(..) => {}
-        }
-        self
-    }
-    pub(crate) fn track_small(self, dirty: Arc<crate::small_store::DirtyAccess>) -> Self {
-        Self(match self.0 {
-            Access::Page(state, _, generation) | Access::Tracked(state, _, generation) => {
-                Access::Tracked(state, dirty, generation)
-            }
-            Access::Small(small, clock, _) => Access::Small(small, clock, Some(dirty)),
-        })
-    }
-    pub(crate) fn sample_small(&self) -> u64 {
-        if let Some(dirty) = self.dirty() {
-            dirty.consume();
-        }
-        self.last_access()
-    }
-    pub(crate) fn last_access(&self) -> u64 {
-        self.clock_opt()
-            .map_or(0, |clock| clock.load(Ordering::Relaxed))
-    }
-    pub(crate) fn restore(&self, last_access: u64) {
-        let now = access_millis();
-        self.clock().store(
-            if last_access == 0 {
-                now
-            } else {
-                last_access.min(now)
-            },
-            Ordering::Relaxed,
-        );
-    }
-    /// Separate second-chance bit, with the same block-wide idle clock.
-    pub(crate) fn sibling(&self) -> Self {
-        Self::with_state(
-            Arc::default(),
-            Some(
-                self.clock_opt()
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(AtomicU64::new(access_millis()))),
-            ),
-        )
-    }
-    pub fn touch(&self) {
-        touch_clock(self.clock_opt());
-        if let Some(dirty) = self.dirty() {
-            dirty.touch();
-        }
-        match &self.0 {
-            Access::Page(state, _, generation) | Access::Tracked(state, _, generation) => {
-                state.reference(*generation)
-            }
-            Access::Small(small, ..) => small.touch(),
-        }
-    }
-}
+#[cfg(test)]
+use crate::block_key::BlockKey;
+use crate::block_key::{BlockIdentity, ObjectRef};
+pub use crate::residency::unit::CacheUnit;
+use crate::residency::unit::{LegacyBlockActivity, SharedUnit, UnitKey, UnitKind};
 
 /// A policy snapshot invalidated by a later touch, selection, or admission.
 #[derive(Clone, Debug)]
@@ -363,102 +46,6 @@ pub(crate) struct EvictionCandidate {
     pub(crate) revision: u64,
     pub(crate) small: Option<Arc<SmallAccess>>,
     pub(crate) compact: Option<Arc<compact::Selection>>,
-}
-
-pub(crate) struct SmallEvictionScan<'a> {
-    pub bytes: &'a mut u64,
-    pub excluded: &'a HashSet<CacheUnit>,
-    pub selected: &'a mut HashSet<CacheUnit>,
-    pub scans: &'a mut usize,
-    pub limit: usize,
-    pub second_pass: bool,
-}
-
-/// One complete resident block, independent of its whole/paged representation.
-#[derive(Clone, Debug)]
-pub(crate) struct StaleBlockCandidate {
-    pub block: BlockId,
-    pub units: usize,
-    pub revision: u64,
-    last_access: u64,
-}
-
-impl StaleBlockCandidate {
-    pub(crate) fn is_idle(&self, now: u64, age: u64) -> bool {
-        age > 0 && now.saturating_sub(self.last_access) > age
-    }
-
-    pub(crate) fn matches(&self, activity: &BlockActivity) -> bool {
-        activity.pins == 0
-            && activity.revision == self.revision
-            && activity.last_access == self.last_access
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LegacyBlockActivity {
-    pins: usize,
-    revision: u64,
-    pub(crate) access: Option<Arc<AtomicU64>>,
-}
-
-pub(crate) struct BlockActivity {
-    pub units: usize,
-    pub(crate) pins: usize,
-    pub(crate) revision: u64,
-    pub(crate) last_access: u64,
-}
-
-impl BlockActivity {
-    fn candidate(&self, block: BlockId) -> StaleBlockCandidate {
-        StaleBlockCandidate {
-            block,
-            units: self.units,
-            revision: self.revision,
-            last_access: self.last_access,
-        }
-    }
-}
-
-impl LegacyBlockActivity {
-    pub(crate) fn snapshot(&self, units: usize) -> Option<BlockActivity> {
-        Some(BlockActivity {
-            units,
-            pins: self.pins,
-            revision: self.revision,
-            last_access: self.access.as_ref()?.load(Ordering::Relaxed),
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PolicyState {
-    pub(crate) independent: bool,
-    pub(crate) bytes: u64,
-    pub(crate) revision: u64,
-    pub(crate) pins: u32,
-}
-
-#[derive(Clone)]
-pub(crate) struct PolicyEntry {
-    pub state: PolicyState,
-    pub access: AccessHandle,
-}
-
-fn touch_clock(clock: Option<&Arc<AtomicU64>>) {
-    if let Some(clock) = clock {
-        let now = access_millis();
-        if clock.load(Ordering::Relaxed) < now {
-            clock.fetch_max(now, Ordering::Relaxed);
-        }
-    }
-}
-
-impl std::ops::Deref for PolicyEntry {
-    type Target = PolicyState;
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
 }
 
 /// Byte-accounted second-chance eviction with strict pinning. Reads use stable
@@ -725,14 +312,14 @@ impl Lru {
         &self,
         unit: SharedUnit,
         bytes: u64,
-        directory: &RwLock<crate::small_store::directory::Directory>,
-        location: crate::small_store::Location,
+        directory: &RwLock<crate::residency::packed::catalog::directory::Directory>,
+        location: crate::residency::packed::catalog::Location,
     ) {
         let mut g = self.inner.lock().unwrap();
         if directory.write().unwrap().publish_compact(&location) {
             return;
         }
-        let key = crate::small_store::key::SmallKey(unit.clone());
+        let key = crate::residency::packed::key::SmallKey(unit.clone());
         directory.write().unwrap().stage(key.clone(), location);
         let access = Self::insert_locked(&mut g, unit.clone(), bytes, true);
         #[cfg(test)]
@@ -747,10 +334,10 @@ impl Lru {
         &self,
         unit: SharedUnit,
         bytes: u64,
-        directory: &RwLock<crate::small_store::directory::Directory>,
+        directory: &RwLock<crate::residency::packed::catalog::directory::Directory>,
     ) {
         let mut g = self.inner.lock().unwrap();
-        let key = crate::small_store::key::SmallRef::from_unit(&unit);
+        let key = crate::residency::packed::key::SmallRef::from_unit(&unit);
         let mut directory = directory.write().unwrap();
         if (!g.track_blocks || directory.has_recency())
             && directory

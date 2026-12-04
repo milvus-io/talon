@@ -1,13 +1,13 @@
-use super::super::gc::{
-    OwnershipLimit, OwnershipRetries, PublishedCursor, SmallGcCandidate, SmallStaleCursor,
-};
-#[cfg(test)]
-use super::super::lookup::VISIBLE;
-use super::super::policy::SmallAccess;
-use super::super::{read_for_unlink, CacheUnit, IdleRecencyCursor};
-use super::{Address, LiveCatalog};
+use super::super::recency::IdleRecencyCursor;
+use super::gc::{OwnershipLimit, OwnershipRetries, PublishedCursor, SmallStaleCursor};
+use super::SmallAccess;
+use super::{Address, LiveCatalog, SmallGcCandidate};
 use crate::block_key::ObjectRef;
-use crate::small_store::key::SmallIdentity;
+use crate::lock::read_for_unlink;
+#[cfg(test)]
+use crate::lookup::VISIBLE;
+use crate::residency::packed::key::SmallIdentity;
+use crate::residency::unit::CacheUnit;
 use std::io;
 use std::sync::{
     atomic::Ordering::{Acquire, Relaxed},
@@ -17,10 +17,7 @@ use talon_core::BlockId;
 
 impl LiveCatalog {
     #[cfg(test)]
-    pub(in crate::small_store) fn under_catalog_writer<T: Send>(
-        &self,
-        work: impl FnOnce() -> T + Send,
-    ) -> T {
+    pub(crate) fn under_catalog_writer<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::channel();
             let result = self.with_catalog_writer(|| {
@@ -32,11 +29,7 @@ impl LiveCatalog {
     }
 
     #[cfg(test)]
-    pub(in crate::small_store) fn packed_access_time(
-        &self,
-        key: &dyn SmallIdentity,
-        set: Option<u64>,
-    ) -> u64 {
+    pub(crate) fn packed_access_time(&self, key: &dyn SmallIdentity, set: Option<u64>) -> u64 {
         let catalog = self.catalog.write().unwrap();
         let slot = catalog.find(key, VISIBLE).unwrap();
         let (recency, value) = catalog.recency_at(slot).unwrap();
@@ -47,34 +40,34 @@ impl LiveCatalog {
     }
 
     #[cfg(test)]
-    pub(in crate::small_store) fn ownership_retry_count(&self) -> usize {
+    pub(crate) fn ownership_retry_count(&self) -> usize {
         let catalog = self.catalog.read().unwrap();
         catalog.ownership.as_ref().unwrap().retry_count()
     }
 
     #[cfg(test)]
-    pub(in crate::small_store) fn catalog_revision(&self) -> u64 {
+    pub(crate) fn catalog_revision(&self) -> u64 {
         self.catalog.read().unwrap().revision.load(Relaxed)
     }
 
     #[cfg(test)]
-    pub(in crate::small_store) fn live_ticket_count(&self) -> usize {
+    pub(crate) fn live_ticket_count(&self) -> usize {
         self.catalog.read().unwrap().tickets.len()
     }
 
     #[cfg(test)]
-    pub(in crate::small_store) fn assert_no_resident_policy_allocations(&self) {
+    pub(crate) fn assert_no_resident_policy_allocations(&self) {
         let catalog = self.catalog.read().unwrap();
         assert_eq!(catalog.policy.capacity(), 0);
         assert_eq!(catalog.access.capacity(), 0);
         assert_eq!(catalog.tickets.capacity(), 0);
     }
 
-    pub(in crate::small_store) fn init_ownership(&self) {
+    pub(crate) fn init_ownership(&self) {
         self.catalog.write().unwrap().init_ownership();
     }
 
-    pub(in crate::small_store) fn ownership_limit(&self, event: bool) -> Option<OwnershipLimit> {
+    pub(crate) fn ownership_limit(&self, event: bool) -> Option<OwnershipLimit> {
         let shared = &self.state;
         let epoch = shared.ownership.capture(event)?;
         Some(OwnershipLimit {
@@ -85,18 +78,18 @@ impl LiveCatalog {
 
     // The collector takes ownership of old maps after leaving the membership
     // lock. Return them so their destruction also happens outside the catalog.
-    pub(in crate::small_store) fn take_superseded_retries(
+    pub(crate) fn take_superseded_retries(
         &self,
         limit: OwnershipLimit,
     ) -> Option<OwnershipRetries> {
         self.catalog.write().unwrap().take_superseded_retries(limit)
     }
 
-    pub(in crate::small_store) fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
+    pub(crate) fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
         self.catalog.read().unwrap().has_ownership_retries(limit)
     }
 
-    pub(in crate::small_store) fn ownership_retry_candidates(
+    pub(crate) fn ownership_retry_candidates(
         &self,
         cursor: &mut u64,
         limit: OwnershipLimit,
@@ -108,7 +101,7 @@ impl LiveCatalog {
             .ownership_retry_candidates(cursor, limit, budget)
     }
 
-    pub(in crate::small_store) fn ownership_candidates(
+    pub(crate) fn ownership_candidates(
         &self,
         cursor: &mut PublishedCursor,
         first_epoch: u64,
@@ -122,7 +115,7 @@ impl LiveCatalog {
             .ownership_candidates(cursor, first_epoch, limit, budget, owns)
     }
 
-    pub(in crate::small_store) fn stale_candidates(
+    pub(crate) fn stale_candidates(
         &self,
         cursor: &mut SmallStaleCursor,
         now: u64,
@@ -163,7 +156,7 @@ impl LiveCatalog {
 type RestoreRows<'a> = dyn FnMut(u64, &mut dyn Iterator<Item = (u32, u64)>) + 'a;
 
 impl LiveCatalog {
-    pub(in crate::small_store) fn restore_recency<T>(
+    pub(crate) fn restore_recency<T>(
         &self,
         replay: impl FnOnce(&mut RestoreRows<'_>) -> io::Result<T>,
     ) -> io::Result<(T, usize, bool)> {
@@ -189,7 +182,7 @@ impl LiveCatalog {
         }
     }
 
-    pub(in crate::small_store) fn recency_ceiling(&self) -> Address {
+    pub(crate) fn recency_ceiling(&self) -> Address {
         self.catalog
             .read()
             .unwrap()
@@ -197,7 +190,7 @@ impl LiveCatalog {
             .unwrap_or_default()
     }
 
-    pub(in crate::small_store) fn sample_recency(
+    pub(crate) fn sample_recency(
         &self,
         cursor: &mut Address,
         ceiling: Address,
@@ -211,7 +204,7 @@ impl LiveCatalog {
             .sample_recency(cursor, ceiling, rows, full, emit)
     }
 
-    pub(in crate::small_store) fn visit_relocation_ages(
+    pub(crate) fn visit_relocation_ages(
         &self,
         source: u64,
         rows: &[(u64, u64)],
@@ -223,21 +216,21 @@ impl LiveCatalog {
             .visit_relocation_ages(source, rows, emit);
     }
 
-    pub(in crate::small_store) fn init_recency(&self) {
+    pub(crate) fn init_recency(&self) {
         let mut catalog = self.catalog.write().unwrap();
         catalog.init_recency();
     }
 
-    pub(in crate::small_store) fn has_recency(&self) -> bool {
+    pub(crate) fn has_recency(&self) -> bool {
         self.catalog.read().unwrap().has_recency()
     }
 
-    pub(in crate::small_store) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
+    pub(crate) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
         let catalog = read_for_unlink(&self.catalog, nonblocking)?;
         Some(catalog.has_recency())
     }
 
-    pub(in crate::small_store) fn idle_recency_candidates(
+    pub(crate) fn idle_recency_candidates(
         &self,
         cursor: &mut IdleRecencyCursor,
         now: u64,

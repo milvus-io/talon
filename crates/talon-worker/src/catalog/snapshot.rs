@@ -3,10 +3,10 @@
 use super::{
     codec::{put_text, Input},
     model::{invalid, Intent, State},
-    rows::Slab,
     DiskId, StoreKind,
 };
 use crate::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
+use crate::index::Slab;
 use bytes::{BufMut, Bytes};
 use std::collections::{hash_map::Entry, HashMap};
 use std::io;

@@ -2,6 +2,7 @@ use super::checkpoint::CHECKPOINT_BATCH;
 use super::*;
 use crate::page_access_shard::MAX_BYTES;
 use crate::{clock::AccessClock, storage_address::disk_shard};
+use std::collections::BTreeSet;
 use std::sync::Barrier;
 use talon_core::{Backend, ObjectId, Version};
 
@@ -132,10 +133,7 @@ fn fill_clears_an_aborted_claim_without_regressing_access_age() {
             assert!(block
                 .index
                 .page_work()
-                .pending
-                .lock()
-                .unwrap()
-                .get(&slot)
+                .next_pending(slot..slot + 1)
                 .is_none());
         })
         .unwrap();
@@ -221,7 +219,7 @@ fn same_millisecond_success_invalidates_a_candidate_without_dirtying_ages() {
         .unwrap()
         .record_access_and_release(Some(10));
     assert!(!block.claim(&stale, 100, None));
-    assert_eq!(life.dirty_summary(), (0, None));
+    assert_eq!(life.checkpoint_work().dirty_summary(), (0, None));
     let current = block.candidate(page).unwrap();
     assert!(!block.claim(&stale, 100, None));
     drop(block.acquire(page).unwrap());
@@ -249,7 +247,8 @@ fn checkpoint_recovers_access_completed_after_slot_selection() {
         let slot = if full {
             CheckpointInventory::gather(&life, shard, 1).take_shard(shard)[0] as usize
         } else {
-            life.checkpoint_dirty_slots(shard, &mut 0, ceiling, CheckpointLock::Wait)
+            life.checkpoint_work()
+                .checkpoint_dirty_slots(shard, &mut 0, ceiling, CheckpointLock::Wait)
                 .unwrap()[0]
         };
 
@@ -329,11 +328,13 @@ async fn full_checkpoint_replays_after_a_block_moves_into_a_later_slot() {
     let (journal, _) = page_access_shard::flush(dir.path(), 16, state, true, bytes, None)
         .await
         .unwrap();
-    life.set_checkpoint_journal(shard, journal);
+    life.checkpoint_work()
+        .set_checkpoint_journal(shard, journal);
     for sample in samples {
         sample.commit();
     }
-    life.checkpoint_finished(shard, membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, membership);
     let recovered = replay();
     assert!(!recovered.corrupt);
     assert_eq!(recovered.records.len(), 2);
@@ -423,6 +424,7 @@ fn catalog_delta_sampling_allows_independent_reads_between_batches() {
     }
     let (ceiling, membership, _) = life.checkpoint_start(shard);
     let slot = life
+        .checkpoint_work()
         .checkpoint_dirty_slots(shard, &mut 0, ceiling, CheckpointLock::Wait)
         .unwrap()[0];
     let sample = |full| {
@@ -496,6 +498,7 @@ fn checkpoint_never_combines_pages_from_reused_slot_incarnations() {
     }
     let (ceiling, membership, _) = life.checkpoint_start(shard);
     let slot = life
+        .checkpoint_work()
         .checkpoint_dirty_slots(shard, &mut 0, ceiling, CheckpointLock::Wait)
         .unwrap()[0];
     let sampled = life
@@ -579,9 +582,11 @@ async fn checkpoint_never_combines_catalog_disk_ids_in_a_reused_slot() {
     let (journal, _) = page_access_shard::flush(&dir, PAGE_SIZE, journal, true, bytes, None)
         .await
         .unwrap();
-    life.set_checkpoint_journal(shard, journal);
+    life.checkpoint_work()
+        .set_checkpoint_journal(shard, journal);
     base.commit();
-    life.checkpoint_finished(shard, membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, membership);
     block
         .acquire(PageIndex(0))
         .unwrap()
@@ -627,14 +632,17 @@ async fn checkpoint_never_combines_catalog_disk_ids_in_a_reused_slot() {
     .unwrap();
     // The old cut cannot consume either the removal or the replacement.
     assert!(life
+        .checkpoint_work()
         .checkpoint_journal(shard, membership, CheckpointLock::Wait)
         .unwrap()
         .1
         .is_empty());
-    life.checkpoint_finished(shard, membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, membership);
     let (_, membership, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
     let (journal, removed) = life
+        .checkpoint_work()
         .checkpoint_journal(shard, membership, CheckpointLock::Wait)
         .unwrap();
     assert_eq!(removed, [Address::Catalog(old_disk)]);
@@ -657,9 +665,11 @@ async fn checkpoint_never_combines_catalog_disk_ids_in_a_reused_slot() {
     let (journal, _) = page_access_shard::flush(&dir, PAGE_SIZE, journal, false, bytes, None)
         .await
         .unwrap();
-    life.set_checkpoint_journal(shard, journal);
+    life.checkpoint_work()
+        .set_checkpoint_journal(shard, journal);
     replacement.commit();
-    life.checkpoint_finished(shard, membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, membership);
     let replay = page_access_shard::load(&dir, shard, PAGE_SIZE, 30).unwrap();
     assert!(!replay.corrupt);
     assert_eq!(replay.records.len(), 1);
@@ -667,7 +677,7 @@ async fn checkpoint_never_combines_catalog_disk_ids_in_a_reused_slot() {
         replay.records[&Address::Catalog(new_disk)].records,
         [(last.0, 30)].into()
     );
-    assert_eq!(life.checkpoint_backlog(), (0, 0));
+    assert_eq!(life.checkpoint_work().checkpoint_backlog(), (0, 0));
 }
 
 #[test]
@@ -732,7 +742,7 @@ fn failed_snapshot_retries_sampled_ages_without_regressing_a_new_touch() {
         .unwrap()
         .record_access_and_release(Some(30));
     drop(failed);
-    assert_eq!(life.dirty_summary(), (1, Some(20)));
+    assert_eq!(life.checkpoint_work().dirty_summary(), (1, Some(20)));
     let retry = sample(&life, &id, generation, false);
     assert!(retry.replace);
     assert_eq!(retry.records, vec![(0, 30)]);
@@ -745,7 +755,7 @@ fn failed_snapshot_retries_sampled_ages_without_regressing_a_new_touch() {
         .acquire(PageIndex(0))
         .unwrap()
         .record_access_and_release(Some(30));
-    assert_eq!(life.dirty_summary(), (0, None));
+    assert_eq!(life.checkpoint_work().dirty_summary(), (0, None));
 
     block
         .acquire(PageIndex(0))
@@ -771,7 +781,7 @@ fn failed_snapshot_retries_sampled_ages_without_regressing_a_new_touch() {
             &mut remaining_bytes
         )
         .is_err());
-    assert_eq!(life.dirty_summary(), (1, Some(40)));
+    assert_eq!(life.checkpoint_work().dirty_summary(), (1, Some(40)));
     let retry = sample(&life, &id, generation, false);
     assert!(retry.replace);
     assert_eq!(retry.records, vec![(0, 40), (last, 41)]);
@@ -788,7 +798,7 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
     block.register_fixture(page, Some(10), 10, true);
     let (_, old_membership, _) = life.checkpoint_start(shard);
     sample(&life, &id, old_membership, true).commit();
-    life.set_checkpoint_journal(
+    life.checkpoint_work().set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
             generation: 1,
@@ -801,11 +811,13 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
     let concurrent = sample(&life, &id, old_membership, false);
     assert_eq!(concurrent.records, vec![(0, 30)]);
     concurrent.commit();
-    life.checkpoint_finished(shard, old_membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, old_membership);
     let (_, membership, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
     assert_eq!(
-        life.checkpoint_journal(shard, membership, CheckpointLock::Wait)
+        life.checkpoint_work()
+            .checkpoint_journal(shard, membership, CheckpointLock::Wait)
             .unwrap()
             .1,
         vec![Address::standalone(&id)]
@@ -814,7 +826,8 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
     assert!(latest.replace);
     assert_eq!(latest.records, vec![(0, 30)]);
     latest.commit();
-    life.checkpoint_finished(shard, membership);
+    life.checkpoint_work()
+        .checkpoint_finished(shard, membership);
     assert!(!life.checkpoint_start(shard).2);
 }
 
@@ -828,7 +841,7 @@ fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
     block.register_fixture(page, Some(10), 10, true);
     let (_, membership, _) = life.checkpoint_start(shard);
     sample(&life, &id, membership, true).commit();
-    life.set_checkpoint_journal(
+    life.checkpoint_work().set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
             generation: 1,
@@ -845,7 +858,8 @@ fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
     let (_, next, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
     assert_eq!(
-        life.checkpoint_journal(shard, next, CheckpointLock::Wait)
+        life.checkpoint_work()
+            .checkpoint_journal(shard, next, CheckpointLock::Wait)
             .unwrap()
             .1,
         vec![Address::standalone(&id)]
@@ -863,7 +877,7 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
     let (_, old, _) = life.checkpoint_start(shard);
     let in_flight = sample(&life, &id, old, true);
     life.index.remove(&id);
-    life.set_checkpoint_journal(
+    life.checkpoint_work().set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
             generation: 1,
@@ -872,11 +886,12 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
         },
     );
     in_flight.commit();
-    life.checkpoint_finished(shard, old);
+    life.checkpoint_work().checkpoint_finished(shard, old);
     let (_, next, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
     assert!(
-        life.checkpoint_journal(shard, next, CheckpointLock::Wait)
+        life.checkpoint_work()
+            .checkpoint_journal(shard, next, CheckpointLock::Wait)
             .unwrap()
             .0
             .full
@@ -887,28 +902,21 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
     }
     let (_, flushed, _) = life.checkpoint_start(shard);
     assert!(
-        life.checkpoint_journal(shard, flushed, CheckpointLock::Wait)
+        life.checkpoint_work()
+            .checkpoint_journal(shard, flushed, CheckpointLock::Wait)
             .unwrap()
             .0
             .full
     );
-    assert!(
-        life.index
-            .page_work()
-            .shard(shard)
-            .lock()
-            .unwrap()
-            .removed
-            .len()
-            <= 8192
-    );
-    life.checkpoint_finished(shard, flushed);
+    assert!(life.index.page_work().removal_count(shard) <= 8192);
+    life.checkpoint_work().checkpoint_finished(shard, flushed);
     block.register_fixture(page, None, 1, false);
     life.index.remove(&id);
-    life.checkpoint_finished(shard, flushed);
+    life.checkpoint_work().checkpoint_finished(shard, flushed);
     let (_, latest, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
     let (journal, removed) = life
+        .checkpoint_work()
         .checkpoint_journal(shard, latest, CheckpointLock::Wait)
         .unwrap();
     assert!(!journal.full);
@@ -923,7 +931,7 @@ fn untracked_pages_scan_only_retries_and_pending_cleanup() {
     for page in (0..10_000).map(PageIndex) {
         block.register_fixture(page, Some(10), 10, false);
     }
-    assert!(block.hold_rows().read().unwrap().ages.is_empty());
+    assert!(!block.hold_rows().read().unwrap().has_age_slots());
     let (_, clean) = life.scan(&mut ScanCursor::default(), 10, 100, None, 10);
     assert!(clean.completed);
     assert_eq!(clean.checked, 0);
@@ -949,7 +957,7 @@ fn untracked_pages_scan_only_retries_and_pending_cleanup() {
     life.index.remove(&id);
     let (_, clean) = life.scan(&mut ScanCursor::default(), 10, 100, None, 10);
     assert!(clean.empty.is_empty());
-    assert_eq!(life.dirty_summary(), (0, None));
+    assert_eq!(life.checkpoint_work().dirty_summary(), (0, None));
 }
 
 #[test]

@@ -287,65 +287,13 @@ impl PagedMutation {
         self.index.with_pages(&self.id, false, |slot, _| {
             self.index
                 .page_work()
-                .shard(disk_shard_key(&self.id))
-                .lock()
-                .unwrap()
-                .get(slot)
+                .slot_dirty(disk_shard_key(&self.id), slot)
         })?
     }
 
     #[cfg(test)]
     pub fn hold_rows(&self) -> PageTable {
         self.index.legacy_pages(&self.id).unwrap()
-    }
-}
-
-impl BlockPageClaim {
-    fn new(work: Arc<PageWork>) -> Self {
-        Self {
-            work,
-            operation: None,
-            len: 0,
-        }
-    }
-
-    fn acquire(&mut self, slot: usize, len: usize, nonblocking: bool) -> Option<()> {
-        let operations = self.work.operations(slot);
-        let mut active = if nonblocking {
-            crate::lock::uncontended(operations.try_lock())?
-        } else {
-            operations.lock().unwrap()
-        };
-        if active.blocks_claim(slot) {
-            return None;
-        }
-        let identity = self.work.next_identity();
-        active.insert((slot, BLOCK_CLAIM), identity);
-        self.operation = Some((slot, identity));
-        self.len = len;
-        Some(())
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-}
-impl Drop for BlockPageClaim {
-    fn drop(&mut self) {
-        if let Some((slot, identity)) = self.operation {
-            let mut active = self.work.operations(slot).lock().unwrap();
-            #[cfg(test)]
-            {
-                let barrier = self.work.block_claim_drop_barrier.lock().unwrap().take();
-                if let Some((dropping, resume)) = barrier {
-                    let _ = dropping.send(());
-                    let _ = resume.recv();
-                }
-            }
-            if active.get((slot, BLOCK_CLAIM)) == Some(identity) {
-                active.remove((slot, BLOCK_CLAIM));
-            }
-        }
     }
 }
 

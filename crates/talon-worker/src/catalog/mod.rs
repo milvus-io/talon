@@ -7,18 +7,16 @@ mod codec;
 mod model;
 pub(crate) mod paged_paths;
 mod reconcile;
-mod rows;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use crate::index::take_page_rows_visited;
+pub(crate) use crate::index::Operation;
 pub(crate) use crate::storage_address::{DiskId, StoreKind};
 use crate::{index::StoredBlock, page_access_store::CacheRootLock};
-pub(crate) use model::Operation;
 use model::{valid_store, LiveModel, Record, State};
-#[cfg(test)]
-pub(crate) use rows::take_page_rows_visited;
-pub(crate) use rows::{BlockRow, BlockRows, Geometry};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

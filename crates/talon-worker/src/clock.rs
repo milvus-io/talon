@@ -50,3 +50,9 @@ impl AccessClock {
             .store(now, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// Anchored wall time: monotonic within a process and portable across restarts.
+pub(crate) fn access_millis() -> u64 {
+    static CLOCK: std::sync::OnceLock<AccessClock> = std::sync::OnceLock::new();
+    CLOCK.get_or_init(AccessClock::new).now()
+}

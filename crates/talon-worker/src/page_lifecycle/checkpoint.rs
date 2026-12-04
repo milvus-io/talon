@@ -121,6 +121,10 @@ impl Drop for PageSnapshot {
 }
 
 impl PageLifecycle {
+    pub(crate) fn checkpoint_work(&self) -> &crate::index::pages::PageWork {
+        self.index.page_work()
+    }
+
     pub fn checkpoint_gate(&self, shard: usize) -> Arc<tokio::sync::Mutex<()>> {
         self.checkpoints[shard].clone()
     }
@@ -152,22 +156,9 @@ impl PageLifecycle {
         lock: CheckpointLock,
     ) -> Result<(usize, u64, bool), CheckpointContended> {
         self.index.checkpoint_slot_ceiling(lock, |ceiling| {
-            let work = self.checkpoint_state(shard, lock)?;
-            Ok((
-                ceiling,
-                work.membership,
-                work.membership != work.checkpointed_membership || !work.dirty.is_empty(),
-            ))
+            let (membership, pending) = self.index.page_work().checkpoint_status(shard, lock)?;
+            Ok((ceiling, membership, pending))
         })?
-    }
-
-    fn checkpoint_state(
-        &self,
-        shard: usize,
-        lock: CheckpointLock,
-    ) -> Result<std::sync::MutexGuard<'_, CheckpointShard>, CheckpointContended> {
-        let state = self.index.page_work().shard(shard);
-        lock.lock(|| state.lock(), || state.try_lock())
     }
 
     /// Startup groups compact slab indices once, so restoring many shards does
@@ -211,27 +202,6 @@ impl PageLifecycle {
             .unwrap_or_default()
     }
 
-    /// Delta checkpoints jump directly between dirty group bits.
-    pub fn checkpoint_dirty_slots(
-        &self,
-        shard: usize,
-        cursor: &mut usize,
-        ceiling: usize,
-        lock: CheckpointLock,
-    ) -> Result<Vec<usize>, CheckpointContended> {
-        let work = self.checkpoint_state(shard, lock)?;
-        let mut slots = Vec::new();
-        while slots.len() < 64 {
-            let Some(slot) = work.next_dirty(*cursor, ceiling) else {
-                *cursor = ceiling;
-                break;
-            };
-            slots.push(slot);
-            *cursor = slot + 1;
-        }
-        Ok(slots)
-    }
-
     pub fn checkpoint_snapshot(
         &self,
         shard: usize,
@@ -267,20 +237,18 @@ impl PageLifecycle {
                 if disk_shard_key(key) != shard {
                     return Ok(None);
                 }
-                let mut work = self.checkpoint_state(shard, lock)?;
-                let dirty = work.get(slot);
-                if !full && dirty.is_none() {
+                let Some(crate::index::pages::CheckpointSample {
+                    revision,
+                    consume,
+                    oldest,
+                    replace,
+                }) = self
+                    .index
+                    .page_work()
+                    .begin_checkpoint_sample(shard, slot, full, membership, lock)?
+                else {
                     return Ok(None);
-                }
-                // A later tombstone must still be followed by the replacement
-                // of any reincarnated block. The final shutdown pass also reads
-                // without clearing so contention or an oversized delta can skip
-                // the shard without needing any lock to roll back.
-                let revision = work.membership;
-                let consume = matches!(lock, CheckpointLock::Wait) && revision == membership;
-                let touched = if consume { work.take(slot) } else { None };
-                drop(work);
-                let replace = full || dirty.is_some_and(|(_, replace)| replace);
+                };
                 let incarnation = PageIncarnation::of(&rows);
                 let next_page = batch.read(&rows, 0, replace, consume);
                 let sample = PageSnapshot {
@@ -288,7 +256,7 @@ impl PageLifecycle {
                     resident: rows.len() != 0,
                     replace,
                     records: Vec::new(),
-                    rollback: touched.map(|(oldest, _)| CheckpointRetry {
+                    rollback: oldest.map(|oldest| CheckpointRetry {
                         index: self.index.clone(),
                         slot,
                         oldest,
@@ -327,11 +295,8 @@ impl PageLifecycle {
                 // For catalog rows without a DiskId, a same-key reuse cannot
                 // be distinguished from other removals. Retry the whole cut.
                 if matches!(incarnation, PageIncarnation::Catalog(None)) {
-                    let work = self.checkpoint_state(shard, lock)?;
-                    anyhow::ensure!(
-                        work.membership == revision,
-                        "catalog access incarnation changed"
-                    );
+                    let (membership, _) = self.index.page_work().checkpoint_status(shard, lock)?;
+                    anyhow::ensure!(membership == revision, "catalog access incarnation changed");
                 }
                 Ok::<_, anyhow::Error>(Some(batch.read(&rows, page, sample.replace, consume)))
             })?;
@@ -342,97 +307,5 @@ impl PageLifecycle {
         }
         *remaining_bytes = available;
         Ok(Some(sample))
-    }
-
-    pub fn checkpoint_journal(
-        &self,
-        shard: usize,
-        membership: u64,
-        lock: CheckpointLock,
-    ) -> Result<(JournalState, Vec<Address>), CheckpointContended> {
-        let work = self.checkpoint_state(shard, lock)?;
-        let mut journal = work.journal;
-        journal.full |= work.removal_overflow != 0;
-        let removed = if journal.compact() {
-            Vec::new()
-        } else {
-            work.removed
-                .range(..=membership)
-                .map(|(_, address)| *address)
-                .collect()
-        };
-        Ok((journal, removed))
-    }
-
-    pub fn set_checkpoint_journal(&self, shard: usize, journal: JournalState) {
-        self.index.page_work().shard(shard).lock().unwrap().journal = journal;
-    }
-
-    pub fn require_checkpoint_rebuild(&self, shard: usize) {
-        self.index
-            .page_work()
-            .shard(shard)
-            .lock()
-            .unwrap()
-            .journal
-            .full = true;
-    }
-
-    pub fn checkpoint_finished(&self, shard: usize, membership: u64) {
-        let mut work = self.index.page_work().shard(shard).lock().unwrap();
-        work.checkpointed_membership = membership;
-        // Taking the last dirty group can leave an empty B-tree root. Release
-        // its allocation once the checkpoint owns no dirty work to retry.
-        if work.dirty.is_empty() {
-            work.dirty.clear();
-        }
-        work.removed.retain(|&revision, _| revision > membership);
-        if work.removal_overflow <= membership {
-            work.removal_overflow = 0;
-        }
-    }
-
-    pub fn checkpoint_recovered(&self, shard: usize) {
-        self.index
-            .page_work()
-            .shard(shard)
-            .lock()
-            .unwrap()
-            .membership += 1;
-    }
-
-    pub fn checkpoint_backlog(&self) -> (usize, usize) {
-        let mut removals = 0;
-        let mut rebuilds = 0;
-        if let Some(shards) = self.index.page_work().shards.get() {
-            for shard in shards.iter() {
-                let work = shard.lock().unwrap();
-                removals += work.removed.len();
-                let pending =
-                    work.membership != work.checkpointed_membership || !work.dirty.is_empty();
-                rebuilds +=
-                    usize::from(pending && (work.journal.compact() || work.removal_overflow != 0));
-            }
-        }
-        (removals, rebuilds)
-    }
-
-    pub fn dirty_summary(&self) -> (usize, Option<u64>) {
-        let mut count = 0;
-        let mut oldest: Option<u64> = None;
-        for shard in self
-            .index
-            .page_work()
-            .shards
-            .get()
-            .into_iter()
-            .flat_map(|shards| shards.iter())
-        {
-            for dirty in shard.lock().unwrap().dirty.values() {
-                count += dirty.slots.count_ones() as usize;
-                oldest = Some(oldest.map_or(dirty.oldest, |old| old.min(dirty.oldest)));
-            }
-        }
-        (count, oldest)
     }
 }

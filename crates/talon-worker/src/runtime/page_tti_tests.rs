@@ -850,7 +850,7 @@ fn page_tti_metadata_scale() {
             }
             let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(checked, count);
-            println!("{{\"pages\":{count},\"scenario\":\"{scenario}\",\"build_ms\":{build_ms:.3},\"metadata_ops_s\":{metadata_ops:.0},\"metadata_p99_ns\":{},\"scan_ms\":{scan_ms:.3},\"expired_candidates\":{expired},\"entry_bytes\":{}}}", samples[9900], std::mem::size_of::<crate::page_lifecycle::PageEntry>());
+            println!("{{\"pages\":{count},\"scenario\":\"{scenario}\",\"build_ms\":{build_ms:.3},\"metadata_ops_s\":{metadata_ops:.0},\"metadata_p99_ns\":{},\"scan_ms\":{scan_ms:.3},\"expired_candidates\":{expired},\"entry_bytes\":{}}}", samples[9900], std::mem::size_of::<crate::index::pages::PageEntry>());
         }
         let started = Instant::now();
         let mut bytes = 0;
@@ -1940,10 +1940,10 @@ async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
     worker.evict_page_candidate(candidate, 2).await.unwrap();
     put(&first, 20_000).await;
     put(&second, 30_000).await;
-    let life = &worker.page_lifecycle;
-    let dirty = life.dirty_summary();
+    let work = worker.index.page_work();
+    let dirty = work.dirty_summary();
     assert_eq!(dirty, (2, Some(20_000)));
-    assert_eq!(life.checkpoint_backlog(), (1, 0));
+    assert_eq!(work.checkpoint_backlog(), (1, 0));
 
     // Two one-page replacements (26 bytes each) and one 14-byte tombstone.
     const LIMIT: usize = 64;
@@ -1954,15 +1954,15 @@ async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
         .checkpoint_shard(shard, 1, &mut inventory, Some(&budget), LIMIT)
         .await;
     assert!(shutdown.unwrap_err().is::<CheckpointTooLarge>());
-    assert_eq!(life.dirty_summary(), dirty);
-    assert_eq!(life.checkpoint_backlog(), (1, 0));
+    assert_eq!(work.dirty_summary(), dirty);
+    assert_eq!(work.checkpoint_backlog(), (1, 0));
 
     let periodic = worker
         .checkpoint_shard(shard, 1, &mut inventory, None, LIMIT)
         .await;
     assert!(periodic.unwrap_err().is::<CheckpointTooLarge>());
-    assert_eq!(life.dirty_summary(), dirty);
-    assert_eq!(life.checkpoint_backlog(), (1, 1));
+    assert_eq!(work.dirty_summary(), dirty);
+    assert_eq!(work.checkpoint_backlog(), (1, 1));
     assert_eq!(std::fs::read(&snapshot).unwrap(), before.0);
     assert_eq!(std::fs::read(&log).unwrap(), before.1);
 
@@ -1971,8 +1971,8 @@ async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
         .await
         .unwrap();
     assert_eq!(blocks, 2);
-    assert_eq!(life.checkpoint_backlog(), (0, 0));
-    assert_eq!(life.dirty_summary(), (0, None));
+    assert_eq!(work.checkpoint_backlog(), (0, 0));
+    assert_eq!(work.dirty_summary(), (0, None));
     assert_eq!(std::fs::metadata(snapshot).unwrap().len(), 20 + 52 + 8);
     let recovery = page_access_shard::load(dir, shard, 16, 30_000).unwrap();
     assert!(!recovery.corrupt);
@@ -2158,12 +2158,12 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
     );
     assert!(budget.can_start());
     drop(lock);
-    let life = &workers[0].page_lifecycle;
-    let (_, membership, _) = life.checkpoint_start(shard);
-    let (journal, _) = life
+    let (_, membership, _) = workers[0].page_lifecycle.checkpoint_start(shard);
+    let work = workers[0].index.page_work();
+    let (journal, _) = work
         .checkpoint_journal(shard, membership, CheckpointLock::Wait)
         .unwrap();
-    let dirty = life.dirty_summary();
+    let dirty = work.dirty_summary();
     let checkpoint_errors = workers[0].page_gc_metrics.checkpoint_errors.get();
     let rows = workers[0].page_lifecycle.get(&id()).unwrap().hold_rows();
     let held = rows.write().unwrap();
@@ -2175,8 +2175,8 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
     drop(held);
     let skipped = skipped.expect("shutdown must try the page table lock");
     assert_eq!((skipped.bytes, skipped.failures), (0, 0));
-    assert_eq!(life.dirty_summary(), dirty);
-    let (after, _) = life
+    assert_eq!(work.dirty_summary(), dirty);
+    let (after, _) = work
         .checkpoint_journal(shard, membership, CheckpointLock::Wait)
         .unwrap();
     assert_eq!(
@@ -2226,12 +2226,12 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
         workers[0].page_gc_metrics.checkpoint_errors.get(),
         checkpoint_errors + 1
     );
-    assert_eq!(life.dirty_summary(), dirty);
+    assert_eq!(work.dirty_summary(), dirty);
     assert!(budget.can_start());
     std::fs::remove_file(dir).unwrap();
     std::fs::rename(saved, dir).unwrap();
 
-    life.set_checkpoint_journal(
+    work.set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
             log_bytes: 1 << 20,
@@ -2242,7 +2242,7 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
         workers[0].checkpoint_shutdown(budget.clone()).await.bytes,
         0
     );
-    life.set_checkpoint_journal(shard, journal);
+    work.set_checkpoint_journal(shard, journal);
 
     let too_small = Arc::new(ShutdownCheckpoint::new(
         tokio::time::Instant::now() + Duration::from_secs(5),

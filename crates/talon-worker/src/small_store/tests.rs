@@ -520,7 +520,12 @@ async fn legacy_and_trailer_records_survive_the_same_checkpoint() {
         location.offset + location.len,
     )
     .unwrap();
-    let error = location.retain().await.unwrap().read().await.unwrap_err();
+    let error = ReadLocation::retain(location)
+        .await
+        .unwrap()
+        .read()
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("checksum"));
     store.delete(&id("garbage")).await.unwrap();
     let error = store.maintain(false).await.unwrap_err();
@@ -654,7 +659,7 @@ async fn pending_open_retains_old_inode_before_compaction_unlinks() {
     let gc = tokio::spawn(async move { collector.maintain(false).await.unwrap() });
     tokio::task::yield_now().await;
     assert!(!gc.is_finished());
-    let retained = loc.retain().await.unwrap();
+    let retained = ReadLocation::retain(loc).await.unwrap();
     let handle = retained.range(0, retained.len()).unwrap();
     drop(retained);
     drop(lease);
