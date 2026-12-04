@@ -1,7 +1,7 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
 use crate::block_key::BlockKey;
-use crate::deadline::before_deadline;
+use crate::clock::before_deadline;
 use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
 use crate::lock::uncontended;
 use crate::page_access_shard::{
@@ -1420,7 +1420,7 @@ mod tests {
         assert!(worker.evict_page_candidate(candidate, 2).await.is_some());
         worker.checkpoint_access_times().await;
         let paged = worker.paged.as_ref().unwrap();
-        let shard = crate::page_lifecycle::disk_shard(&id);
+        let shard = crate::storage_address::disk_shard(&id);
         let dir = paged.root().join(format!("{shard:02x}"));
         let snapshot =
             crate::page_access_shard::load(&dir, shard, paged.page_size(), now + 1).unwrap();

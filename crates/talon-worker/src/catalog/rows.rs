@@ -713,7 +713,7 @@ pub(crate) struct BlockRows {
 
 impl BlockRows {
     fn hash(&self, id: &dyn BlockIdentity) -> u32 {
-        let id = id.view();
+        let id = BlockIdentity::view(id);
         self.hash.hash_one((id.object, id.offset, id.block_size)) as u32
     }
 

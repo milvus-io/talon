@@ -81,7 +81,7 @@ async fn cancelled_request_finishes_owned_whole_transaction() {
 async fn failed_whole_write_stops_admission_until_reconciliation() {
     let root = tempfile::tempdir().unwrap();
     let store = WholeBlockStore::open(root.path()).unwrap();
-    let shard = crate::page_lifecycle::disk_shard(&block(0));
+    let shard = crate::storage_address::disk_shard(&block(0));
     let dir = store.root.join("whole").join(format!("{shard:02x}"));
     std::fs::write(&dir, b"obstruction").unwrap();
     assert!(store
@@ -262,7 +262,7 @@ fn kill_at_whole_transaction_boundaries_recovers_only_completed_writes() {
             if complete {
                 assert_eq!(store.get_bytes(&block(0)).await.unwrap(), b"new!"[..]);
             }
-            let shard = crate::page_lifecycle::disk_shard(&block(0));
+            let shard = crate::storage_address::disk_shard(&block(0));
             let dir = store.root.join("whole").join(format!("{shard:02x}"));
             if dir.exists() {
                 assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry

@@ -12,17 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use talon_core::{BlockId, PageIndex};
 
 // Match the existing two-hex-digit disk directories. This also lets checkpoint
 // traversal retain only one directory's state at a time.
 pub(crate) const SHARDS: usize = 256;
-pub(crate) fn disk_shard(id: &BlockId) -> usize {
-    let mut hash = DefaultHasher::new();
-    id.hash(&mut hash);
-    (hash.finish() >> 56) as usize
-}
 const DIRECTORY_SHARDS: usize = 256;
 
 /// Active mutations share a gate for the exact block identity. Idle entries
@@ -97,44 +91,6 @@ pub(crate) struct PageMutationGuard {
     _directory: tokio::sync::OwnedRwLockReadGuard<()>,
     _gate: Arc<PageMutationGate>,
 }
-/// Anchored wall time: monotonic during a process, portable across restarts.
-pub(crate) struct AccessClock {
-    started: Instant,
-    unix_ms: u64,
-    #[cfg(test)]
-    test_now: std::sync::atomic::AtomicU64,
-}
-impl AccessClock {
-    pub fn new() -> Self {
-        Self {
-            #[cfg(test)]
-            test_now: std::sync::atomic::AtomicU64::new(0),
-            started: Instant::now(),
-            unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        }
-    }
-    pub fn now(&self) -> u64 {
-        #[cfg(test)]
-        {
-            let now = self.test_now.load(std::sync::atomic::Ordering::Relaxed);
-            if now != 0 {
-                return now;
-            }
-        }
-        self.unix_ms
-            .saturating_add(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64)
-    }
-    #[cfg(test)]
-    pub(crate) fn set(&self, now: u64) {
-        self.test_now
-            .store(now, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct PageEntry {
     pub(crate) unit: crate::index::PageUnit,
@@ -552,10 +508,9 @@ impl PagedMutation {
                     std::iter::once((row.state, ())),
                     |_, ()| {},
                 );
-                let pin = row
-                    .state
-                    .admitted()
-                    .then(|| self.index.pin_catalog_page(slot, page));
+                let pin = row.state.admitted().then(|| {
+                    crate::eviction::LruPin::compact(self.index.pin_catalog_page(slot, page))
+                });
                 Some((read, pin))
             })
             .flatten()
@@ -614,7 +569,7 @@ impl PagedMutation {
 
     pub fn claim(&self, c: &GcCandidate, now: u64, tti: Option<u64>) -> bool {
         let work = self.index.page_work();
-        if !Arc::ptr_eq(work, &c.lease.work) {
+        if !c.lease.belongs_to(work) {
             return false;
         }
         self.index
@@ -629,7 +584,7 @@ impl PagedMutation {
 
     pub fn abort(&self, c: &GcCandidate, reason: usize) {
         let work = self.index.page_work();
-        if !Arc::ptr_eq(work, &c.lease.work) {
+        if !c.lease.belongs_to(work) {
             return;
         }
         self.index.with_pages(&self.id, true, |slot, rows| {
@@ -871,6 +826,10 @@ struct PageSelection {
 }
 
 impl PageSelection {
+    fn belongs_to(&self, work: &Arc<PageWork>) -> bool {
+        Arc::ptr_eq(&self.work, work)
+    }
+
     fn current(&self, active: &ActivePages, slot: usize) -> bool {
         self.slot == slot && active.get((slot, u64::from(self.page))) == Some(self.identity)
     }
@@ -2034,6 +1993,7 @@ impl Drop for PageSnapshot {
 mod tests {
     use super::*;
     use crate::page_access_shard::MAX_BYTES;
+    use crate::{clock::AccessClock, storage_address::disk_shard};
     use std::sync::Barrier;
     use talon_core::{Backend, ObjectId, Version};
 

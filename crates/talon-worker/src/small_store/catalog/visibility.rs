@@ -359,7 +359,7 @@ impl Catalog {
     ) {
         let flags = self.lookup.flags(slot);
         if flags & VISIBLE == 0 {
-            self.add_visible(stream, admit);
+            self.add_visible(stream, 1, admit);
         }
         self.lookup.set_flags(slot, flags | VISIBLE);
         if admit {
@@ -371,13 +371,6 @@ impl Catalog {
                     .then_some(address.1);
                 ownership.admit(address, self.shared.ownership.admit(), cutoff);
             }
-        }
-    }
-
-    fn add_visible(&mut self, stream: usize, admit: bool) {
-        *self.live.entry(stream).or_default() += 1;
-        if admit {
-            self.shared.live_count.fetch_add(1, Relaxed);
         }
     }
 

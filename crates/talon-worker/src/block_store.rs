@@ -758,10 +758,10 @@ mod tests {
         let root = tmp_root();
         let store = WholeBlockStore::open(&root).unwrap();
         let first = block(1);
-        let shard = crate::page_lifecycle::disk_shard(&first);
+        let shard = crate::storage_address::disk_shard(&first);
         let sibling = (4..)
             .map(block)
-            .find(|id| crate::page_lifecycle::disk_shard(id) == shard)
+            .find(|id| crate::storage_address::disk_shard(id) == shard)
             .unwrap();
         let committed = [
             (first, Bytes::from_static(b"one")),

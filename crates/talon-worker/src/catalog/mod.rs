@@ -173,7 +173,7 @@ impl Catalog {
                         store: store.into(),
                         block: block.clone(),
                         operation,
-                        shard: Some(crate::page_lifecycle::disk_shard(block) as u8),
+                        shard: Some(crate::storage_address::disk_shard(block) as u8),
                         disk_id: None,
                     },
                 },

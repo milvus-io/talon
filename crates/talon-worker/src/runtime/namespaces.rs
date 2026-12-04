@@ -3843,7 +3843,7 @@ page_tti_hours = 2
         let paged = worker.paged.as_ref().unwrap();
         let block_dir = paged.dir_for(&block);
         let shard_dir = block_dir.parent().unwrap();
-        let shard = crate::page_lifecycle::disk_shard(&block);
+        let shard = crate::storage_address::disk_shard(&block);
         let slot = worker
             .index
             .with_pages(&block, false, |slot, _| slot)

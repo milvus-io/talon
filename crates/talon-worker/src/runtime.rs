@@ -31,7 +31,8 @@ const TEST_PAGE_GC: PageGcConfig = PageGcConfig {
     delete_batch_size: 256,
     io_concurrency: 4,
 };
-use crate::page_lifecycle::{AccessClock, PageLifecycle, ScanCursor};
+use crate::clock::AccessClock;
+use crate::page_lifecycle::{PageLifecycle, ScanCursor};
 use crate::small_store::{IdleRecencyCursor, OwnershipLimit, SmallObjectStore};
 
 use futures::stream::FuturesUnordered;

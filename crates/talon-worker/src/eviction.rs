@@ -200,10 +200,8 @@ impl OrdinaryReference {
 
 /// Anchored wall time: monotonic within a process and portable across restarts.
 pub(crate) fn access_millis() -> u64 {
-    static CLOCK: OnceLock<crate::page_lifecycle::AccessClock> = OnceLock::new();
-    CLOCK
-        .get_or_init(crate::page_lifecycle::AccessClock::new)
-        .now()
+    static CLOCK: OnceLock<crate::clock::AccessClock> = OnceLock::new();
+    CLOCK.get_or_init(crate::clock::AccessClock::new).now()
 }
 
 impl Default for AccessHandle {

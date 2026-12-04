@@ -1,8 +1,16 @@
 //! Durable storage identities and their on-disk address space.
 use std::{
+    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
     path::{Path, PathBuf},
 };
+
+/// The legacy block identity selects the on-disk two-hex-digit shard.
+pub(crate) fn disk_shard(id: &talon_core::BlockId) -> usize {
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    (hash.finish() >> 56) as usize
+}
 
 /// A block's shard and first durable Begin sequence, local to one catalog.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]

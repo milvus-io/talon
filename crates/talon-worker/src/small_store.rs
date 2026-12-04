@@ -811,7 +811,7 @@ impl SegmentStore {
         format::validate_key(&id.view())?;
         // A tombstone must be either included in the sealing fsync or synced
         // after publication. Serialize logical publication with seal/relocation.
-        use crate::deadline::before_deadline;
+        use crate::clock::before_deadline;
         let Some(_publication) = before_deadline(deadline, self.publication.lock()).await else {
             return Ok(None);
         };

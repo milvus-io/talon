@@ -472,8 +472,8 @@ impl BlockIndex {
         revision
     }
 
-    pub(crate) fn pin_catalog_page(&self, slot: usize, page: PageIndex) -> crate::eviction::LruPin {
-        crate::eviction::LruPin::compact(self.compact.guard(slot, UnitKind::Page(page)))
+    pub(crate) fn pin_catalog_page(&self, slot: usize, page: PageIndex) -> Pin {
+        self.compact.guard(slot, UnitKind::Page(page))
     }
 
     /// Startup only, before serving. Reusing a recovered index starts a new

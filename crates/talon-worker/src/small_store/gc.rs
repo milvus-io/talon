@@ -193,7 +193,7 @@ impl SmallGcCandidate {
         let ticket = &self.ticket;
         let catalog = ticket.catalog.upgrade()?;
         let mut catalog = catalog.write().unwrap();
-        catalog.observe_ownership(self, epoch)
+        catalog.observe_ownership(ticket, &self.unit, &mut self.retry_id, epoch)
     }
 }
 
@@ -309,22 +309,27 @@ impl Catalog {
         (true, candidates)
     }
 
-    fn observe_ownership(&mut self, candidate: &mut SmallGcCandidate, epoch: u64) -> Option<u64> {
-        let ticket = &candidate.ticket;
+    fn observe_ownership(
+        &mut self,
+        ticket: &Arc<SmallAccess>,
+        unit: &CacheUnit,
+        retry_id: &mut Option<u64>,
+        epoch: u64,
+    ) -> Option<u64> {
         let retries = &self.ownership.as_ref()?.retries;
         if self.shared.ownership.current() != epoch || retries.epoch != epoch {
             return None;
         }
         let address = ticket.address();
         let slot = ticket.visible_gc_slot(self);
-        if let Some(id) = candidate.retry_id {
+        if let Some(id) = *retry_id {
             if !retries.contains(id, address) {
                 return None;
             }
         } else {
             let retained = || {
                 self.retired
-                    .get(&candidate.unit as &dyn SmallIdentity)
+                    .get(unit as &dyn SmallIdentity)
                     .filter(|entry| entry.live)
                     .and_then(|entry| entry.policy.as_ref()?.access.small())
                     .is_some_and(|current| Arc::ptr_eq(current, ticket))
@@ -335,7 +340,7 @@ impl Catalog {
             // Register under the same lock as the first observation. Re-admission
             // can revoke the work even while this attempt waits for delete credit.
             let retries = &mut self.ownership.as_mut().unwrap().retries;
-            candidate.retry_id = Some(retries.register(address));
+            *retry_id = Some(retries.register(address));
         }
         ticket.watch_gc(self, slot?)
     }

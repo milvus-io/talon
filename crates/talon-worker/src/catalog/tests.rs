@@ -1286,7 +1286,8 @@ async fn pending_put_is_cleaned_by_exact_path_including_replaced_page() {
 
 #[tokio::test]
 async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
-    use crate::page_lifecycle::{disk_shard, PageLifecycle};
+    use crate::page_lifecycle::PageLifecycle;
+    use crate::storage_address::disk_shard;
 
     let root = tempfile::tempdir().unwrap();
     let catalog = open(root.path());
@@ -1666,7 +1667,7 @@ async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint(
     let scope = root.path();
     let catalog_path = scope.join(DIRECTORY);
     let id = block(0);
-    let shard = crate::page_lifecycle::disk_shard(&id) as u8;
+    let shard = crate::storage_address::disk_shard(&id) as u8;
     let disk_id = DiskId::new(2, shard).unwrap();
     let page_path = paged_paths::disk_dir(&scope.join("paged"), disk_id);
     std::fs::create_dir_all(&page_path).unwrap();

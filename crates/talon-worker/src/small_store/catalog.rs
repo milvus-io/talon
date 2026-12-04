@@ -493,6 +493,13 @@ impl Catalog {
         self.lookup.rebuild(count, |_| unreachable!());
     }
 
+    fn add_visible(&mut self, stream: usize, count: usize, admit: bool) {
+        *self.live.entry(stream).or_default() += count;
+        if admit {
+            self.shared.live_count.fetch_add(count, Relaxed);
+        }
+    }
+
     pub fn restore_segment(
         &mut self,
         segment: u64,
@@ -543,8 +550,7 @@ impl Catalog {
         if count != 0 {
             self.files.insert(segment, file);
             self.publish_segment(segment);
-            *self.live.entry(meta.slot).or_default() += count;
-            self.shared.live_count.fetch_add(count, Relaxed);
+            self.add_visible(meta.slot, count, true);
         }
         if compact {
             self.compact_streams.insert(meta.slot);
