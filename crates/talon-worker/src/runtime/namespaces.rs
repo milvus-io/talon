@@ -661,7 +661,7 @@ impl Worker {
                 .await
         } else {
             anyhow::ensure!(
-                namespace.effective_name() == self.default_runtime.namespace.effective_name(),
+                self.default_runtime.serves_namespace(namespace),
                 "runtime has no namespace registry"
             );
             Ok(self.default_runtime.clone())

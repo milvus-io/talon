@@ -2,7 +2,7 @@
 mod journal;
 
 use crate::block_key::BlockKey;
-use crate::catalog::DiskId;
+use crate::storage_address::DiskId;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};

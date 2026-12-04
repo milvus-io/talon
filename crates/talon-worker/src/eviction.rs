@@ -508,7 +508,7 @@ struct Inner {
 
 impl Inner {
     fn total_bytes(&self) -> u64 {
-        self.legacy_bytes + self.index.compact.totals().0 + self.index.compact_small_totals().0
+        self.legacy_bytes + self.index.compact_totals().0 + self.index.compact_small_totals().0
     }
 
     fn snapshot(&mut self, unit: CacheUnit) -> Option<EvictionCandidate> {
@@ -543,7 +543,7 @@ impl Inner {
         force: bool,
     ) -> Option<EvictionCandidate> {
         let referenced = access.take_reference();
-        let revision = self.index.compact.next_revision();
+        let revision = self.index.next_eviction_revision();
         self.index
             .policy_update(&unit, |entry| entry.revision = revision);
         (force || !referenced).then_some(EvictionCandidate {
@@ -665,7 +665,7 @@ impl Lru {
     /// Number of units currently tracked.
     pub fn len(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner.legacy_units + inner.index.compact.totals().1 + inner.index.compact_small_totals().1
+        inner.legacy_units + inner.index.compact_totals().1 + inner.index.compact_small_totals().1
     }
 
     /// Whether the tracker holds no units.
@@ -770,8 +770,7 @@ impl Lru {
             }
         }
         assert!(!independent || !matches!(unit.kind(), UnitKind::Page(_)));
-        let position = g.index.compact.next_revision();
-        g.index.compact.admitted_at(position);
+        let position = g.index.admit_legacy_policy_unit();
         if let Some(e) = g.index.policy_get(&unit) {
             let old = e.bytes;
             g.index.policy_update(&unit, |e| {
@@ -976,14 +975,7 @@ impl Lru {
                             );
                             for candidate in &candidates {
                                 selected_bytes = selected_bytes.saturating_add(
-                                    candidate
-                                        .small
-                                        .as_ref()
-                                        .unwrap()
-                                        .state
-                                        .lock()
-                                        .unwrap()
-                                        .bytes,
+                                    candidate.small.as_ref().unwrap().policy_state().bytes,
                                 );
                             }
                             out.extend(candidates);

@@ -12,14 +12,14 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use crate::storage_address::{DiskId, StoreKind};
 use crate::{index::StoredBlock, page_access_store::CacheRootLock};
 pub(crate) use model::Operation;
 use model::{valid_store, LiveModel, Record, State};
 #[cfg(test)]
 pub(crate) use rows::take_page_rows_visited;
-pub(crate) use rows::{BlockRow, BlockRows, Geometry, StoreKind};
+pub(crate) use rows::{BlockRow, BlockRows, Geometry};
 use std::{
-    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -28,50 +28,6 @@ use talon_journal::{Ack, Handle, JournalService, Options, StreamOptions};
 
 pub(crate) const DIRECTORY: &str = ".paged-catalog";
 const TRANSACTIONS: usize = 1024;
-
-/// A block's shard and first durable Begin sequence, local to one catalog.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct DiskId(NonZeroU64);
-
-impl DiskId {
-    const SEQUENCE_MASK: u64 = (1 << 56) - 1;
-
-    fn new(sequence: u64, shard: u8) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            (1..=Self::SEQUENCE_MASK).contains(&sequence),
-            "invalid disk ID sequence"
-        );
-        Ok(Self(
-            NonZeroU64::new((u64::from(shard) << 56) | sequence).unwrap(),
-        ))
-    }
-
-    pub(crate) fn from_raw(raw: u64) -> Option<Self> {
-        NonZeroU64::new(raw)
-            .filter(|id| id.get() & Self::SEQUENCE_MASK != 0)
-            .map(Self)
-    }
-
-    pub(crate) fn raw(self) -> u64 {
-        self.0.get()
-    }
-
-    pub(crate) fn shard(self) -> usize {
-        (self.raw() >> 56) as usize
-    }
-
-    fn sequence(self) -> u64 {
-        self.0.get() & Self::SEQUENCE_MASK
-    }
-
-    pub(crate) fn path(self, root: &Path, extension: &str) -> PathBuf {
-        let id = self.0.get();
-        let shard = id >> 56;
-        root.join(format!("{shard:02x}"))
-            .join(format!("disk-{id:016x}.{extension}"))
-    }
-}
 
 pub(crate) fn transaction_budget() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(TRANSACTIONS))
@@ -222,7 +178,13 @@ impl Catalog {
                     },
                 },
                 |state, id| {
-                    let disk_id = state.live.pending.read().unwrap().transactions[&id]
+                    let disk_id = state
+                        .live
+                        .pending
+                        .read()
+                        .unwrap()
+                        .get(id)
+                        .expect("applied catalog intent")
                         .disk_id
                         .expect("applied Begin has a disk ID");
                     move || (id, disk_id)

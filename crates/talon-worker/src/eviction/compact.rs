@@ -10,7 +10,7 @@ const RESIDENT: u32 = 1 << 6;
 const ADMITTED: u32 = 1 << 7;
 const REFERENCED: u32 = 1 << 8;
 
-pub(crate) use crate::page_lifecycle::PageWord as UnitState;
+pub(crate) use crate::page_state::PageWord as UnitState;
 
 impl UnitState {
     pub fn resident(&self) -> bool {

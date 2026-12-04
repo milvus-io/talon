@@ -1,4 +1,4 @@
-use crate::catalog::{DiskId, StoreKind};
+use crate::storage_address::{DiskId, StoreKind};
 use std::{
     collections::HashMap, io, os::unix::fs::MetadataExt, path::Path, sync::Mutex, time::SystemTime,
 };

@@ -68,8 +68,8 @@ pub struct BlockIndex {
     resident_blocks: AtomicU64,
     resident_bytes: AtomicU64,
     resident_pages: AtomicU64,
-    pub(crate) page_work: Arc<PageWork>,
-    pub(crate) compact: Arc<CompactPolicy>,
+    page_work: Arc<PageWork>,
+    compact: Arc<CompactPolicy>,
     compact_enabled: AtomicBool,
 }
 
@@ -454,6 +454,28 @@ impl PageReads {
 }
 
 impl BlockIndex {
+    pub(crate) fn page_work(&self) -> &Arc<PageWork> {
+        &self.page_work
+    }
+
+    pub(crate) fn compact_totals(&self) -> (u64, usize) {
+        self.compact.totals()
+    }
+
+    pub(crate) fn next_eviction_revision(&self) -> u64 {
+        self.compact.next_revision()
+    }
+
+    pub(crate) fn admit_legacy_policy_unit(&self) -> u64 {
+        let revision = self.next_eviction_revision();
+        self.compact.admitted_at(revision);
+        revision
+    }
+
+    pub(crate) fn pin_catalog_page(&self, slot: usize, page: PageIndex) -> crate::eviction::LruPin {
+        crate::eviction::LruPin::compact(self.compact.guard(slot, UnitKind::Page(page)))
+    }
+
     /// Startup only, before serving. Reusing a recovered index starts a new
     /// runtime generation without retaining the previous policy or lifecycle.
     pub(crate) fn prepare_runtime_recovery(&self) {

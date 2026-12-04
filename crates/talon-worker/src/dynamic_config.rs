@@ -1,6 +1,6 @@
 //! ConfigMap-projected file loading, validation, and last-good runtime state.
+pub use crate::observability::ConfigReloadStatus;
 use crate::{Worker, WorkerObservability, WorkerRuntime};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -12,19 +12,6 @@ use talon_core::dynamic_config::WorkerDynamicConfig;
 
 const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ConfigReloadStatus {
-    pub enabled: bool,
-    pub applied_hash: Option<String>,
-    pub observed_hash: Option<String>,
-    pub last_error: Option<String>,
-    pub config: Option<WorkerDynamicConfig>,
-    pub effective_config: Option<serde_json::Value>,
-    pub desired_config: Option<serde_json::Value>,
-    pub restart_required: bool,
-    pub pending_restart_fields: Vec<String>,
-}
 
 #[derive(Default)]
 pub struct DynamicConfig {
@@ -204,12 +191,7 @@ impl DynamicConfig {
             };
             runtime.validate_dynamic_tti(&next)?;
             if self.status.config.as_ref() != Some(&next) {
-                let limiter = runtime.rate_limiter();
-                let policy = next.effective_rate_limits(limiter.startup_policy());
-                if !limiter.has_policy(&policy) {
-                    limiter.update(policy).map_err(|e| e.to_string())?;
-                }
-                runtime.update_dynamic_settings(next.clone());
+                runtime.apply_dynamic_settings(&next)?;
                 self.status.config = Some(next);
             }
             if let (Some(current), Some(endpoint)) = (&self.broker_endpoint, broker_update) {

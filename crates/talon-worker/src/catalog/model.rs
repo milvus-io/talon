@@ -1,8 +1,8 @@
 //! File-cache residency state and codec; the shared journal owns ordering and I/O.
 use super::{
     codec,
-    rows::{BlockRows, Geometry, StoreKind},
-    snapshot, DiskId,
+    rows::{BlockRows, Geometry},
+    snapshot, DiskId, StoreKind,
 };
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::{
@@ -81,7 +81,7 @@ pub(super) struct LiveModel {
 
 #[derive(Default)]
 pub(super) struct PendingIntents {
-    pub(super) transactions: BTreeMap<u64, Arc<Intent>>,
+    transactions: BTreeMap<u64, Arc<Intent>>,
     whole: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
     paged: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
 }
@@ -96,6 +96,35 @@ impl Operation {
 }
 
 impl PendingIntents {
+    pub(super) fn get(&self, transaction: u64) -> Option<Arc<Intent>> {
+        self.transactions.get(&transaction).cloned()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.transactions.is_empty()
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<(u64, Arc<Intent>)> {
+        self.transactions
+            .iter()
+            .map(|(&id, intent)| (id, intent.clone()))
+            .collect()
+    }
+
+    pub(super) fn checkpoint_intents(&self) -> impl ExactSizeIterator<Item = (u64, Intent)> + '_ {
+        self.transactions
+            .iter()
+            .map(|(&id, intent)| (id, (**intent).clone()))
+    }
+
+    fn validate_new(&self, transaction: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            transaction > 0 && !self.transactions.contains_key(&transaction),
+            "invalid catalog transaction"
+        );
+        Ok(())
+    }
+
     pub(super) fn contains_whole(&self, block: &BlockId) -> bool {
         self.whole.contains_key(block)
     }
@@ -168,9 +197,7 @@ impl State {
             .pending
             .read()
             .unwrap()
-            .transactions
-            .get(&transaction)
-            .cloned()
+            .get(transaction)
             .ok_or_else(|| anyhow::anyhow!("unknown catalog transaction"))?;
         let kind = StoreKind::from_path(&intent.store).expect("validated store");
         self.live.directory.write().unwrap().apply(
@@ -235,10 +262,7 @@ impl State {
                 let kind = StoreKind::from_path(&intent.store).expect("validated store");
                 let resident = self.live.disk_id(kind, &intent.block);
                 let mut pending = self.live.pending.write().unwrap();
-                anyhow::ensure!(
-                    lsn > 0 && !pending.transactions.contains_key(&lsn),
-                    "invalid catalog transaction"
-                );
+                pending.validate_new(lsn)?;
                 let disk_id = resident.or(pending.sibling_address(kind, &intent)?);
                 if let Some(restored) = intent.disk_id {
                     anyhow::ensure!(

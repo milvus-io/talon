@@ -1,6 +1,7 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
 use crate::block_key::BlockKey;
+use crate::deadline::before_deadline;
 use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
 use crate::lock::uncontended;
 use crate::page_access_shard::{
@@ -1091,18 +1092,6 @@ fn ownership_authorized(
     now < expected.valid_until
         && current
             .is_some_and(|view| view.generation == expected.generation && now < view.valid_until)
-}
-
-pub(crate) async fn before_deadline<F: std::future::Future>(
-    deadline: Option<Instant>,
-    work: F,
-) -> Option<F::Output> {
-    match deadline {
-        Some(at) => tokio::time::timeout_at(tokio::time::Instant::from_std(at), work)
-            .await
-            .ok(),
-        None => Some(work.await),
-    }
 }
 
 #[cfg(test)]

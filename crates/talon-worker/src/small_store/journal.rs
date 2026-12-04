@@ -29,14 +29,26 @@ pub(super) struct TestControl {
 pub(super) struct Journal {
     root: PathBuf,
     handle: Handle<LiveModel>,
-    pub(super) model: LiveModel,
+    model: LiveModel,
     pub(super) readers: Arc<tokio::sync::RwLock<()>>,
-    pub(super) access: super::access::Persistence,
+    access: super::access::Persistence,
     pub(super) next: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) control: Arc<TestControl>,
 }
 impl Journal {
+    pub(super) fn catalog(&self) -> &LiveModel {
+        &self.model
+    }
+
+    pub(super) fn access(&self) -> &super::access::Persistence {
+        &self.access
+    }
+
+    pub(super) fn metadata_allocated_bytes(&self) -> u64 {
+        self.allocated() + self.access.allocated_bytes()
+    }
+
     pub fn open(
         root: PathBuf,
         lease: Option<Arc<crate::page_access_store::CacheRootLock>>,
@@ -76,8 +88,7 @@ impl Journal {
         std::fs::File::open(root.join("data"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
         let replay_started = std::time::Instant::now();
-        let shared = LiveModel::default();
-        shared.0.write().unwrap().model.next = 1;
+        let shared = LiveModel::for_replay();
         let handle = service.open_stream_with_maintenance(
             relative_metadata,
             shared.clone(),
@@ -89,7 +100,7 @@ impl Journal {
         )?;
         let replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
         let clone_started = std::time::Instant::now();
-        let model = shared.0.read().unwrap().model.clone();
+        let model = shared.recovered_model();
         let clone_ms = clone_started.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(root = %root.display(), segments = model.segments.len(),
             replay_ms, clone_ms, "small journal model restored");
@@ -245,9 +256,11 @@ impl Journal {
     }
 
     pub(super) fn mark_access_durable(&self, segment: u64, end: u64) {
-        if let Some(recency) = &mut self.model.0.write().unwrap().recency {
-            recency.mark_durable(segment, end);
-        }
+        self.model
+            .0
+            .write()
+            .unwrap()
+            .mark_access_durable(segment, end);
     }
 }
 fn data_path(root: &Path, id: u64) -> PathBuf {

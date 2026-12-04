@@ -32,8 +32,7 @@ impl Lru {
         let mut total_bytes = 0u64;
         for unit in &units {
             total_bytes = total_bytes.saturating_add(unit.bytes);
-            let revision = index.compact.next_revision();
-            index.compact.admitted_at(revision);
+            let revision = index.admit_legacy_policy_unit();
             index.policy_insert(
                 &unit.unit,
                 PolicyEntry {
@@ -84,7 +83,7 @@ impl Lru {
         tracing::info!(
             blocks,
             legacy_units,
-            resident_units = lru.inner.lock().unwrap().index.compact.totals().1,
+            resident_units = lru.inner.lock().unwrap().index.compact_totals().1,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             temporary_drop_ms = drop_started.elapsed().as_secs_f64() * 1000.0,
             "cache policy indexes completed"
@@ -96,7 +95,7 @@ impl Lru {
     pub(crate) fn assert_empty_ordinary_policy(&self) {
         let inner = self.inner.lock().unwrap();
         assert_eq!(inner.legacy_units, 0);
-        assert_eq!(inner.index.compact.totals().1, 0);
+        assert_eq!(inner.index.compact_totals().1, 0);
         assert_eq!(inner.index.policy_scan_ceiling(), 0);
     }
 }
@@ -206,8 +205,8 @@ mod tests {
             let b = recovered.inner.lock().unwrap();
             assert_eq!(a.legacy_units, b.legacy_units);
             assert_eq!(
-                a.index.compact.admission_ceiling(),
-                b.index.compact.admission_ceiling()
+                a.index.ownership_admission_ceiling(),
+                b.index.ownership_admission_ceiling()
             );
             assert_eq!(a.legacy_bytes, b.legacy_bytes);
             for (unit, _) in &input {

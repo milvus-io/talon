@@ -1,5 +1,4 @@
 //! Resident pages keep a single entry inline and common multipage blocks in sorted arrays.
-use crate::page_lifecycle::PageEntry;
 use std::collections::BTreeMap;
 use std::ops::{Index, RangeBounds};
 
@@ -8,7 +7,7 @@ use std::ops::{Index, RangeBounds};
 const MAX_FLAT_PAGES: usize = 512;
 
 #[derive(Clone, Debug)]
-pub(crate) enum PageMap<V = PageEntry> {
+pub(crate) enum PageMap<V> {
     One(Option<(u32, V)>),
     Flat(Vec<(u32, V)>),
     Many(BTreeMap<u32, V>),

@@ -792,7 +792,7 @@ impl PagedBlockStore {
             return talon_uring::spawn_cancellable(async move {
                 talon_uring::read_file(&path, Some((0, len)))
                     .await
-                    .map_err(|error| crate::block_store::cache_read_error(error, label))
+                    .map_err(|error| crate::data_error::cache_read_error(error, label))
             })
             .await
             .map_err(|e| std::io::Error::other(format!("ring read task stopped: {e}")))?;
@@ -982,7 +982,7 @@ impl PagedBlockStore {
                 .open_native(page_file(&dir, page.0))
                 .await
                 .map_err(|error| {
-                    crate::block_store::cache_read_error(error, format!("{id} page {}", page.0))
+                    crate::data_error::cache_read_error(error, format!("{id} page {}", page.0))
                 })?;
             let from = offset.max(p * ps) - p * ps;
             let requested = end.min((p + 1) * ps) - p * ps - from;

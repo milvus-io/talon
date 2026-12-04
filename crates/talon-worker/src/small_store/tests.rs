@@ -286,7 +286,7 @@ async fn compaction_drains_each_delete_wave_before_publication() {
         *store.reconcile_pause.lock().unwrap() = Some(next.clone());
         // Reaching the credit wait while another thread owns the Catalog
         // rules out a visibility scan on every retry, even with many survivors.
-        let catalog = store.journal.model.clone();
+        let catalog = store.journal.catalog().clone();
         let (locked, ready) = std::sync::mpsc::sync_channel(0);
         let (release, released) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
@@ -322,7 +322,14 @@ async fn compaction_drains_each_delete_wave_before_publication() {
 
         assert_eq!(segment_of(&survivor), old);
         assert_eq!(
-            store.journal.model.0.read().unwrap().model.segments[&staged]
+            store
+                .journal
+                .catalog()
+                .0
+                .read()
+                .unwrap()
+                .active_segment(staged)
+                .unwrap()
                 .records
                 .len(),
             COPIED - wave,
@@ -419,13 +426,13 @@ async fn failed_source_delete_stops_compaction_and_clears_tracking() {
 
 pub(super) async fn staged_compaction_id(store: &SegmentStore) -> u64 {
     let state = store.state.lock().await;
-    let catalog = store.journal.model.0.read().unwrap();
-    *catalog
-        .model
-        .segments
-        .keys()
+    let catalog = store.journal.catalog().0.read().unwrap();
+    let staged = *catalog
+        .journal_segments(0..=u64::MAX)
+        .map(|(id, _)| id)
         .find(|id| !state.segments.contains_key(id))
-        .expect("staged segment is journaled but unpublished")
+        .expect("staged segment is journaled but unpublished");
+    staged
 }
 
 fn id(name: &str) -> BlockId {
@@ -452,7 +459,7 @@ async fn legacy_and_trailer_records_survive_the_same_checkpoint() {
     let legacy = id("legacy");
     let current = id("current");
     let (journal, _) = journal::Journal::open(dir.path().to_owned(), None, None).unwrap();
-    journal.model.0.write().unwrap().activate().unwrap();
+    journal.catalog().0.write().unwrap().activate().unwrap();
     journal.start_checkpoints();
     let segment = journal.allocate().unwrap();
     let path = journal.data_path(segment);

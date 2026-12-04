@@ -260,9 +260,8 @@ async fn compact_journal_preserves_live_and_recovered_identity() {
                 Ok(m.0
                     .read()
                     .unwrap()
-                    .model
-                    .segments
-                    .values()
+                    .journal_segments(0..=u64::MAX)
+                    .map(|(_, segment)| segment)
                     .flat_map(|s| s.records.values())
                     .next()
                     .unwrap()

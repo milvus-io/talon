@@ -125,7 +125,7 @@ fn compact_age(store: &SmallObjectStore, key: &BlockId) -> u64 {
 }
 
 fn set_compact_age(store: &SmallObjectStore, key: &BlockId, age: u64) {
-    let catalog = store.journal.model.0.read().unwrap();
+    let catalog = store.journal.catalog().0.read().unwrap();
     let slot = catalog
         .find(&key.view(), super::super::lookup::VISIBLE)
         .unwrap();
@@ -260,7 +260,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
             let journal_position = || {
                 (
                     store.journal.next.load(Ordering::Relaxed),
-                    store.journal.model.0.read().unwrap().applied_lsn,
+                    store.journal.catalog().0.read().unwrap().applied_lsn,
                 )
             };
             let before = journal_position();
@@ -278,7 +278,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 .compaction_deletes
                 .is_none());
             assert_eq!(std::fs::read(&log).unwrap(), unchanged);
-            assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
+            assert_eq!(store.journal.access().disk.lock().unwrap().log_bytes, None);
 
             // Routine maintenance ranks by age. The older, partially live
             // source must not prevent reclaiming this younger empty segment.
@@ -307,7 +307,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
             assert_eq!(store.lookup_entry(&key).unwrap().unwrap().segment, source);
             assert_eq!(compact_age(&store, &key), cold, "{scenario}");
             if scenario == "missing-sync-failure" {
-                let disk = store.journal.access.disk.lock().unwrap();
+                let disk = store.journal.access().disk.lock().unwrap();
                 assert_eq!(disk.log_bytes, Some(HEADER));
             }
             if scenario == "open-failure" {
@@ -321,7 +321,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
         if scenario == "allocation-retry" {
             store
                 .journal
-                .access
+                .access()
                 .fail_allocated
                 .store(true, Ordering::Relaxed);
         }
@@ -331,7 +331,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
         assert!(
             store
                 .journal
-                .access
+                .access()
                 .disk
                 .lock()
                 .unwrap()
@@ -340,7 +340,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
             "{scenario}"
         );
         if scenario == "allocation-retry" {
-            let access = &store.journal.access;
+            let access = store.journal.access();
             assert!(access.allocation_dirty.load(Ordering::Relaxed));
             let translated = std::fs::read(&log).unwrap();
             flush(&store).await;
@@ -360,7 +360,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
         assert!(
             reopened
                 .journal
-                .access
+                .access()
                 .disk
                 .lock()
                 .unwrap()
@@ -390,7 +390,7 @@ fn access_temporary_files_count_toward_allocation_and_are_reclaimed_on_open() {
         };
         assert!(!root.join(SNAPSHOT_TEMP).exists());
         assert!(!root.join(LOG_TEMP).exists());
-        assert_eq!(store.journal.access.allocated_bytes(), 0);
+        assert_eq!(store.journal.access().allocated_bytes(), 0);
     }
 }
 
@@ -426,16 +426,16 @@ async fn compact_generation_rollover_never_revives_the_preceding_log() {
             }
 
             let (store, _) = open_compact(root);
-            assert_eq!(store.journal.access.has_base(), has_base);
+            assert_eq!(store.journal.access().has_base(), has_base);
             let cold = access_millis() - 20_000;
             set_compact_age(&store, &key, cold);
-            store.journal.access.disk.lock().unwrap().full = true;
+            store.journal.access().disk.lock().unwrap().full = true;
             let expected = generation.checked_add(1).unwrap_or(1);
             // Stop after publishing the base but before replacing the old log.
             std::fs::create_dir(root.join(LOG_TEMP)).unwrap();
             assert!(store.checkpoint_access(None, None).await.is_err());
             assert_eq!(
-                store.journal.access.disk.lock().unwrap().generation,
+                store.journal.access().disk.lock().unwrap().generation,
                 expected
             );
             assert_eq!(std::fs::read(&old_log).unwrap(), bytes);
@@ -444,11 +444,11 @@ async fn compact_generation_rollover_never_revives_the_preceding_log() {
 
             let (reopened, _) = open_compact(root);
             assert_eq!(compact_age(&reopened, &key), cold);
-            reopened.journal.access.disk.lock().unwrap().full = true;
+            reopened.journal.access().disk.lock().unwrap().full = true;
             flush(&reopened).await;
             let next = expected.checked_add(1).unwrap_or(1);
             assert_eq!(
-                reopened.journal.access.disk.lock().unwrap().generation,
+                reopened.journal.access().disk.lock().unwrap().generation,
                 next
             );
             assert!(compact::read_log(root).is_empty());
@@ -515,7 +515,7 @@ async fn compact_log_read_errors_start_fresh_without_editing_the_unverified_log(
             compact_age(&store, &first),
             store
                 .journal
-                .model
+                .catalog()
                 .0
                 .read()
                 .unwrap()
@@ -524,8 +524,8 @@ async fn compact_log_read_errors_start_fresh_without_editing_the_unverified_log(
                 .unwrap()
                 .started
         );
-        assert!(!store.journal.access.has_base());
-        assert_eq!(store.journal.access.relocation_bytes(2), 0);
+        assert!(!store.journal.access().has_base());
+        assert_eq!(store.journal.access().relocation_bytes(2), 0);
         assert_eq!(std::fs::read(root.join(LOG)).unwrap(), good_log);
     }
 
@@ -535,8 +535,8 @@ async fn compact_log_read_errors_start_fresh_without_editing_the_unverified_log(
     let (store, _) = open_compact(root);
     assert_eq!(compact_age(&store, &first), first_age);
     assert_eq!(compact_age(&store, &second), cold);
-    assert!(store.journal.access.has_base());
-    assert_eq!(store.journal.access.disk.lock().unwrap().log_bytes, None);
+    assert!(store.journal.access().has_base());
+    assert_eq!(store.journal.access().disk.lock().unwrap().log_bytes, None);
     assert_eq!(std::fs::read(root.join(LOG)).unwrap(), damaged);
     flush(&store).await;
     assert!(compact::read_log(root).is_empty());
@@ -561,14 +561,14 @@ async fn compact_generation_reset_retries_header_io_lazily() {
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap(); // opening succeeds, reading fails
     let (store, _) = open_compact(root);
-    assert!(!store.journal.access.has_base());
+    assert!(!store.journal.access().has_base());
     assert!(store.checkpoint_access(None, None).await.is_err());
     assert_eq!(std::fs::read(root.join(FILE)).unwrap(), prior_base);
     assert!(log.is_dir());
     std::fs::remove_dir(&log).unwrap();
     std::fs::write(&log, header(b"TLSL0002", u64::MAX)).unwrap();
     flush(&store).await;
-    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 1);
+    assert_eq!(store.journal.access().disk.lock().unwrap().generation, 1);
     assert!(compact::read_log(root).is_empty());
 }
 
@@ -576,7 +576,7 @@ async fn compact_generation_reset_retries_header_io_lazily() {
 async fn clean_compact_delta_retries_a_failed_allocation_sample() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = open_compact(dir.path());
-    let access = &store.journal.access;
+    let access = store.journal.access();
     access.fail_allocated.store(true, Ordering::Relaxed);
     assert_eq!(
         store
@@ -610,7 +610,7 @@ async fn stopped_delta_exits_while_the_log_writer_is_still_held() {
     store.maintain(true).await.unwrap();
     flush(&store).await;
     store.track_access(&key).unwrap();
-    let access = &store.journal.access;
+    let access = store.journal.access();
     // A previous stat failure leaves a sample pending for the flush wrapper.
     access.allocation_dirty.store(true, Ordering::Relaxed);
     let _writer = access.log_write.lock().await;
@@ -656,7 +656,7 @@ async fn compact_shutdown_saves_a_clean_delta_and_bounds_io_admission() {
     store.maintain(true).await.unwrap();
     set_compact_age(&store, &key, access_millis() - 20_000);
     flush(&store).await;
-    assert!(!store.journal.access.disk.lock().unwrap().full);
+    assert!(!store.journal.access().disk.lock().unwrap().full);
     store.track_access(&key).unwrap();
     let age = compact_age(&store, &key);
     let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
@@ -671,7 +671,7 @@ async fn compact_shutdown_saves_a_clean_delta_and_bounds_io_admission() {
         )
         .await
         .unwrap();
-    let state = *store.journal.access.disk.lock().unwrap();
+    let state = *store.journal.access().disk.lock().unwrap();
     assert!(!state.full);
     assert_eq!(budget.charged_bytes(), state.log_bytes.unwrap() - HEADER);
     assert_eq!(compact::read_log(dir.path())[0].2, age);
@@ -686,7 +686,7 @@ async fn compact_shutdown_saves_a_clean_delta_and_bounds_io_admission() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    let stopped = *store.journal.access.disk.lock().unwrap();
+    let stopped = *store.journal.access().disk.lock().unwrap();
     assert!(stopped.full);
     assert_eq!(stopped.log_bytes, state.log_bytes);
     assert_eq!(compact::read_log(dir.path()).len(), 1);
@@ -721,7 +721,7 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
         }
     };
     let assert_prefix = || {
-        let state = *store.journal.access.disk.lock().unwrap();
+        let state = *store.journal.access().disk.lock().unwrap();
         let persisted = compact::read_log(dir.path());
         assert!(state.full);
         assert_eq!(
@@ -754,7 +754,7 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
     set_compact_age(&store, &last, cold);
     flush(&store).await;
     assert_eq!(
-        store.journal.access.disk.lock().unwrap().log_bytes,
+        store.journal.access().disk.lock().unwrap().log_bytes,
         Some(HEADER)
     );
     touch_all();
@@ -854,7 +854,7 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
     // Same pressure entry point used by foreground capacity enforcement.
     // Force a nonempty rewrite, including translated access-log rows.
     assert_eq!(
-        store.journal.access.allocated_bytes(),
+        store.journal.access().allocated_bytes(),
         allocated(dir.path()).unwrap()
     );
     let before = store.stats().unwrap().allocated_bytes;
@@ -928,7 +928,7 @@ async fn compact_access_ignores_removed_addresses_and_merges_valid_log_prefix() 
     let (store, _) = open_compact(dir.path());
     assert_eq!(compact_age(&store, &live), updated);
     assert!(compact_age(&store, &retired) > cold);
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
 }
 
 #[tokio::test]
@@ -953,7 +953,7 @@ async fn compact_access_resets_a_snapshot_truncated_at_a_frame_boundary() {
     let (store, _) = open_compact(dir.path());
     assert!(store.contains(&key));
     assert!(compact_age(&store, &key) > cold);
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
 }
 
 #[tokio::test]
@@ -969,7 +969,7 @@ async fn compact_read_updates_the_matched_row_without_a_policy_ticket() {
         .unwrap();
     let cold = access_millis() - 30_000;
     let revision = {
-        let catalog = store.journal.model.0.read().unwrap();
+        let catalog = store.journal.catalog().0.read().unwrap();
         let slot = catalog.find(&key.view(), VISIBLE).unwrap();
         let (_, time) = catalog.recency_at(slot).unwrap();
         time.store(cold, Ordering::Relaxed);
@@ -981,7 +981,7 @@ async fn compact_read_updates_the_matched_row_without_a_policy_ticket() {
     assert!(store.get_range(&id(2), 0, 3).await.unwrap().is_none());
     assert_eq!(compact_age(&store, &key), cold);
     {
-        let catalog = store.journal.model.0.read().unwrap();
+        let catalog = store.journal.catalog().0.read().unwrap();
         let slot = catalog.find(&key.view(), VISIBLE).unwrap();
         assert_eq!(catalog.lookup.flags(slot) & REFERENCED, 0);
     }
@@ -993,7 +993,7 @@ async fn compact_read_updates_the_matched_row_without_a_policy_ticket() {
     assert_eq!(&data[..], b"ylo");
     assert!(compact_age(&store, &key) > cold);
     {
-        let catalog = store.journal.model.0.read().unwrap();
+        let catalog = store.journal.catalog().0.read().unwrap();
         let slot = catalog.find(&key.view(), VISIBLE).unwrap();
         assert_ne!(catalog.lookup.flags(slot) & REFERENCED, 0);
         assert_eq!(catalog.revision.load(Ordering::Relaxed), revision);
@@ -1149,7 +1149,7 @@ async fn compact_access_keeps_ages_through_row_compaction_and_relocation() {
         .unwrap();
     assert_eq!(&data[..], &[3; 8]);
     flush(&store).await;
-    store.journal.access.disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
+    store.journal.access().disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
     flush(&store).await;
     assert!(compact::read_log(dir.path()).is_empty());
     drop(store);
@@ -1220,7 +1220,7 @@ async fn full_access_checkpoint_and_relocation_share_the_publication_boundary() 
         let source = store.lookup_entry(&key).unwrap().unwrap().segment;
         let cold = access_millis() - 30_000;
         {
-            let catalog = store.journal.model.0.read().unwrap();
+            let catalog = store.journal.catalog().0.read().unwrap();
             let slot = catalog
                 .find(&key.view(), super::super::lookup::VISIBLE)
                 .unwrap();
@@ -1232,7 +1232,7 @@ async fn full_access_checkpoint_and_relocation_share_the_publication_boundary() 
             store.delete(&id(n)).await.unwrap();
             policy.remove(&CacheUnit::Whole(id(n)));
         }
-        store.journal.access.disk.lock().unwrap().full = true;
+        store.journal.access().disk.lock().unwrap().full = true;
 
         let budget = crate::background::BackgroundBudget::new(&talon_core::WorkerConfig {
             background_io_concurrency: 1,
@@ -1258,13 +1258,12 @@ async fn full_access_checkpoint_and_relocation_share_the_publication_boundary() 
         let source_is_journaled = || {
             store
                 .journal
-                .model
+                .catalog()
                 .0
                 .read()
                 .unwrap()
-                .model
-                .segments
-                .contains_key(&source)
+                .active_segment(source)
+                .is_some()
         };
         if checkpoint_first {
             let entered = Arc::new(tokio::sync::Notify::new());
@@ -1362,7 +1361,7 @@ async fn compact_delta_visits_only_dirty_rows_after_row_compaction() {
     flush(&store).await;
 
     let pending = || {
-        let catalog = store.journal.model.0.read().unwrap();
+        let catalog = store.journal.catalog().0.read().unwrap();
         let mut offsets = Vec::new();
         let done = catalog.visit_dirty_recency(&mut (0, 0), (u64::MAX, u64::MAX), 16, |id, row| {
             offsets.push((id, row));
@@ -1425,7 +1424,7 @@ async fn compact_full_checkpoint_retries_after_sampling_with_one_io_permit() {
         .unwrap();
     store.maintain(true).await.unwrap();
     {
-        let catalog = store.journal.model.0.read().unwrap();
+        let catalog = store.journal.catalog().0.read().unwrap();
         let slot = catalog
             .find(&key.view(), super::super::lookup::VISIBLE)
             .unwrap();
@@ -1436,12 +1435,12 @@ async fn compact_full_checkpoint_retries_after_sampling_with_one_io_permit() {
     assert!(store.get(&key).await.unwrap().is_some());
     let touched = compact_age(&store, &key);
 
-    store.journal.access.disk.lock().unwrap().full = true;
+    store.journal.access().disk.lock().unwrap().full = true;
     // Fail after the full snapshot sampled the dirty rows and replaced FILE.
     let log_temp = dir.path().join("access.log.tmp");
     std::fs::create_dir(&log_temp).unwrap();
     assert!(flush_with_budget().await.is_err());
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
     std::fs::remove_dir(log_temp).unwrap();
     flush_with_budget().await.unwrap();
     drop(store);
@@ -1541,7 +1540,7 @@ async fn sparse_hits_append_once_and_clean_flush_does_not_rewrite() {
     flush(&store).await;
     assert_eq!(std::fs::read(dir.path().join(LOG)).unwrap(), bytes);
     assert_eq!(
-        store.journal.access.allocated_bytes(),
+        store.journal.access().allocated_bytes(),
         allocated(dir.path()).unwrap()
     );
     let last = access.last_access();
@@ -1618,9 +1617,9 @@ async fn failed_append_retries_as_full_checkpoint() {
     access.touch();
     std::fs::remove_file(dir.path().join(LOG)).unwrap();
     assert!(store.checkpoint_access(None, None).await.is_err());
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
     flush(&store).await;
-    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access().disk.lock().unwrap().generation, 2);
     assert!(log(dir.path()).is_empty());
 }
 
@@ -1635,7 +1634,7 @@ async fn published_snapshot_ignores_previous_generation_log_after_restart() {
     access.touch();
     flush(&store).await;
     let old_log = std::fs::read(dir.path().join(LOG)).unwrap();
-    store.journal.access.disk.lock().unwrap().full = true;
+    store.journal.access().disk.lock().unwrap().full = true;
     // Fail after durable snapshot replacement, before the new log exists.
     std::fs::create_dir(dir.path().join("access.log.tmp")).unwrap();
     assert!(store.checkpoint_access(None, None).await.is_err());
@@ -1644,7 +1643,7 @@ async fn published_snapshot_ignores_previous_generation_log_after_restart() {
     drop(store);
     let store = open(dir.path());
     assert_eq!(store.access(&id(0)).unwrap().last_access(), last);
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
     std::fs::remove_dir(dir.path().join("access.log.tmp")).unwrap();
     flush(&store).await;
 }
@@ -1695,9 +1694,9 @@ async fn legacy_snapshot_migrates_and_log_threshold_compacts() {
     store.access(&id(0)).unwrap().touch();
     flush(&store).await;
     assert_eq!(log(dir.path()).len(), 1);
-    store.journal.access.disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
+    store.journal.access().disk.lock().unwrap().log_bytes = Some(MIN_COMPACT_BYTES);
     flush(&store).await;
-    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access().disk.lock().unwrap().generation, 2);
     assert!(log(dir.path()).is_empty());
 }
 
@@ -1716,17 +1715,17 @@ async fn log_compaction_requires_one_mib_and_half_the_snapshot_size() {
         flush(&store).await;
         let baseline = std::fs::read(dir.path().join(FILE)).unwrap();
         {
-            let mut state = store.journal.access.disk.lock().unwrap();
+            let mut state = store.journal.access().disk.lock().unwrap();
             state.snapshot_bytes = snapshot_bytes;
             state.log_bytes = Some(threshold - 1);
         }
         flush(&store).await;
-        assert_eq!(store.journal.access.disk.lock().unwrap().generation, 1);
+        assert_eq!(store.journal.access().disk.lock().unwrap().generation, 1);
         assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), baseline);
 
-        store.journal.access.disk.lock().unwrap().log_bytes = Some(threshold);
+        store.journal.access().disk.lock().unwrap().log_bytes = Some(threshold);
         flush(&store).await;
-        assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
+        assert_eq!(store.journal.access().disk.lock().unwrap().generation, 2);
         assert_eq!(
             std::fs::metadata(dir.path().join(LOG)).unwrap().len(),
             HEADER
@@ -1745,7 +1744,7 @@ async fn dirty_budget_overflow_falls_back_without_losing_live_ages() {
     assert!(store.access_dirty.overflow.load(Ordering::Acquire));
     assert!(store.access_dirty.pending.lock().unwrap().keys.is_empty());
     flush(&store).await;
-    assert_eq!(store.journal.access.disk.lock().unwrap().generation, 2);
+    assert_eq!(store.journal.access().disk.lock().unwrap().generation, 2);
     access.touch();
     flush(&store).await;
     assert_eq!(
@@ -1782,7 +1781,7 @@ async fn torn_append_preserves_base_and_complete_deltas_then_repairs() {
             store.access(&id(1)).unwrap().last_access(),
             hot.last_access()
         );
-        assert!(store.journal.access.disk.lock().unwrap().full);
+        assert!(store.journal.access().disk.lock().unwrap().full);
         flush(&store).await;
         assert!(log(dir.path()).is_empty());
     }
@@ -1855,7 +1854,7 @@ async fn newly_recovered_key_without_age_is_saved_without_a_read() {
     drop(store);
     let store = open(dir.path());
     let recovered_age = store.access(&id(1)).unwrap().last_access();
-    assert!(store.journal.access.disk.lock().unwrap().full);
+    assert!(store.journal.access().disk.lock().unwrap().full);
     flush(&store).await;
     let mut ages = HashMap::new();
     decode(

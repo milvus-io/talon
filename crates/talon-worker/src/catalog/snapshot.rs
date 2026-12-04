@@ -3,8 +3,8 @@
 use super::{
     codec::{put_text, Input},
     model::{invalid, Intent, State},
-    rows::{Slab, StoreKind},
-    DiskId,
+    rows::Slab,
+    DiskId, StoreKind,
 };
 use crate::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};
@@ -43,7 +43,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) fn new(state: &State) -> Self {
         let pending = state.live.pending.read().unwrap();
-        let pending = &pending.transactions;
+        let pending = pending.checkpoint_intents();
         let directory = state.live.directory.read().unwrap();
         let mut slabs: Vec<_> = directory.rows.slabs().collect();
         let overlap: Slab = directory.rows.overlap().map(Some).collect();
@@ -58,11 +58,7 @@ impl Snapshot {
                 pending: pending.len() as u64,
             }),
             slabs: slabs.into_iter(),
-            pending: pending
-                .iter()
-                .map(|(&id, intent)| (id, (**intent).clone()))
-                .collect::<Vec<_>>()
-                .into_iter(),
+            pending: pending.collect::<Vec<_>>().into_iter(),
             slot: 0,
             after: None,
             written: 0,

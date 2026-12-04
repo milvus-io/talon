@@ -13,6 +13,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use talon_core::dynamic_config::WorkerDynamicConfig;
 use talon_core::metrics::labels;
 use talon_core::{
     Counter, Gauge, Histogram, Metrics, NodeHealth, NodeInfo, NodeMetricsSnapshot, NodeStatus,
@@ -684,9 +685,23 @@ impl WorkerReadiness {
     }
 }
 
+/// Last observed and applied worker configuration.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ConfigReloadStatus {
+    pub enabled: bool,
+    pub applied_hash: Option<String>,
+    pub observed_hash: Option<String>,
+    pub last_error: Option<String>,
+    pub config: Option<WorkerDynamicConfig>,
+    pub effective_config: Option<serde_json::Value>,
+    pub desired_config: Option<serde_json::Value>,
+    pub restart_required: bool,
+    pub pending_restart_fields: Vec<String>,
+}
+
 /// Shared worker observability state exposed to HTTP and heartbeats.
 pub struct WorkerObservability {
-    config_reload: std::sync::RwLock<crate::dynamic_config::ConfigReloadStatus>,
+    config_reload: std::sync::RwLock<ConfigReloadStatus>,
     namespace_runtime: std::sync::OnceLock<std::sync::Weak<crate::Worker>>,
     node: NodeInfo,
     cluster_id: String,
@@ -756,10 +771,10 @@ impl WorkerObservability {
         })
     }
 
-    pub fn set_config_reload_status(&self, status: crate::dynamic_config::ConfigReloadStatus) {
+    pub fn set_config_reload_status(&self, status: ConfigReloadStatus) {
         *self.config_reload.write().unwrap() = status;
     }
-    pub fn config_reload_status(&self) -> crate::dynamic_config::ConfigReloadStatus {
+    pub fn config_reload_status(&self) -> ConfigReloadStatus {
         self.config_reload.read().unwrap().clone()
     }
 

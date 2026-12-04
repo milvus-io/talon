@@ -16,7 +16,6 @@ mod ownership_gc;
 mod stale_gc;
 pub use background::WorkerBackground;
 mod page_maintenance;
-pub(crate) use page_maintenance::before_deadline;
 #[cfg(test)]
 mod page_tti_tests;
 #[cfg(test)]
@@ -551,6 +550,10 @@ impl WorkerRuntime {
             .set(self.current_tti_ms() as f64 / 1000.0);
     }
 
+    fn serves_namespace(&self, namespace: &talon_core::NamespaceId) -> bool {
+        self.namespace.effective_name() == namespace.effective_name()
+    }
+
     fn current_tti_ms(&self) -> u64 {
         self.dynamic_settings
             .load()
@@ -625,6 +628,20 @@ impl WorkerRuntime {
     /// The worker's per-namespace rate limiter.
     pub fn rate_limiter(&self) -> &NamespaceRateLimiter {
         &self.rate_limiter
+    }
+
+    pub(crate) fn apply_dynamic_settings(
+        &self,
+        next: &talon_core::dynamic_config::WorkerDynamicConfig,
+    ) -> Result<(), String> {
+        let policy = next.effective_rate_limits(self.rate_limiter.startup_policy());
+        if !self.rate_limiter.has_policy(&policy) {
+            self.rate_limiter
+                .update(policy)
+                .map_err(|error| error.to_string())?;
+        }
+        self.update_dynamic_settings(next.clone());
+        Ok(())
     }
 
     /// Charge a read to the namespace selected for this runtime.

@@ -237,7 +237,7 @@ async fn wide_catalog_block_claim_allows_unrelated_reads_and_durable_publication
 
     let claim = state.claim_all_pages().unwrap();
     assert_eq!(claim.len(), PAGES as usize);
-    assert_eq!(index.page_work.operation_counts(slot), (1, 0));
+    assert_eq!(index.page_work().operation_counts(slot), (1, 0));
     assert!(state.acquire(PageIndex(0)).is_none());
     assert!(index
         .page_reads_and_touch(&wide, PageIndex(0), PageIndex(PAGES))
@@ -278,7 +278,7 @@ async fn wide_catalog_block_claim_allows_unrelated_reads_and_durable_publication
         drop(directory);
         aborted.unwrap();
     });
-    assert_eq!(index.page_work.operation_counts(slot), (0, 0));
+    assert_eq!(index.page_work().operation_counts(slot), (0, 0));
     assert!(state.acquire(PageIndex(PAGES - 1)).is_some());
     drop(gate);
     println!(
@@ -328,7 +328,7 @@ async fn catalog_block_claim_abort_preserves_pending_page_operations_and_reuse()
     assert!(paged.delete_block_async(&id).await.is_err());
     assert!(state.acquire(page).is_none());
     drop(new);
-    assert_eq!(index.page_work.operation_counts(slot), (0, 1));
+    assert_eq!(index.page_work().operation_counts(slot), (0, 1));
     drop(state.acquire(page).unwrap());
     assert!(state.claim(&pending, 0, None));
     state.abort(&pending, 1);
@@ -396,19 +396,20 @@ fn frozen_snapshot_preserves_pages_and_pending_transaction_ids() {
     assert_eq!(entries[0].allocated, vec![(Some(PageIndex(0)), 4096)]);
     assert_eq!(entries[0].meta.disk_id, DiskId::new(2, 0).ok());
     assert_eq!(
-        restored.live.pending.read().unwrap().transactions[&4].disk_id,
+        restored
+            .live
+            .pending
+            .read()
+            .unwrap()
+            .get(4)
+            .unwrap()
+            .disk_id,
         DiskId::new(2, 0).ok()
     );
     restored
         .apply(6, Record::Resolve { transaction: 4 })
         .unwrap();
-    assert!(restored
-        .live
-        .pending
-        .read()
-        .unwrap()
-        .transactions
-        .is_empty());
+    assert!(restored.live.pending.read().unwrap().is_empty());
     assert!(restored.entries("paged").unwrap().unwrap().is_empty());
     assert_eq!(
         state.entries("paged").unwrap().unwrap()[0].allocated,
@@ -525,7 +526,14 @@ fn pending_overlap_index_is_restored_and_cleared_by_transaction() {
         .unwrap();
     restored.apply(7, put(0)).unwrap();
     assert_eq!(
-        restored.live.pending.read().unwrap().transactions[&7].disk_id,
+        restored
+            .live
+            .pending
+            .read()
+            .unwrap()
+            .get(7)
+            .unwrap()
+            .disk_id,
         DiskId::new(4, 0).ok()
     );
     restored
@@ -553,7 +561,14 @@ fn pending_overlap_index_is_restored_and_cleared_by_transaction() {
         .unwrap();
     restored.apply(13, put(2)).unwrap();
     assert_eq!(
-        restored.live.pending.read().unwrap().transactions[&13].disk_id,
+        restored
+            .live
+            .pending
+            .read()
+            .unwrap()
+            .get(13)
+            .unwrap()
+            .disk_id,
         DiskId::new(13, 0).ok()
     );
 }
@@ -921,13 +936,7 @@ fn many_pending_intents_reconcile_inside_tokio_startup() {
                 let catalog = open(root.path());
                 assert!(catalog
                     .journal
-                    .query_blocking(|state| Ok(state
-                        .live
-                        .pending
-                        .read()
-                        .unwrap()
-                        .transactions
-                        .is_empty()))
+                    .query_blocking(|state| Ok(state.live.pending.read().unwrap().is_empty()))
                     .unwrap());
                 assert!(catalog.recover(path).unwrap().unwrap().is_empty());
             });
