@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::small_store::directory::Directory;
 use crate::small_store::policy::SmallAccess;
 #[cfg(test)]
 use talon_core::Version;
@@ -949,6 +950,7 @@ impl Lru {
         let mut selected = HashSet::new();
         let mut selected_bytes = 0_u64;
         let mut out = Vec::new();
+        let mut small_victims = Vec::new();
         for second_pass in [false, true] {
             for small in [small_first, !small_first] {
                 if small {
@@ -973,30 +975,27 @@ impl Lru {
                             }
                             let batch = remaining.min(scan_budget).min(64);
                             let mut scans = batch;
-                            let first_candidate = out.len();
-                            directory.write().unwrap().visit_compact_candidates(
+                            let victims = Directory::compact_victims(
+                                directory,
                                 SmallEvictionScan {
                                     bytes: &mut needed,
                                     excluded,
                                     selected: &mut selected,
                                     scans: &mut scans,
-                                    limit: delete_budget - first_candidate,
+                                    limit: delete_budget - out.len(),
                                     second_pass,
                                 },
-                                |unit, revision, ticket| {
-                                    out.push(EvictionCandidate {
-                                        unit,
-                                        revision,
-                                        small: Some(ticket),
-                                        compact: None,
-                                    });
-                                },
+                                &mut small_victims,
                             );
-                            for candidate in &out[first_candidate..] {
-                                selected_bytes = selected_bytes.saturating_add(
-                                    candidate.small.as_ref().unwrap().policy_state().bytes,
-                                );
-                            }
+                            out.extend(victims.map(|(unit, revision, ticket, bytes)| {
+                                selected_bytes = selected_bytes.saturating_add(bytes);
+                                EvictionCandidate {
+                                    unit,
+                                    revision,
+                                    small: Some(ticket),
+                                    compact: None,
+                                }
+                            }));
                             scan_budget -= batch - scans;
                             remaining -= batch;
                         }

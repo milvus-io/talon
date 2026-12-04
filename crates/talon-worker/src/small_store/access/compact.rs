@@ -234,9 +234,7 @@ impl SmallObjectStore {
                 })
                 .await?;
             state.snapshot_bytes = offset;
-            let state = persistence.reset_snapshot_log(state, DELTA_MAGIC).await?;
-            persistence.record_checkpoint(state);
-            return Ok(());
+            return persistence.reset_snapshot_log(state, DELTA_MAGIC).await;
         }
 
         #[cfg(test)]
@@ -572,8 +570,9 @@ impl Persistence {
         Ok(())
     }
 
-    /// Called after syncing the destination data and directory, with the relocation
-    /// gate and I/O permit held and outside the foreground publication locks.
+    /// Called after syncing the destination data and directory, with the
+    /// relocation gate held and outside the foreground publication locks.
+    /// Budgeted I/O also holds a permit.
     /// A failed Replace leaves the source visible. The invisible destination's
     /// durable file or WAL record prevents allocator reuse after a crash.
     pub(in crate::small_store) async fn persist_relocation(

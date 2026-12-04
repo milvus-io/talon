@@ -45,7 +45,9 @@ impl Journal {
     }
 
     /// All streams and checkpoints share the same access-log generation.
-    /// The caller performing compaction holds its read guard through Replace.
+    /// When compaction relocates a nonempty source with tracked access times,
+    /// it holds the read guard through Replace so the new addresses and their
+    /// persisted access times belong to the same generation.
     pub(super) fn access(&self) -> &super::access::Persistence {
         &self.access
     }

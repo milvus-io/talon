@@ -23,12 +23,12 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn visit_compact_candidates(
+    pub(in crate::small_store) fn collect_compact_victims(
         &mut self,
         stream: usize,
         clock: &mut usize,
         scan: SmallEvictionScan<'_>,
-        mut visit: impl FnMut(CacheUnit, u64, Arc<SmallAccess>),
+        victims: &mut Vec<(CacheUnit, u64, Arc<SmallAccess>, u64)>,
     ) {
         let SmallEvictionScan {
             bytes,
@@ -80,7 +80,7 @@ impl Catalog {
             *bytes = bytes.saturating_sub(entry.bytes);
             selected.insert(unit.clone());
             limit -= 1;
-            visit(unit, revision, ticket);
+            victims.push((unit, revision, ticket, entry.bytes));
         }
     }
 

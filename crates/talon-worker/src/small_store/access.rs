@@ -258,11 +258,7 @@ impl Persistence {
         result.and(refresh.await)
     }
 
-    async fn reset_snapshot_log(
-        &self,
-        mut state: DiskState,
-        magic: &[u8; 8],
-    ) -> io::Result<DiskState> {
+    async fn reset_snapshot_log(&self, mut state: DiskState, magic: &[u8; 8]) -> io::Result<()> {
         // The snapshot rename is visible. A retry must repair publication
         // before appending to the new generation's log.
         state.log_bytes = Some(0);
@@ -273,7 +269,8 @@ impl Persistence {
         create_log(&self.root, magic, state.generation).await?;
         state.log_bytes = Some(HEADER);
         state.full = false;
-        Ok(state)
+        self.record_checkpoint(state);
+        Ok(())
     }
 
     pub(super) async fn hold_relocation_generation(
@@ -316,8 +313,9 @@ impl Persistence {
                     flush.grant(budget, HEADER as usize).await
                 })
                 .await?;
-            state = self.reset_snapshot_log(state, LOG_MAGIC).await?;
-        } else if !bytes.is_empty() {
+            return self.reset_snapshot_log(state, LOG_MAGIC).await;
+        }
+        if !bytes.is_empty() {
             let fd = {
                 let _io = flush.grant(budget, 0).await?;
                 disk_io::open(root.join(LOG), disk_io::Open::Update).await?

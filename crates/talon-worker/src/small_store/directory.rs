@@ -4,7 +4,7 @@ use super::policy::SmallAccess;
 use super::Location;
 use crate::eviction::{AccessHandle, CacheUnit, PolicyEntry, PolicyState, SmallEvictionScan};
 use crate::small_store::key::{SmallIdentity, SmallKey};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 #[derive(Default)]
 pub(crate) struct Directory {
@@ -47,18 +47,29 @@ impl Directory {
         self.catalog.0.read().unwrap().has_recency()
     }
 
-    /// Emits selected tickets while holding the catalog write lock.
-    pub(crate) fn visit_compact_candidates(
-        &mut self,
+    /// Collects one scan slice, releasing both write locks before yielding victims.
+    pub(crate) fn compact_victims<'batch>(
+        directory: &RwLock<Self>,
         scan: SmallEvictionScan<'_>,
-        visit: impl FnMut(CacheUnit, u64, Arc<SmallAccess>),
-    ) {
-        self.catalog.0.write().unwrap().visit_compact_candidates(
-            self.slot,
-            &mut self.clock,
-            scan,
-            visit,
-        );
+        victims: &'batch mut Vec<(CacheUnit, u64, Arc<SmallAccess>, u64)>,
+    ) -> std::vec::Drain<'batch, (CacheUnit, u64, Arc<SmallAccess>, u64)> {
+        debug_assert!(victims.is_empty());
+        victims.reserve_exact(scan.limit.min(*scan.scans));
+        {
+            let mut directory = directory.write().unwrap();
+            let Directory {
+                catalog,
+                slot,
+                clock,
+                ..
+            } = &mut *directory;
+            catalog
+                .0
+                .write()
+                .unwrap()
+                .collect_compact_victims(*slot, clock, scan, victims);
+        }
+        victims.drain(..)
     }
     pub(super) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
         self.catalog.0.read().unwrap().segment_entries(segment)
@@ -212,7 +223,8 @@ mod tests {
     use super::*;
     use crate::eviction::SharedUnit;
     use crate::{BlockIndex, Lru};
-    use std::sync::{mpsc, RwLock};
+    use std::collections::HashMap;
+    use std::sync::mpsc;
     use std::time::Duration;
     use talon_core::{Backend, BlockId, ObjectId, Version};
 
@@ -634,9 +646,12 @@ mod tests {
         directory
             .policy_update(&key(0), |state| state.pins = 1)
             .unwrap();
+        let directory = RwLock::new(directory);
         let mut scans = 7;
         let mut bytes = u64::MAX;
-        directory.visit_compact_candidates(
+        let mut batch = Vec::new();
+        let victims = Directory::compact_victims(
+            &directory,
             SmallEvictionScan {
                 bytes: &mut bytes,
                 excluded: &Default::default(),
@@ -645,25 +660,34 @@ mod tests {
                 limit: 10,
                 second_pass: false,
             },
-            |_, _, _| panic!("pinned row selected"),
+            &mut batch,
         );
+        assert_eq!(victims.len(), 0, "pinned row selected");
         assert_eq!(scans, 0);
-        assert_eq!(directory.clock, 7);
+        assert_eq!(directory.read().unwrap().clock, 7);
     }
 
     #[test]
     fn compact_scan_preserves_second_chance_and_selected_ticket() {
         let (mut directory, key) = fixture(3);
-        let entry = directory.policy_get(&key(0)).unwrap();
-        let ticket = entry.access.small().unwrap();
+        let charged_bytes = 17;
+        let access = directory
+            .compact_admit(&key(0), charged_bytes, false)
+            .unwrap();
+        let ticket = access.small().unwrap();
+        let original_revision = ticket.policy_state().revision;
         let excluded = [CacheUnit::Whole(key(1))].into_iter().collect();
         let mut selected = [CacheUnit::Whole(key(2))].into_iter().collect();
-        let mut bytes = entry.bytes;
+        let mut bytes = charged_bytes - 1;
         let capacity = directory.compact_capacity();
+        let catalog = directory.catalog.clone();
+        let directory = RwLock::new(directory);
+        let mut batch = Vec::new();
 
         ticket.touch();
         let mut scans = capacity + 1;
-        directory.visit_compact_candidates(
+        let victims = Directory::compact_victims(
+            &directory,
             SmallEvictionScan {
                 bytes: &mut bytes,
                 excluded: &excluded,
@@ -672,18 +696,24 @@ mod tests {
                 limit: 1,
                 second_pass: false,
             },
-            |_, _, _| panic!("referenced, excluded or selected row emitted"),
+            &mut batch,
         );
+        assert_eq!(
+            victims.len(),
+            0,
+            "referenced, excluded or selected row emitted"
+        );
+        drop(victims);
         assert_eq!(scans, 1, "the scan must stop after one revolution");
-        assert_eq!(bytes, entry.bytes);
+        assert_eq!(bytes, charged_bytes - 1);
         assert!(!ticket.referenced());
         let cleared_revision = ticket.policy_state().revision;
-        assert_ne!(cleared_revision, entry.revision);
+        assert_ne!(cleared_revision, original_revision);
 
         ticket.touch();
         scans = capacity;
-        let mut emitted = Vec::new();
-        directory.visit_compact_candidates(
+        let mut victims = Directory::compact_victims(
+            &directory,
             SmallEvictionScan {
                 bytes: &mut bytes,
                 excluded: &excluded,
@@ -692,16 +722,65 @@ mod tests {
                 limit: 1,
                 second_pass: true,
             },
-            |unit, revision, ticket| emitted.push((unit, revision, ticket)),
+            &mut batch,
         );
-        assert_eq!(emitted.len(), 1);
-        let (unit, revision, selection) = emitted.pop().unwrap();
+        // A consumer can read both stores while it grows its candidate list.
+        let _directory_read = directory.try_read().expect("directory write lock released");
+        let _catalog_read = catalog.0.try_read().expect("catalog write lock released");
+        assert_eq!(victims.len(), 1);
+        let (unit, revision, selection, charge) = victims.next().unwrap();
         assert_eq!(unit, CacheUnit::Whole(key(0)));
         assert!(Arc::ptr_eq(ticket, &selection));
         assert_ne!(revision, cleared_revision);
         assert!(selection.is_current(revision));
         assert!(selected.contains(&unit));
         assert_eq!(bytes, 0);
+        assert_eq!(
+            charge, charged_bytes,
+            "the last victim overshoots by one byte"
+        );
+    }
+
+    #[test]
+    fn compact_scan_accumulates_lru_victims_across_slices() {
+        let (mut directory, key) = fixture(160);
+        let bytes = 17;
+        let touched = CacheUnit::Whole(key(0));
+        let excluded = CacheUnit::Whole(key(1));
+        let pinned = CacheUnit::Whole(key(2));
+        let mut tickets: HashMap<_, _> = (0..160)
+            .map(|n| {
+                let id = key(n);
+                let access = directory.compact_admit(&id, bytes, false).unwrap();
+                (CacheUnit::Whole(id), access.small().unwrap().clone())
+            })
+            .collect();
+        tickets[&touched].touch();
+        let directory = Arc::new(RwLock::new(directory));
+        let index = Arc::new(BlockIndex::new());
+        index.register_small_directory(&directory);
+        let lru = Lru::from_recovered(index, Vec::new(), 0, false);
+        assert!(lru.pin(&pinned));
+
+        let candidates = lru.candidates_to_fit(2 * bytes + 1, &[excluded.clone()].into());
+        assert_eq!(candidates.len(), 158);
+        assert!(
+            candidates.capacity() > 64,
+            "the result outgrows a scan slice"
+        );
+        assert_eq!(candidates.last().unwrap().unit, touched);
+        for candidate in candidates {
+            let ticket = candidate.small.unwrap();
+            assert!(Arc::ptr_eq(
+                &tickets.remove(&candidate.unit).unwrap(),
+                &ticket
+            ));
+            assert!(ticket.is_current(candidate.revision));
+        }
+        assert_eq!(tickets.len(), 2);
+        assert!(tickets.contains_key(&excluded));
+        assert!(tickets.contains_key(&pinned));
+        assert_eq!(lru.total_bytes(), 160 * bytes);
     }
 
     #[test]
