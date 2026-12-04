@@ -8,7 +8,7 @@ on:
       - "scripts/prepare_monoio.py"
       - ".github/workflows/k8s-l1-l2-e2e.yml"
       - "crates/talon-client/**"
-      - "crates/talon-core/src/config.rs"
+      - "crates/talon-core/src/config/**"
       - "crates/talon-worker/**"
       - "deploy/docker/**"
       - "deploy/helm/talon/**"
