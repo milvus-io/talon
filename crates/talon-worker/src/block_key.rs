@@ -110,7 +110,7 @@ pub(crate) struct BlockKey(Arc<str>);
 
 impl BlockKey {
     pub fn new(id: &dyn BlockIdentity) -> Self {
-        let id = id.view();
+        let id = BlockIdentity::view(id);
         let mut text = String::with_capacity(
             16 + id.object.bucket.len() + id.object.object_path.len() + id.version.len(),
         );

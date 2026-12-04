@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::small_store::directory::Directory;
+use crate::small_store::policy::SmallAccess;
 #[cfg(test)]
 use talon_core::Version;
 use talon_core::{BlockId, PageIndex};
@@ -200,10 +202,8 @@ impl OrdinaryReference {
 
 /// Anchored wall time: monotonic within a process and portable across restarts.
 pub(crate) fn access_millis() -> u64 {
-    static CLOCK: OnceLock<crate::page_lifecycle::AccessClock> = OnceLock::new();
-    CLOCK
-        .get_or_init(crate::page_lifecycle::AccessClock::new)
-        .now()
+    static CLOCK: OnceLock<crate::clock::AccessClock> = OnceLock::new();
+    CLOCK.get_or_init(crate::clock::AccessClock::new).now()
 }
 
 impl Default for AccessHandle {
@@ -361,8 +361,17 @@ impl AccessHandle {
 pub(crate) struct EvictionCandidate {
     pub unit: CacheUnit,
     pub(crate) revision: u64,
-    pub(crate) small: Option<Arc<crate::small_store::policy::SmallAccess>>,
+    pub(crate) small: Option<Arc<SmallAccess>>,
     pub(crate) compact: Option<Arc<compact::Selection>>,
+}
+
+pub(crate) struct SmallEvictionScan<'a> {
+    pub bytes: &'a mut u64,
+    pub excluded: &'a HashSet<CacheUnit>,
+    pub selected: &'a mut HashSet<CacheUnit>,
+    pub scans: &'a mut usize,
+    pub limit: usize,
+    pub second_pass: bool,
 }
 
 /// One complete resident block, independent of its whole/paged representation.
@@ -508,7 +517,7 @@ struct Inner {
 
 impl Inner {
     fn total_bytes(&self) -> u64 {
-        self.legacy_bytes + self.index.compact.totals().0 + self.index.compact_small_totals().0
+        self.legacy_bytes + self.index.compact_totals().0 + self.index.compact_small_totals().0
     }
 
     fn snapshot(&mut self, unit: CacheUnit) -> Option<EvictionCandidate> {
@@ -543,7 +552,7 @@ impl Inner {
         force: bool,
     ) -> Option<EvictionCandidate> {
         let referenced = access.take_reference();
-        let revision = self.index.compact.next_revision();
+        let revision = self.index.next_eviction_revision();
         self.index
             .policy_update(&unit, |entry| entry.revision = revision);
         (force || !referenced).then_some(EvictionCandidate {
@@ -665,7 +674,7 @@ impl Lru {
     /// Number of units currently tracked.
     pub fn len(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner.legacy_units + inner.index.compact.totals().1 + inner.index.compact_small_totals().1
+        inner.legacy_units + inner.index.compact_totals().1 + inner.index.compact_small_totals().1
     }
 
     /// Whether the tracker holds no units.
@@ -770,8 +779,7 @@ impl Lru {
             }
         }
         assert!(!independent || !matches!(unit.kind(), UnitKind::Page(_)));
-        let position = g.index.compact.next_revision();
-        g.index.compact.admitted_at(position);
+        let position = g.index.admit_legacy_policy_unit();
         if let Some(e) = g.index.policy_get(&unit) {
             let old = e.bytes;
             g.index.policy_update(&unit, |e| {
@@ -942,6 +950,7 @@ impl Lru {
         let mut selected = HashSet::new();
         let mut selected_bytes = 0_u64;
         let mut out = Vec::new();
+        let mut small_victims = Vec::new();
         for second_pass in [false, true] {
             for small in [small_first, !small_first] {
                 if small {
@@ -966,27 +975,27 @@ impl Lru {
                             }
                             let batch = remaining.min(scan_budget).min(64);
                             let mut scans = batch;
-                            let candidates = directory.write().unwrap().compact_candidates(
-                                &mut needed,
-                                excluded,
-                                &mut selected,
-                                &mut scans,
-                                delete_budget - out.len(),
-                                second_pass,
+                            let victims = Directory::compact_victims(
+                                directory,
+                                SmallEvictionScan {
+                                    bytes: &mut needed,
+                                    excluded,
+                                    selected: &mut selected,
+                                    scans: &mut scans,
+                                    limit: delete_budget - out.len(),
+                                    second_pass,
+                                },
+                                &mut small_victims,
                             );
-                            for candidate in &candidates {
-                                selected_bytes = selected_bytes.saturating_add(
-                                    candidate
-                                        .small
-                                        .as_ref()
-                                        .unwrap()
-                                        .state
-                                        .lock()
-                                        .unwrap()
-                                        .bytes,
-                                );
-                            }
-                            out.extend(candidates);
+                            out.extend(victims.map(|(unit, revision, ticket, bytes)| {
+                                selected_bytes = selected_bytes.saturating_add(bytes);
+                                EvictionCandidate {
+                                    unit,
+                                    revision,
+                                    small: Some(ticket),
+                                    compact: None,
+                                }
+                            }));
                             scan_budget -= batch - scans;
                             remaining -= batch;
                         }

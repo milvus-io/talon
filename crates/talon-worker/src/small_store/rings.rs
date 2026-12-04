@@ -145,7 +145,7 @@ impl SmallObjectStore {
         );
         {
             let started = Instant::now();
-            let mut catalog = journal.model.0.write().unwrap();
+            let mut catalog = journal.catalog().0.write().unwrap();
             catalog.reserve_recovery();
             for (&id, meta) in model
                 .segments
@@ -166,7 +166,7 @@ impl SmallObjectStore {
             catalog.activate()?;
             tracing::info!(
                 catalog_ms = started.elapsed().as_secs_f64() * 1000.0,
-                slots = catalog.lookup.capacity(),
+                slots = catalog.lookup_capacity(),
                 compact,
                 "small catalog activated"
             );
@@ -272,7 +272,7 @@ impl SmallObjectStore {
         if !Self::validate_lookup_key(&id)? {
             return Ok(None);
         }
-        Ok(self.journal.model.lookup(&id))
+        Ok(self.journal.catalog().lookup(&id))
     }
 
     fn validate_lookup_key(id: &super::key::SmallRef<'_>) -> io::Result<bool> {
@@ -292,7 +292,7 @@ impl SmallObjectStore {
         if !Self::validate_lookup_key(&id)? {
             return Ok(None);
         }
-        self.journal.model.lookup_read(&id, validate)
+        self.journal.catalog().lookup_read(&id, validate)
     }
 
     pub(crate) fn touch_entry<T, E: From<io::Error>>(
@@ -365,7 +365,7 @@ impl SmallObjectStore {
                     AppendRecord::new(&id, value, store.fallback.segment_size, index.as_deref())?;
                 // Resolve after admission: another writer may have published on
                 // another ring while we waited.
-                if let Some((owner, _)) = store.journal.model.lookup_append(&record.key) {
+                if let Some((owner, _)) = store.journal.catalog().lookup_append(&record.key) {
                     let stream = store.writer(owner).await?;
                     let _slot = stream
                         .append_slots
@@ -378,7 +378,7 @@ impl SmallObjectStore {
                     // waiting, but the guarded identity stays on this stream.
                     let (_, current) = store
                         .journal
-                        .model
+                        .catalog()
                         .lookup_append(&record.key)
                         .filter(|(stream, _)| *stream == owner)
                         .ok_or_else(|| invalid("small object placement changed during append"))?;
@@ -511,7 +511,7 @@ impl SmallObjectStore {
     }
 
     fn metadata_allocated_bytes(&self) -> u64 {
-        self.journal.access.allocated_bytes() + self.journal.allocated()
+        self.journal.metadata_allocated_bytes()
     }
 
     #[cfg(test)]
@@ -543,7 +543,7 @@ impl SmallObjectStore {
         self.bind_index(index);
         if !track_clock {
             let streams = self.streams.read().unwrap();
-            self.journal.model.0.write().unwrap().enable_compact(
+            self.journal.catalog().0.write().unwrap().enable_compact(
                 streams
                     .iter()
                     .filter_map(|(&slot, stream)| stream.get().map(|_| slot)),
@@ -597,11 +597,7 @@ impl SmallObjectStore {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.journal
-            .model
-            .1
-            .live_count
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.journal.catalog().len()
     }
 
     #[cfg(test)]
@@ -799,7 +795,17 @@ mod tests {
             error.to_string(),
             "small object store needs restart after failed mutation"
         );
-        assert!(store.journal.model.0.read().unwrap().model.segments[&segment].sealed);
+        assert!(
+            store
+                .journal
+                .catalog()
+                .0
+                .read()
+                .unwrap()
+                .active_segment(segment)
+                .unwrap()
+                .sealed
+        );
     }
 
     #[tokio::test]
@@ -976,7 +982,7 @@ mod tests {
         assert!(generic.is_empty());
         reopened.assert_no_resident_policy_allocations();
         {
-            let catalog = reopened.journal.model.0.read().unwrap();
+            let catalog = reopened.journal.catalog().0.read().unwrap();
             assert_eq!(catalog.compact_recovery_slots, 0);
             for slot in 0..4 {
                 let expected = fixtures

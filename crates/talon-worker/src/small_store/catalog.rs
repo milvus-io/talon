@@ -1,3 +1,5 @@
+mod visibility;
+
 use super::journal::{Event, Model, SegmentMeta};
 use super::lookup::{Lookup, POLICY, VISIBLE};
 use super::{Location, SegmentFile};
@@ -17,14 +19,14 @@ pub(super) struct Retired {
     pub slot: usize,
     pub key: SmallKey,
     pub location: Location,
-    pub live: bool,
+    pub(super) live: bool,
     pub policy: Option<PolicyEntry>,
 }
 
 #[derive(Default)]
 pub(super) struct Catalog {
     pub owner: Weak<RwLock<Catalog>>,
-    pub model: Model,
+    model: Model,
     pub lookup: Lookup,
     chunks: Vec<(u64, usize)>,
     free_chunks: Vec<u32>,
@@ -34,19 +36,19 @@ pub(super) struct Catalog {
     pub access: HashMap<Address, AccessHandle>,
     pub(super) recency: Option<super::recency::Recency>,
     pub(super) ownership: Option<super::gc::Ownership>,
-    pub live: HashMap<usize, usize>,
-    pub compact_streams: HashSet<usize>,
+    pub(super) live: HashMap<usize, usize>,
+    pub(super) compact_streams: HashSet<usize>,
     pub compact_totals: HashMap<usize, (u64, usize)>,
     #[cfg(test)]
     pub compact_recovery_slots: usize,
     #[cfg(test)]
     pub applied_lsn: u64,
     pub tickets: Arc<super::tickets::Tickets>,
-    pub pins: HashMap<Address, Arc<super::policy::SmallAccess>>,
+    pub(super) pins: HashMap<Address, Arc<super::policy::SmallAccess>>,
     pub charges: HashMap<Address, u64>,
     pub revision: AtomicU64,
     pub retired: HashMap<SmallKey, Retired>,
-    pub retired_addresses: BTreeMap<Address, SmallKey>,
+    retired_addresses: BTreeMap<Address, SmallKey>,
     retired_segments: BTreeMap<u64, Arc<SegmentMeta>>,
     // Streams reserve physical IDs before publication. GC orders segments by
     // first publication, and a replacement inherits its source's position.
@@ -81,15 +83,25 @@ impl Default for LiveModel {
 }
 
 impl LiveModel {
+    pub(super) fn for_replay() -> Self {
+        let model = Self::default();
+        model.0.write().unwrap().model.next = 1;
+        model
+    }
+
+    pub(super) fn recovered_model(&self) -> Model {
+        self.0.read().unwrap().model.clone()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.1.live_count.load(Relaxed)
+    }
+
     pub(super) fn lookup_append(&self, id: &dyn SmallIdentity) -> Option<(usize, Location)> {
         let hash = super::records::key_hash(id);
         let encoded = super::key_codec::encode(id);
         let catalog = self.0.read().unwrap();
-        if let Some((_, record)) = catalog.find_record(hash, &encoded, VISIBLE) {
-            return Some((record.stream, catalog.payload_location(record, None)?));
-        }
-        let retired = catalog.retired.get(id).filter(|entry| entry.live)?;
-        Some((retired.slot, retired.location.clone()))
+        catalog.append_location(id, hash, &encoded)
     }
 
     pub fn lookup(&self, id: &dyn SmallIdentity) -> Option<Location> {
@@ -106,28 +118,7 @@ impl LiveModel {
         let hash = super::records::key_hash(id);
         let encoded = super::key_codec::encode(id);
         let catalog = self.0.read().unwrap();
-        let Some((slot, record)) = catalog.find_record(hash, &encoded, VISIBLE) else {
-            return catalog
-                .retired_location(id)
-                .map(|loc| validate(loc.len).map(|range| (loc, range)))
-                .transpose();
-        };
-        let range = validate(record.len)?;
-        let loc = if catalog.recency.is_some() && catalog.compact_policy(slot, record.stream) {
-            let Some(loc) = catalog.payload_location(record, None) else {
-                return Ok(None);
-            };
-            // This guard keeps the row and slot stable through both atomic updates.
-            catalog.lookup.reference(slot);
-            catalog.touch_recency(slot);
-            loc
-        } else {
-            let Some(loc) = catalog.resolve_location(slot, record) else {
-                return Ok(None);
-            };
-            loc
-        };
-        Ok(Some((loc, range)))
+        catalog.resolve_read(id, hash, &encoded, validate)
     }
 }
 
@@ -139,6 +130,101 @@ struct ResolvedRecord {
 }
 
 impl Catalog {
+    fn append_location(
+        &self,
+        id: &dyn SmallIdentity,
+        hash: u32,
+        encoded: &[u8],
+    ) -> Option<(usize, Location)> {
+        if let Some((_, record)) = self.find_record(hash, encoded, VISIBLE) {
+            return Some((record.stream, self.payload_location(record, None)?));
+        }
+        let retired = self.retired.get(id).filter(|entry| entry.live)?;
+        Some((retired.slot, retired.location.clone()))
+    }
+
+    fn resolve_read<T, E>(
+        &self,
+        id: &dyn SmallIdentity,
+        hash: u32,
+        encoded: &[u8],
+        validate: impl FnOnce(u64) -> Result<T, E>,
+    ) -> Result<Option<(Location, T)>, E> {
+        let Some((slot, record)) = self.find_record(hash, encoded, VISIBLE) else {
+            return self
+                .retired_location(id)
+                .map(|loc| validate(loc.len).map(|range| (loc, range)))
+                .transpose();
+        };
+        let range = validate(record.len)?;
+        let loc = if self.recency.is_some() && self.compact_policy(slot, record.stream) {
+            let Some(loc) = self.payload_location(record, None) else {
+                return Ok(None);
+            };
+            // This guard keeps the row and slot stable through both atomic updates.
+            self.lookup.reference(slot);
+            self.touch_recency(slot);
+            loc
+        } else {
+            let Some(loc) = self.resolve_location(slot, record) else {
+                return Ok(None);
+            };
+            loc
+        };
+        Ok(Some((loc, range)))
+    }
+
+    pub(super) fn lookup_capacity(&self) -> usize {
+        self.lookup.capacity()
+    }
+
+    pub(super) fn active_segment(&self, id: u64) -> Option<&SegmentMeta> {
+        self.model.segments.get(&id).map(Arc::as_ref)
+    }
+
+    pub(super) fn journal_segments(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> impl Iterator<Item = (&u64, &Arc<SegmentMeta>)> {
+        self.model.segments.range(range)
+    }
+
+    pub(super) fn recency_ceiling(&self) -> Option<Address> {
+        self.model
+            .segments
+            .last_key_value()
+            .map(|(&id, segment)| (id, segment.bytes))
+    }
+
+    pub(super) fn retired_offsets(
+        &self,
+        segment: u64,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = u64> + '_ {
+        self.retired_addresses
+            .range((segment, start)..(segment, end))
+            .map(|(&(_, offset), _)| offset)
+    }
+
+    pub(super) fn retired_key_at(&self, address: Address) -> Option<&SmallKey> {
+        self.retired_addresses.get(&address)
+    }
+
+    pub(super) fn has_recency(&self) -> bool {
+        self.recency.is_some()
+    }
+
+    pub(super) fn init_recency(&mut self) {
+        self.recency = Some(super::recency::Recency::new(&self.model));
+    }
+
+    pub(super) fn mark_access_durable(&mut self, segment: u64, end: u64) {
+        if let Some(recency) = &mut self.recency {
+            recency.mark_durable(segment, end);
+        }
+    }
+
     pub fn hash(&self, key: &dyn SmallIdentity) -> u32 {
         super::records::key_hash(key)
     }
@@ -406,6 +492,13 @@ impl Catalog {
         self.lookup.rebuild(count, |_| unreachable!());
     }
 
+    fn add_visible(&mut self, stream: usize, count: usize, admit: bool) {
+        *self.live.entry(stream).or_default() += count;
+        if admit {
+            self.shared.live_count.fetch_add(count, Relaxed);
+        }
+    }
+
     pub fn restore_segment(
         &mut self,
         segment: u64,
@@ -456,8 +549,7 @@ impl Catalog {
         if count != 0 {
             self.files.insert(segment, file);
             self.publish_segment(segment);
-            *self.live.entry(meta.slot).or_default() += count;
-            self.shared.live_count.fetch_add(count, Relaxed);
+            self.add_visible(meta.slot, count, true);
         }
         if compact {
             self.compact_streams.insert(meta.slot);
@@ -587,7 +679,7 @@ impl Catalog {
                         }
                         let policy = self.policy.remove(&address).or_else(|| {
                             let access = location.access.as_ref()?;
-                            let state = *access.small()?.state.lock().unwrap();
+                            let state = access.small()?.policy_state();
                             Some(PolicyEntry {
                                 state,
                                 access: access.clone(),

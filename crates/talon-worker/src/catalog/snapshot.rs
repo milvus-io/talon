@@ -3,13 +3,14 @@
 use super::{
     codec::{put_text, Input},
     model::{invalid, Intent, State},
-    rows::{Slab, StoreKind},
-    DiskId,
+    rows::Slab,
+    DiskId, StoreKind,
 };
 use crate::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};
 use std::collections::{hash_map::Entry, HashMap};
 use std::io;
+use std::sync::Arc;
 
 const HEADER: u8 = 0x90;
 const ROWS: u8 = 0x91;
@@ -34,7 +35,7 @@ pub(super) struct Header {
 pub(super) struct Snapshot {
     header: Option<Header>,
     slabs: std::vec::IntoIter<Slab>,
-    pending: std::vec::IntoIter<(u64, Intent)>,
+    pending: std::vec::IntoIter<(u64, Arc<Intent>)>,
     slot: usize,
     after: Option<u32>,
     written: usize,
@@ -43,26 +44,22 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) fn new(state: &State) -> Self {
         let pending = state.live.pending.read().unwrap();
-        let pending = &pending.transactions;
         let directory = state.live.directory.read().unwrap();
         let mut slabs: Vec<_> = directory.rows.slabs().collect();
         let overlap: Slab = directory.rows.overlap().map(Some).collect();
         if !overlap.is_empty() {
             slabs.push(overlap);
         }
+        let intents = pending.snapshot();
         Self {
             header: Some(Header {
                 whole: state.stores.contains_key("whole"),
                 page_size: state.stores.get("paged").map_or(0, |store| store.page_size),
                 blocks: 0,
-                pending: pending.len() as u64,
+                pending: intents.len() as u64,
             }),
             slabs: slabs.into_iter(),
-            pending: pending
-                .iter()
-                .map(|(&id, intent)| (id, (**intent).clone()))
-                .collect::<Vec<_>>()
-                .into_iter(),
+            pending: intents.into_iter(),
             slot: 0,
             after: None,
             written: 0,

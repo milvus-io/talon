@@ -5,21 +5,18 @@ use crate::index::{CheckpointContended, CheckpointLock};
 use crate::page_access_shard::{
     Address, CheckpointTooLarge, JournalState, PAGE_BYTES, RECORD_HEADER,
 };
+use crate::page_state::{
+    PageAge, PageRow, PageWord, ACCESSED, CLOSED, DIRTY, ONE_READER, PINNED, RETRY, RETRY_SHIFT,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use talon_core::{BlockId, PageIndex};
 
 // Match the existing two-hex-digit disk directories. This also lets checkpoint
 // traversal retain only one directory's state at a time.
 pub(crate) const SHARDS: usize = 256;
-pub(crate) fn disk_shard(id: &BlockId) -> usize {
-    let mut hash = DefaultHasher::new();
-    id.hash(&mut hash);
-    (hash.finish() >> 56) as usize
-}
 const DIRECTORY_SHARDS: usize = 256;
 
 /// Active mutations share a gate for the exact block identity. Idle entries
@@ -94,90 +91,6 @@ pub(crate) struct PageMutationGuard {
     _directory: tokio::sync::OwnedRwLockReadGuard<()>,
     _gate: Arc<PageMutationGate>,
 }
-/// Anchored wall time: monotonic during a process, portable across restarts.
-pub(crate) struct AccessClock {
-    started: Instant,
-    unix_ms: u64,
-    #[cfg(test)]
-    test_now: std::sync::atomic::AtomicU64,
-}
-impl AccessClock {
-    pub fn new() -> Self {
-        Self {
-            #[cfg(test)]
-            test_now: std::sync::atomic::AtomicU64::new(0),
-            started: Instant::now(),
-            unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        }
-    }
-    pub fn now(&self) -> u64 {
-        #[cfg(test)]
-        {
-            let now = self.test_now.load(std::sync::atomic::Ordering::Relaxed);
-            if now != 0 {
-                return now;
-            }
-        }
-        self.unix_ms
-            .saturating_add(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64)
-    }
-    #[cfg(test)]
-    pub(crate) fn set(&self, now: u64) {
-        self.test_now
-            .store(now, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-// Pin counts move with these flags when the resident row is copied or moved.
-// Bits 6 through 8 belong to the eviction policy.
-const ONE_READER: u32 = 1 << 9;
-const PINNED: u32 = (u16::MAX as u32) * ONE_READER;
-const CLOSED: u32 = 1 << 1;
-const ACCESSED: u32 = 1 << 2;
-const DIRTY: u32 = 1 << 3;
-const RETRY_SHIFT: u32 = 4;
-const RETRY: u32 = 3 << RETRY_SHIFT;
-const UNKNOWN: u64 = u64::MAX;
-const UNTRACKED: u64 = u64::MAX - 1;
-
-#[derive(Default)]
-pub(crate) struct PageWord(pub(crate) AtomicU32);
-
-impl Clone for PageWord {
-    fn clone(&self) -> Self {
-        Self(AtomicU32::new(self.load(Ordering::Relaxed)))
-    }
-}
-
-impl std::ops::Deref for PageWord {
-    type Target = AtomicU32;
-    fn deref(&self) -> &AtomicU32 {
-        &self.0
-    }
-}
-
-pub(crate) struct PageAge(AtomicU64);
-
-impl Clone for PageAge {
-    fn clone(&self) -> Self {
-        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
-    }
-}
-
-impl PageAge {
-    pub(crate) fn unknown() -> Self {
-        Self(AtomicU64::new(UNKNOWN))
-    }
-
-    pub(crate) fn tracked(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != UNTRACKED
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct PageEntry {
     pub(crate) unit: crate::index::PageUnit,
@@ -220,52 +133,6 @@ impl PageRows {
         self.ages.remove(&page);
         let row = self.rows.get_mut(&page).expect("resident page");
         std::mem::take(row.state.0.get_mut())
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PageRow<'a> {
-    pub state: &'a PageWord,
-    pub age: Option<&'a PageAge>,
-}
-
-impl PageRow<'_> {
-    fn age(self) -> Option<u64> {
-        let time = self.age?.0.load(Ordering::Relaxed);
-        (time < UNTRACKED).then_some(time)
-    }
-
-    fn restore(self, access: Option<u64>) {
-        if let Some(age) = self.age.filter(|age| age.tracked()) {
-            age.0.store(
-                access.map_or(UNKNOWN, |t| t.min(UNTRACKED - 1)),
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    fn touch(self, now: u64) -> bool {
-        let Some(age) = self.age else { return false };
-        let mut old = age.0.load(Ordering::Relaxed);
-        let now = now.min(UNTRACKED - 1);
-        while old != UNTRACKED && (old == UNKNOWN || old < now) {
-            match age
-                .0
-                .compare_exchange_weak(old, now, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return self.state.fetch_or(DIRTY, Ordering::Relaxed) & DIRTY == 0,
-                Err(actual) => old = actual,
-            }
-        }
-        false
-    }
-
-    pub(crate) fn pinned(self) -> bool {
-        self.state.load(Ordering::Relaxed) & PINNED != 0
-    }
-
-    pub(crate) fn retry_pending(self) -> bool {
-        self.state.load(Ordering::Relaxed) & RETRY != 0
     }
 }
 
@@ -389,7 +256,7 @@ impl PageReadGuard {
         mut touch: impl FnMut(&PageWord, T),
     ) -> Option<Self> {
         let (first, access) = rows.next()?;
-        let work = &index.page_work;
+        let work = index.page_work();
         let ticket = {
             let mut active = work.operations(slot).lock().unwrap();
             if active.get((slot, BLOCK_CLAIM)).is_some() {
@@ -434,7 +301,7 @@ impl PageReadGuard {
     pub fn record_access(&self, now: u64) {
         assert_eq!(self.len, 1);
         self.index.with_page_slot(self.slot, |id, rows| {
-            let work = &self.index.page_work;
+            let work = self.index.page_work();
             let active = work.operations(self.slot).lock().unwrap();
             let Some(page) = active
                 .get((self.slot, self.ticket))
@@ -465,7 +332,7 @@ impl PageReadGuard {
 impl Drop for PageReadGuard {
     fn drop(&mut self) {
         self.index.with_page_slot(self.slot, |id, rows| {
-            let work = &self.index.page_work;
+            let work = self.index.page_work();
             let start = work
                 .operations(self.slot)
                 .lock()
@@ -572,7 +439,7 @@ impl PagedMutation {
 
     pub fn cleanup_finished(&self) {
         self.index.with_pages(&self.id, true, |slot, _| {
-            self.index.page_work.clear_pending(slot)
+            self.index.page_work().clear_pending(slot)
         });
     }
 
@@ -607,35 +474,13 @@ impl PagedMutation {
         self.index.with_pages(&self.id, true, |slot, rows| {
             let Some(row) = rows.get(page.0) else { return };
             if fill {
-                self.record_fill(slot, page, row, access, now);
+                self.index
+                    .page_work()
+                    .record_fill(&self.id, slot, page, row, access, now);
             } else {
                 row.restore(access);
             }
         });
-    }
-
-    fn record_fill(
-        &self,
-        slot: usize,
-        page: PageIndex,
-        row: PageRow<'_>,
-        access: Option<u64>,
-        now: u64,
-    ) {
-        if access.is_some_and(|access| row.touch(access)) {
-            self.index.page_work.mark(&self.id, slot, now, false);
-        }
-        // Readers can pin and touch concurrently. Retry scheduling and
-        // checkpoint cuts that consume row state take the exclusive borrow.
-        let state = row
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |flags| {
-                Some((flags & !RETRY) | ACCESSED)
-            })
-            .unwrap();
-        if state & RETRY != 0 {
-            self.index.page_work.cancel_retry(slot, page.0);
-        }
     }
 
     /// Under the fill gate, register the published page and pin it for both
@@ -648,7 +493,14 @@ impl PagedMutation {
         self.index
             .with_pages(&self.id, false, |slot, rows| {
                 let row = rows.get(page.0)?;
-                self.record_fill(slot, page, row, now, now.unwrap_or_default());
+                self.index.page_work().record_fill(
+                    &self.id,
+                    slot,
+                    page,
+                    row,
+                    now,
+                    now.unwrap_or_default(),
+                );
                 let read = PageReadGuard::acquire(
                     &self.index,
                     slot,
@@ -657,11 +509,7 @@ impl PagedMutation {
                     |_, ()| {},
                 );
                 let pin = row.state.admitted().then(|| {
-                    crate::eviction::LruPin::compact(
-                        self.index
-                            .compact
-                            .guard(slot, crate::eviction::UnitKind::Page(page)),
-                    )
+                    crate::eviction::LruPin::compact(self.index.pin_catalog_page(slot, page))
                 });
                 Some((read, pin))
             })
@@ -707,40 +555,21 @@ impl PagedMutation {
         reason: usize,
         flags: u32,
     ) -> Option<GcCandidate> {
-        if flags & (CLOSED | PINNED) != 0 {
-            return None;
-        }
-        let work = &self.index.page_work;
-        let mut active = work.operations(slot).lock().unwrap();
-        if active.get((slot, BLOCK_CLAIM)).is_some() {
-            return None;
-        }
-        state
-            .compare_exchange(
-                flags,
-                flags & !ACCESSED,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .ok()?;
-        let identity = work.next_identity();
-        active.insert((slot, u64::from(page)), identity);
+        let lease = self
+            .index
+            .page_work()
+            .select_page(slot, page, state, flags)?;
         Some(GcCandidate {
             block: self.clone(),
             page: PageIndex(page),
-            lease: Arc::new(PageSelection {
-                work: work.clone(),
-                slot,
-                page,
-                identity,
-            }),
+            lease: Arc::new(lease),
             reason,
         })
     }
 
     pub fn claim(&self, c: &GcCandidate, now: u64, tti: Option<u64>) -> bool {
-        let work = &self.index.page_work;
-        if !Arc::ptr_eq(work, &c.lease.work) {
+        let work = self.index.page_work();
+        if !c.lease.belongs_to(work) {
             return false;
         }
         self.index
@@ -748,59 +577,26 @@ impl PagedMutation {
                 let Some(row) = rows.get(c.page.0) else {
                     return false;
                 };
-                let mut active = work.operations(slot).lock().unwrap();
-                let flags = row.state.load(Ordering::Acquire);
-                if active.get((slot, BLOCK_CLAIM)).is_some()
-                    || !c.lease.current(&active, slot)
-                    || flags & (CLOSED | PINNED | ACCESSED) != 0
-                    || tti.is_some_and(|tti| !expired(row.age(), now, tti))
-                {
-                    return false;
-                }
-                if row
-                    .state
-                    .compare_exchange(flags, flags | CLOSED, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-                {
-                    return false;
-                }
-                active.remove((slot, u64::from(c.page.0)));
-                active.insert(
-                    (slot, FIRST_CLOSED_PAGE + u64::from(c.page.0)),
-                    c.lease.identity,
-                );
-                true
+                work.claim_page(slot, row, &c.lease, now, tti)
             })
             .unwrap_or(false)
     }
 
     pub fn abort(&self, c: &GcCandidate, reason: usize) {
-        let work = &self.index.page_work;
-        if !Arc::ptr_eq(work, &c.lease.work) {
+        let work = self.index.page_work();
+        if !c.lease.belongs_to(work) {
             return;
         }
         self.index.with_pages(&self.id, true, |slot, rows| {
             let Some(row) = rows.get(c.page.0) else {
                 return;
             };
-            let mut active = work.operations(slot).lock().unwrap();
-            let key = (slot, FIRST_CLOSED_PAGE + u64::from(c.page.0));
-            if slot == c.lease.slot && active.get(key) == Some(c.lease.identity) {
-                row.state
-                    .fetch_update(Ordering::Release, Ordering::Relaxed, |flags| {
-                        Some((flags & !(CLOSED | RETRY)) | ((reason as u32 + 1) << RETRY_SHIFT))
-                    })
-                    .unwrap();
-                active.remove(key);
-                active.insert((slot, u64::from(c.page.0)), c.lease.identity);
-                drop(active);
-                work.schedule_retry(slot, c.page.0);
-            }
+            work.abort_page(slot, row, &c.lease, reason);
         });
     }
 
     pub fn claim_all_pages(&self) -> Option<BlockPageClaim> {
-        let mut claim = BlockPageClaim::new(self.index.page_work.clone());
+        let mut claim = BlockPageClaim::new(self.index.page_work().clone());
         // The exclusive directory (standalone: page table) borrow serializes
         // this check with complete range pin and release, while the stripe
         // separates pending GC selections from reads and claimed deletions.
@@ -814,7 +610,7 @@ impl PagedMutation {
         &self,
         candidate: &crate::eviction::StaleBlockCandidate,
     ) -> Option<(BlockPageClaim, u64)> {
-        let mut claim = BlockPageClaim::new(self.index.page_work.clone());
+        let mut claim = BlockPageClaim::new(self.index.page_work().clone());
         let bytes = self
             .index
             .try_claim_catalog_ownership(candidate, |slot, len| claim.acquire(slot, len, true))?;
@@ -831,7 +627,7 @@ impl PagedMutation {
     pub fn dirty(&self) -> Option<(u64, bool)> {
         self.index.with_pages(&self.id, false, |slot, _| {
             self.index
-                .page_work
+                .page_work()
                 .shard(disk_shard_key(&self.id))
                 .lock()
                 .unwrap()
@@ -1030,6 +826,10 @@ struct PageSelection {
 }
 
 impl PageSelection {
+    fn belongs_to(&self, work: &Arc<PageWork>) -> bool {
+        Arc::ptr_eq(&self.work, work)
+    }
+
     fn current(&self, active: &ActivePages, slot: usize) -> bool {
         self.slot == slot && active.get((slot, u64::from(self.page))) == Some(self.identity)
     }
@@ -1166,6 +966,111 @@ impl Default for PageWork {
     }
 }
 impl PageWork {
+    fn select_page(
+        self: &Arc<Self>,
+        slot: usize,
+        page: u32,
+        state: &PageWord,
+        flags: u32,
+    ) -> Option<PageSelection> {
+        if flags & (CLOSED | PINNED) != 0 {
+            return None;
+        }
+        let mut active = self.operations(slot).lock().unwrap();
+        if active.get((slot, BLOCK_CLAIM)).is_some() {
+            return None;
+        }
+        state
+            .compare_exchange(
+                flags,
+                flags & !ACCESSED,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        let identity = self.next_identity();
+        active.insert((slot, u64::from(page)), identity);
+        Some(PageSelection {
+            work: self.clone(),
+            slot,
+            page,
+            identity,
+        })
+    }
+
+    fn claim_page(
+        &self,
+        slot: usize,
+        row: PageRow<'_>,
+        lease: &PageSelection,
+        now: u64,
+        tti: Option<u64>,
+    ) -> bool {
+        let mut active = self.operations(slot).lock().unwrap();
+        let flags = row.state.load(Ordering::Acquire);
+        if active.get((slot, BLOCK_CLAIM)).is_some()
+            || !lease.current(&active, slot)
+            || flags & (CLOSED | PINNED | ACCESSED) != 0
+            || tti.is_some_and(|tti| !expired(row.age(), now, tti))
+        {
+            return false;
+        }
+        if row
+            .state
+            .compare_exchange(flags, flags | CLOSED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        active.remove((slot, u64::from(lease.page)));
+        active.insert(
+            (slot, FIRST_CLOSED_PAGE + u64::from(lease.page)),
+            lease.identity,
+        );
+        true
+    }
+
+    fn abort_page(&self, slot: usize, row: PageRow<'_>, lease: &PageSelection, reason: usize) {
+        let mut active = self.operations(slot).lock().unwrap();
+        let key = (slot, FIRST_CLOSED_PAGE + u64::from(lease.page));
+        if slot == lease.slot && active.get(key) == Some(lease.identity) {
+            row.state
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |flags| {
+                    Some((flags & !(CLOSED | RETRY)) | ((reason as u32 + 1) << RETRY_SHIFT))
+                })
+                .unwrap();
+            active.remove(key);
+            active.insert((slot, u64::from(lease.page)), lease.identity);
+            drop(active);
+            self.schedule_retry(slot, lease.page);
+        }
+    }
+
+    fn record_fill(
+        &self,
+        id: &BlockKey,
+        slot: usize,
+        page: PageIndex,
+        row: PageRow<'_>,
+        access: Option<u64>,
+        now: u64,
+    ) {
+        if access.is_some_and(|access| row.touch(access)) {
+            self.mark(id, slot, now, false);
+        }
+        // Readers can pin and touch concurrently. Retry scheduling and
+        // checkpoint cuts that consume row state take the exclusive borrow.
+        let state = row
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |flags| {
+                Some((flags & !RETRY) | ACCESSED)
+            })
+            .unwrap();
+        if state & RETRY != 0 {
+            self.cancel_retry(slot, page.0);
+        }
+    }
+
     pub(crate) fn tracking(&self) -> bool {
         self.track_access.load(Ordering::Acquire)
     }
@@ -1262,6 +1167,21 @@ impl PageWork {
         let mut pending = self.pending.lock().unwrap();
         pending.entry(slot).or_default().retries.insert(page);
         self.has_pending.store(true, Ordering::Relaxed);
+    }
+
+    fn scan_pending(&self, slot: usize, retry_from: Option<u32>, limit: usize) -> (bool, Vec<u32>) {
+        let pending = self.pending.lock().unwrap();
+        pending.get(&slot).map_or((false, Vec::new()), |pending| {
+            let retries = retry_from.map_or_else(Vec::new, |start| {
+                pending
+                    .retries
+                    .range(start..)
+                    .copied()
+                    .take(limit)
+                    .collect()
+            });
+            (pending.cleanup, retries)
+        })
     }
 
     pub(crate) fn cancel_retry(&self, slot: usize, page: u32) {
@@ -1476,7 +1396,7 @@ impl PageLifecycle {
     }
 
     pub fn tracks_access(&self) -> bool {
-        self.index.page_work.tracking()
+        self.index.page_work().tracking()
     }
 
     pub fn directory_gate(&self, digest: u64) -> Arc<tokio::sync::RwLock<()>> {
@@ -1534,24 +1454,14 @@ impl PageLifecycle {
                 if slot != start_slot {
                     cursor.page = 0;
                 }
-                let (cleanup, retries) = {
-                    let pending = self.index.page_work.pending.lock().unwrap();
-                    pending.get(&slot).map_or((false, Vec::new()), |pending| {
-                        let retries = if tti.is_none() {
-                            u32::try_from(cursor.page).ok().map_or(Vec::new(), |start| {
-                                pending
-                                    .retries
-                                    .range(start..)
-                                    .copied()
-                                    .take(budget + 1)
-                                    .collect()
-                            })
-                        } else {
-                            Vec::new()
-                        };
-                        (pending.cleanup, retries)
-                    })
-                };
+                let retry_from = tti
+                    .is_none()
+                    .then(|| u32::try_from(cursor.page).ok())
+                    .flatten();
+                let (cleanup, retries) =
+                    self.index
+                        .page_work()
+                        .scan_pending(slot, retry_from, budget + 1);
                 if cleanup {
                     report.empty.push(self.mutation(id.clone()));
                     return false;
@@ -1615,7 +1525,7 @@ impl PageLifecycle {
             } else if start_slot < ceiling {
                 let slot = self
                     .index
-                    .page_work
+                    .page_work()
                     .pending
                     .lock()
                     .unwrap()
@@ -1693,7 +1603,7 @@ impl PageLifecycle {
         shard: usize,
         lock: CheckpointLock,
     ) -> Result<std::sync::MutexGuard<'_, CheckpointShard>, CheckpointContended> {
-        let state = self.index.page_work.shard(shard);
+        let state = self.index.page_work().shard(shard);
         lock.lock(|| state.lock(), || state.try_lock())
     }
 
@@ -1892,12 +1802,12 @@ impl PageLifecycle {
     }
 
     pub fn set_checkpoint_journal(&self, shard: usize, journal: JournalState) {
-        self.index.page_work.shard(shard).lock().unwrap().journal = journal;
+        self.index.page_work().shard(shard).lock().unwrap().journal = journal;
     }
 
     pub fn require_checkpoint_rebuild(&self, shard: usize) {
         self.index
-            .page_work
+            .page_work()
             .shard(shard)
             .lock()
             .unwrap()
@@ -1906,7 +1816,7 @@ impl PageLifecycle {
     }
 
     pub fn checkpoint_finished(&self, shard: usize, membership: u64) {
-        let mut work = self.index.page_work.shard(shard).lock().unwrap();
+        let mut work = self.index.page_work().shard(shard).lock().unwrap();
         work.checkpointed_membership = membership;
         // Taking the last dirty group can leave an empty B-tree root. Release
         // its allocation once the checkpoint owns no dirty work to retry.
@@ -1920,13 +1830,18 @@ impl PageLifecycle {
     }
 
     pub fn checkpoint_recovered(&self, shard: usize) {
-        self.index.page_work.shard(shard).lock().unwrap().membership += 1;
+        self.index
+            .page_work()
+            .shard(shard)
+            .lock()
+            .unwrap()
+            .membership += 1;
     }
 
     pub fn checkpoint_backlog(&self) -> (usize, usize) {
         let mut removals = 0;
         let mut rebuilds = 0;
-        if let Some(shards) = self.index.page_work.shards.get() {
+        if let Some(shards) = self.index.page_work().shards.get() {
             for shard in shards.iter() {
                 let work = shard.lock().unwrap();
                 removals += work.removed.len();
@@ -1944,7 +1859,7 @@ impl PageLifecycle {
         let mut oldest: Option<u64> = None;
         for shard in self
             .index
-            .page_work
+            .page_work()
             .shards
             .get()
             .into_iter()
@@ -2072,7 +1987,7 @@ impl Drop for PageSnapshot {
             if rows.address(id) == self.address {
                 retry
                     .index
-                    .page_work
+                    .page_work()
                     .mark(id, retry.slot, retry.oldest, true);
             }
         });
@@ -2083,6 +1998,7 @@ impl Drop for PageSnapshot {
 mod tests {
     use super::*;
     use crate::page_access_shard::MAX_BYTES;
+    use crate::{clock::AccessClock, storage_address::disk_shard};
     use std::sync::Barrier;
     use talon_core::{Backend, ObjectId, Version};
 
@@ -2192,6 +2108,36 @@ mod tests {
             id.offset = offset;
             assert_eq!(disk_shard(&id), disk_shard_key(&BlockKey::new(&id)));
         }
+    }
+
+    #[test]
+    fn fill_clears_an_aborted_claim_without_regressing_access_age() {
+        let life = PageLifecycle::new();
+        let block = life.block(&id());
+        let page = PageIndex(0);
+        block.register_fixture(page, Some(20), 20, true);
+        let candidate = block.candidate(page).unwrap();
+        assert!(block.claim(&candidate, 40, None));
+        block.abort(&candidate, 1);
+
+        block.register(page, Some(10), 41, true);
+        assert_eq!(block.last_access(page.0), Some(20));
+        block
+            .index
+            .with_pages(&block.id, false, |slot, rows| {
+                assert!(!rows.get(page.0).unwrap().retry_pending());
+                assert!(block
+                    .index
+                    .page_work()
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .get(&slot)
+                    .is_none());
+            })
+            .unwrap();
+        assert!(!block.claim(&candidate, 42, None));
+        assert!(block.acquire(page).is_some());
     }
 
     #[test]
@@ -2946,7 +2892,7 @@ mod tests {
         );
         assert!(
             life.index
-                .page_work
+                .page_work()
                 .shard(shard)
                 .lock()
                 .unwrap()

@@ -6,7 +6,7 @@
 mod access;
 mod catalog;
 pub(crate) mod key;
-pub(crate) mod lookup;
+use crate::lookup;
 pub(crate) mod policy;
 mod recency;
 pub(crate) use access::DirtyAccess;
@@ -521,7 +521,7 @@ impl SegmentStore {
             appends_drained: tokio::sync::Notify::new(),
             append_slots: tokio::sync::Semaphore::new(32),
             entries: Arc::new(RwLock::new(directory::Directory::new(
-                journal.model.clone(),
+                journal.catalog().clone(),
                 slot,
             ))),
             readers: journal.readers.clone(),
@@ -811,7 +811,7 @@ impl SegmentStore {
         format::validate_key(&id.view())?;
         // A tombstone must be either included in the sealing fsync or synced
         // after publication. Serialize logical publication with seal/relocation.
-        use crate::runtime::before_deadline;
+        use crate::clock::before_deadline;
         let Some(_publication) = before_deadline(deadline, self.publication.lock()).await else {
             return Ok(None);
         };
@@ -993,7 +993,7 @@ impl SegmentStore {
             (old, entries, cost)
         };
         let tracks_access = !entries.is_empty() && relocation == access::Relocation::Tracked;
-        let access = &self.journal.access;
+        let access = self.journal.access();
         let access_bytes = if tracks_access {
             access.relocation_bytes(entries.len())
         } else {
@@ -1003,15 +1003,12 @@ impl SegmentStore {
             budget.bytes(cost as usize + access_bytes).await;
         }
 
-        // Keep the generation stable through Replace. If a full checkpoint
-        // published the first base while admission waited, pace before retrying.
+        // Keep the generation stable through Replace, pacing again if the
+        // first base was published while waiting for admission.
         let access_relocation = if tracks_access {
-            let mut generation = access.relocation.read().await;
-            if let Some(budget) = budget.filter(|_| access_bytes == 0 && access.has_base()) {
-                drop(generation);
-                budget.bytes(access.relocation_bytes(entries.len())).await;
-                generation = access.relocation.read().await;
-            }
+            let generation = access
+                .hold_relocation_generation(access_bytes, entries.len(), budget)
+                .await;
             if !access.relocation_appendable() {
                 self.state.lock().await.compaction_deletes = None;
                 return Ok(false);
@@ -1038,9 +1035,9 @@ impl SegmentStore {
         let age_source = staged
             .as_ref()
             .filter(|_| tracks_access)
-            .map(|_| access::Relocating::new(&self.journal.model, old));
+            .map(|_| recency::Relocating::new(self.journal.catalog(), old));
         let access_persisted = if let Some(copy) = staged.as_ref().filter(|_| tracks_access) {
-            match access::persist_relocation(&self.journal, old, copy).await {
+            match access.persist_relocation(&self.journal, old, copy).await {
                 Ok(persisted) => persisted,
                 Err(error) => {
                     // If access persistence fails, retire just the staged copy.

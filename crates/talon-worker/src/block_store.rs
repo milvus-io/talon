@@ -18,6 +18,7 @@
 mod journal_tests;
 
 use crate::catalog::{DiskId, StoreKind};
+use crate::data_error::cache_read_error;
 use crate::fd_cache::FdCache;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -615,15 +616,6 @@ impl ObjectStore for WholeBlockStore {
     }
 }
 
-/// Preserve cache-miss semantics across the native and portable file engines.
-pub(crate) fn cache_read_error(error: std::io::Error, label: String) -> Error {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        Error::NotFound(label)
-    } else {
-        error.into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,10 +758,10 @@ mod tests {
         let root = tmp_root();
         let store = WholeBlockStore::open(&root).unwrap();
         let first = block(1);
-        let shard = crate::page_lifecycle::disk_shard(&first);
+        let shard = crate::storage_address::disk_shard(&first);
         let sibling = (4..)
             .map(block)
-            .find(|id| crate::page_lifecycle::disk_shard(id) == shard)
+            .find(|id| crate::storage_address::disk_shard(id) == shard)
             .unwrap();
         let committed = [
             (first, Bytes::from_static(b"one")),

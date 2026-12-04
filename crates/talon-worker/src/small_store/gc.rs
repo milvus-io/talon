@@ -193,21 +193,143 @@ impl SmallGcCandidate {
         let ticket = &self.ticket;
         let catalog = ticket.catalog.upgrade()?;
         let mut catalog = catalog.write().unwrap();
-        let retries = &catalog.ownership.as_ref()?.retries;
-        if catalog.shared.ownership.current() != epoch || retries.epoch != epoch {
+        catalog.observe_ownership(ticket, &self.unit, &mut self.retry_id, epoch)
+    }
+}
+
+impl Catalog {
+    fn init_ownership(&mut self) {
+        self.ownership = Some(Ownership::default());
+        // Recovered segments can need a supplement even without an event.
+        let dirty = if self.shared.live_count.load(Relaxed) != 0 {
+            DIRTY
+        } else {
+            0
+        };
+        self.shared.ownership.0.store(1 | dirty, Release);
+    }
+
+    fn take_superseded_retries(&mut self, limit: OwnershipLimit) -> Option<OwnershipRetries> {
+        let retries = &mut self.ownership.as_mut()?.retries;
+        if self.shared.ownership.current() != limit.epoch || retries.epoch == limit.epoch {
             return None;
         }
-        let address = *ticket.address.lock().unwrap();
-        let slot = ticket.visible_gc_slot(&catalog);
-        if let Some(id) = self.retry_id {
+        let old = std::mem::take(retries);
+        retries.epoch = limit.epoch;
+        Some(old)
+    }
+
+    fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
+        let retries = &self.ownership.as_ref().unwrap().retries;
+        self.shared.ownership.current() == limit.epoch
+            && retries.epoch == limit.epoch
+            && !retries.is_empty()
+    }
+
+    fn ownership_retry_candidates(
+        &self,
+        cursor: &mut u64,
+        limit: OwnershipLimit,
+        budget: usize,
+    ) -> (bool, Vec<SmallGcCandidate>) {
+        let retries = &self.ownership.as_ref().unwrap().retries;
+        if self.shared.ownership.current() != limit.epoch || retries.epoch != limit.epoch {
+            return (true, Vec::new());
+        }
+        let mut candidates = Vec::new();
+        let mut retries = retries.iter_from(*cursor);
+        for (id, address) in retries.by_ref().take(budget) {
+            *cursor = id + 1;
+            if let Some(mut candidate) = self.ownership_candidate_at(address) {
+                candidate.retry_id = Some(id);
+                candidates.push(candidate);
+            }
+        }
+        (retries.next().is_none(), candidates)
+    }
+
+    fn ownership_candidates(
+        &self,
+        cursor: &mut PublishedCursor,
+        first_epoch: u64,
+        limit: OwnershipLimit,
+        mut budget: usize,
+        owns: impl Fn(&BlockId) -> bool,
+    ) -> (bool, Vec<SmallGcCandidate>) {
+        let mut candidates = Vec::new();
+        let ownership = self.ownership.as_ref().expect("small ownership tracking");
+        if cursor.segment > limit.last_segment || self.shared.ownership.current() != limit.epoch {
+            return (true, candidates);
+        }
+        for (logical, physical) in self.published_segments(cursor.segment..=limit.last_segment) {
+            if budget == 0 {
+                return (false, candidates);
+            }
+            if cursor.enter_segment(logical, physical) {
+                budget -= 1;
+            }
+            let default = SegmentAdmission::default();
+            let admission = ownership.segments.get(&physical).unwrap_or(&default);
+            if admission.epoch >= first_epoch {
+                let records = &self.segment(physical).unwrap().records;
+                let end = admission
+                    .cutoff
+                    .filter(|_| admission.epoch == limit.epoch)
+                    .unwrap_or(u64::MAX)
+                    .max(cursor.offset);
+                let mut rows = (records.position(cursor.offset)..records.position(end))
+                    .map(|row| records.offset_at(row))
+                    .peekable();
+                let mut retired = self
+                    .retired_offsets(physical, cursor.offset, end)
+                    .peekable();
+                while let Some(offset) =
+                    rows.peek().into_iter().chain(retired.peek()).min().copied()
+                {
+                    if budget == 0 {
+                        return (false, candidates);
+                    }
+                    budget -= 1;
+                    cursor.offset = offset + 1;
+                    if rows.peek() == Some(&offset) {
+                        rows.next();
+                    }
+                    if retired.peek() == Some(&offset) {
+                        retired.next();
+                    }
+                    if let Some(candidate) = self
+                        .ownership_candidate_at_if((physical, offset), |unit| !owns(unit.block()))
+                    {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            cursor.segment = logical + 1;
+        }
+        (true, candidates)
+    }
+
+    fn observe_ownership(
+        &mut self,
+        ticket: &Arc<SmallAccess>,
+        unit: &CacheUnit,
+        retry_id: &mut Option<u64>,
+        epoch: u64,
+    ) -> Option<u64> {
+        let retries = &self.ownership.as_ref()?.retries;
+        if self.shared.ownership.current() != epoch || retries.epoch != epoch {
+            return None;
+        }
+        let address = ticket.address();
+        let slot = ticket.visible_gc_slot(self);
+        if let Some(id) = *retry_id {
             if !retries.contains(id, address) {
                 return None;
             }
         } else {
             let retained = || {
-                catalog
-                    .retired
-                    .get(&self.unit as &dyn SmallIdentity)
+                self.retired
+                    .get(unit as &dyn SmallIdentity)
                     .filter(|entry| entry.live)
                     .and_then(|entry| entry.policy.as_ref()?.access.small())
                     .is_some_and(|current| Arc::ptr_eq(current, ticket))
@@ -217,14 +339,12 @@ impl SmallGcCandidate {
             }
             // Register under the same lock as the first observation. Re-admission
             // can revoke the work even while this attempt waits for delete credit.
-            let retries = &mut catalog.ownership.as_mut().unwrap().retries;
-            self.retry_id = Some(retries.register(address));
+            let retries = &mut self.ownership.as_mut().unwrap().retries;
+            *retry_id = Some(retries.register(address));
         }
-        ticket.watch_gc(&catalog, slot?)
+        ticket.watch_gc(self, slot?)
     }
-}
 
-impl Catalog {
     fn gc_candidate(&self, slot: usize, unit: CacheUnit) -> SmallGcCandidate {
         let (address, record) = self.metadata(self.lookup.handle(slot)).unwrap();
         let access = self.compact_access(slot, address, record.stored_len());
@@ -243,7 +363,7 @@ impl Catalog {
         address: Address,
         eligible: impl FnOnce(&CacheUnit) -> bool,
     ) -> Option<SmallGcCandidate> {
-        if let Some(key) = self.retired_addresses.get(&address) {
+        if let Some(key) = self.retired_key_at(address) {
             let unit = key.view().cache_unit();
             if !eligible(&unit) {
                 return None;
@@ -292,7 +412,7 @@ impl SmallAccess {
     /// Arm the watch under the catalog lock. Consecutive observations share
     /// the same revision until a hit or a re-admission clears the watch.
     fn watch_gc(&self, catalog: &Catalog, slot: usize) -> Option<u64> {
-        if self.state.lock().unwrap().pins != 0 {
+        if self.policy_state().pins != 0 {
             return None;
         }
         let (_, value) = catalog.recency_at(slot)?;
@@ -305,33 +425,6 @@ impl SmallAccess {
     pub(crate) fn gc_is_current(&self, revision: u64) -> bool {
         self.gc_is_current_for_unlink(revision, false)
     }
-
-    pub(super) fn gc_is_current_for_unlink(&self, revision: u64, nonblocking: bool) -> bool {
-        let Some(catalog) = self.catalog.upgrade() else {
-            return false;
-        };
-        let Some(catalog) = super::read_for_unlink(&catalog, nonblocking) else {
-            return false;
-        };
-        let Some(slot) = self.slot_for_unlink(&catalog, nonblocking) else {
-            return false;
-        };
-        if catalog.lookup.flags(slot) & VISIBLE == 0 {
-            return false;
-        }
-        let state = if nonblocking {
-            crate::lock::uncontended(self.state.try_lock())
-        } else {
-            Some(self.state.lock().unwrap())
-        };
-        state.is_some_and(|state| {
-            state.pins == 0
-                && self.gc_revision.load(Relaxed) == revision
-                && catalog
-                    .recency_at(slot)
-                    .is_some_and(|(_, value)| Recency::gc_unchanged(value))
-        })
-    }
 }
 
 impl SmallObjectStore {
@@ -340,7 +433,7 @@ impl SmallObjectStore {
         std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::channel();
             let result = {
-                let _catalog = self.journal.model.0.write().unwrap();
+                let _catalog = self.journal.catalog().0.write().unwrap();
                 scope.spawn(move || send.send(work()).ok());
                 receive.recv_timeout(std::time::Duration::from_secs(2))
             };
@@ -350,7 +443,7 @@ impl SmallObjectStore {
 
     #[cfg(test)]
     pub(crate) fn packed_access_time(&self, key: &dyn SmallIdentity, set: Option<u64>) -> u64 {
-        let catalog = self.journal.model.0.write().unwrap();
+        let catalog = self.journal.catalog().0.write().unwrap();
         let slot = catalog.find(key, VISIBLE).unwrap();
         let (recency, value) = catalog.recency_at(slot).unwrap();
         if let Some(timestamp) = set {
@@ -361,47 +454,45 @@ impl SmallObjectStore {
 
     #[cfg(test)]
     pub(crate) fn ownership_retry_count(&self) -> usize {
-        let catalog = self.journal.model.0.read().unwrap();
+        let catalog = self.journal.catalog().0.read().unwrap();
         catalog.ownership.as_ref().unwrap().retries.len()
     }
 
     #[cfg(test)]
     pub(crate) fn catalog_revision(&self) -> u64 {
-        self.journal.model.0.read().unwrap().revision.load(Relaxed)
+        self.journal
+            .catalog()
+            .0
+            .read()
+            .unwrap()
+            .revision
+            .load(Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) fn live_ticket_count(&self) -> usize {
-        self.journal.model.0.read().unwrap().tickets.len()
+        self.journal.catalog().0.read().unwrap().tickets.len()
     }
 
     #[cfg(test)]
     pub(crate) fn assert_no_resident_policy_allocations(&self) {
-        let catalog = self.journal.model.0.read().unwrap();
+        let catalog = self.journal.catalog().0.read().unwrap();
         assert_eq!(catalog.policy.capacity(), 0);
         assert_eq!(catalog.access.capacity(), 0);
         assert_eq!(catalog.tickets.capacity(), 0);
     }
 
     pub(crate) fn init_ownership(&self) {
-        let mut catalog = self.journal.model.0.write().unwrap();
-        catalog.ownership = Some(Ownership::default());
-        // Recovered segments can need a supplement even without an event.
-        let dirty = if self.len() != 0 { DIRTY } else { 0 };
-        catalog.shared.ownership.0.store(1 | dirty, Release);
+        self.journal.catalog().0.write().unwrap().init_ownership();
     }
 
     pub(crate) fn ownership_limit(&self, event: bool) -> Option<OwnershipLimit> {
-        let shared = &self.journal.model.1;
+        let shared = &self.journal.catalog().1;
         let epoch = shared.ownership.capture(event)?;
         Some(OwnershipLimit {
             epoch,
             last_segment: shared.last_publication.load(Acquire),
         })
-    }
-
-    pub(crate) fn ownership_is_current(&self, limit: OwnershipLimit) -> bool {
-        self.journal.model.1.ownership.current() == limit.epoch
     }
 
     // The collector takes ownership of old maps after leaving the membership
@@ -410,20 +501,21 @@ impl SmallObjectStore {
         &self,
         limit: OwnershipLimit,
     ) -> Option<OwnershipRetries> {
-        let mut catalog = self.journal.model.0.write().unwrap();
-        let retries = &mut catalog.ownership.as_mut()?.retries;
-        if !self.ownership_is_current(limit) || retries.epoch == limit.epoch {
-            return None;
-        }
-        let old = std::mem::take(retries);
-        retries.epoch = limit.epoch;
-        Some(old)
+        self.journal
+            .catalog()
+            .0
+            .write()
+            .unwrap()
+            .take_superseded_retries(limit)
     }
 
     pub(crate) fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
-        let catalog = self.journal.model.0.read().unwrap();
-        let retries = &catalog.ownership.as_ref().unwrap().retries;
-        self.ownership_is_current(limit) && retries.epoch == limit.epoch && !retries.is_empty()
+        self.journal
+            .catalog()
+            .0
+            .read()
+            .unwrap()
+            .has_ownership_retries(limit)
     }
 
     pub(crate) fn ownership_retry_candidates(
@@ -432,21 +524,12 @@ impl SmallObjectStore {
         limit: OwnershipLimit,
         budget: usize,
     ) -> (bool, Vec<SmallGcCandidate>) {
-        let catalog = self.journal.model.0.read().unwrap();
-        let retries = &catalog.ownership.as_ref().unwrap().retries;
-        if !self.ownership_is_current(limit) || retries.epoch != limit.epoch {
-            return (true, Vec::new());
-        }
-        let mut candidates = Vec::new();
-        let mut retries = retries.iter_from(*cursor);
-        for (id, address) in retries.by_ref().take(budget) {
-            *cursor = id + 1;
-            if let Some(mut candidate) = catalog.ownership_candidate_at(address) {
-                candidate.retry_id = Some(id);
-                candidates.push(candidate);
-            }
-        }
-        (retries.next().is_none(), candidates)
+        self.journal
+            .catalog()
+            .0
+            .read()
+            .unwrap()
+            .ownership_retry_candidates(cursor, limit, budget)
     }
 
     pub(crate) fn ownership_candidates(
@@ -454,66 +537,15 @@ impl SmallObjectStore {
         cursor: &mut PublishedCursor,
         first_epoch: u64,
         limit: OwnershipLimit,
-        mut budget: usize,
+        budget: usize,
         owns: impl Fn(&BlockId) -> bool,
     ) -> (bool, Vec<SmallGcCandidate>) {
-        let catalog = self.journal.model.0.read().unwrap();
-        let mut candidates = Vec::new();
-        let ownership = catalog
-            .ownership
-            .as_ref()
-            .expect("small ownership tracking");
-        if cursor.segment > limit.last_segment || !self.ownership_is_current(limit) {
-            return (true, candidates);
-        }
-        for (logical, physical) in catalog.published_segments(cursor.segment..=limit.last_segment) {
-            if budget == 0 {
-                return (false, candidates);
-            }
-            if cursor.enter_segment(logical, physical) {
-                budget -= 1;
-            }
-            let default = SegmentAdmission::default();
-            let admission = ownership.segments.get(&physical).unwrap_or(&default);
-            if admission.epoch >= first_epoch {
-                let records = &catalog.segment(physical).unwrap().records;
-                let end = admission
-                    .cutoff
-                    .filter(|_| admission.epoch == limit.epoch)
-                    .unwrap_or(u64::MAX)
-                    .max(cursor.offset);
-                let mut rows = (records.position(cursor.offset)..records.position(end))
-                    .map(|row| records.offset_at(row))
-                    .peekable();
-                let mut retired = catalog
-                    .retired_addresses
-                    .range((physical, cursor.offset)..(physical, end))
-                    .map(|(&(_, offset), _)| offset)
-                    .peekable();
-                while let Some(offset) =
-                    rows.peek().into_iter().chain(retired.peek()).min().copied()
-                {
-                    if budget == 0 {
-                        return (false, candidates);
-                    }
-                    budget -= 1;
-                    cursor.offset = offset + 1;
-                    if rows.peek() == Some(&offset) {
-                        rows.next();
-                    }
-                    if retired.peek() == Some(&offset) {
-                        retired.next();
-                    }
-                    if let Some(candidate) = catalog
-                        .ownership_candidate_at_if((physical, offset), |unit| !owns(unit.block()))
-                    {
-                        candidates.push(candidate);
-                    }
-                }
-            }
-            cursor.segment = logical + 1;
-        }
-        (true, candidates)
+        self.journal
+            .catalog()
+            .0
+            .read()
+            .unwrap()
+            .ownership_candidates(cursor, first_epoch, limit, budget, owns)
     }
 
     pub(crate) fn stale_candidates(
@@ -525,8 +557,8 @@ impl SmallObjectStore {
         deletes: usize,
         due: impl Fn(ObjectRef<'_>) -> bool,
     ) -> (bool, Vec<(SmallGcCandidate, u64)>) {
-        let catalog = self.journal.model.0.read().unwrap();
-        if catalog.recency.is_none() {
+        let catalog = self.journal.catalog().0.read().unwrap();
+        if !catalog.has_recency() {
             return (true, Vec::new());
         }
         let mut candidates = Vec::new();
@@ -898,15 +930,14 @@ mod tests {
                 // Replace is journaled, but the payload still resolves through
                 // the published source until the locator swap.
                 let source = store.lookup_entry(&block(2)).unwrap().unwrap().segment();
-                assert!(!store
+                assert!(store
                     .journal
-                    .model
+                    .catalog()
                     .0
                     .read()
                     .unwrap()
-                    .model
-                    .segments
-                    .contains_key(&source));
+                    .active_segment(source)
+                    .is_none());
                 let (done, selected) = store.stale_candidates(&mut cursor, now, 1, 8, 8, |_| true);
                 assert!(done);
                 assert_eq!(
@@ -937,12 +968,14 @@ mod tests {
             store.delete(&block(n)).await.unwrap();
         }
         {
-            let catalog = store.journal.model.0.read().unwrap();
-            assert_eq!(catalog.model.segments.len(), EMPTY_SEGMENTS + 1);
+            let catalog = store.journal.catalog().0.read().unwrap();
+            assert_eq!(
+                catalog.journal_segments(0..=u64::MAX).count(),
+                EMPTY_SEGMENTS + 1
+            );
             assert!(catalog
-                .model
-                .segments
-                .values()
+                .journal_segments(0..=u64::MAX)
+                .map(|(_, segment)| segment)
                 .take(EMPTY_SEGMENTS)
                 .all(|segment| segment.records.slots() == 0));
         }

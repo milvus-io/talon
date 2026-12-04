@@ -1,7 +1,6 @@
 //! Advisory recency: coalesced dirty keys, a bounded delta log, and infrequent
 //! full checkpoints. Neither file establishes residency or stores payloads.
 mod compact;
-pub(super) use compact::persist_relocation;
 #[cfg(test)]
 mod tests;
 
@@ -156,6 +155,13 @@ struct DiskState {
     log_bytes: Option<u64>,
     full: bool,
 }
+impl DiskState {
+    fn needs_full(self) -> bool {
+        self.full
+            || self.log_bytes.unwrap_or(0) >= MIN_COMPACT_BYTES.max(self.snapshot_bytes.div_ceil(2))
+    }
+}
+
 impl Default for DiskState {
     fn default() -> Self {
         Self {
@@ -176,9 +182,9 @@ pub(super) enum Relocation {
 
 impl Relocation {
     pub(super) fn for_journal(journal: &journal::Journal) -> Self {
-        if journal.model.0.read().unwrap().recency.is_none() {
+        if !journal.catalog().0.read().unwrap().has_recency() {
             Self::Untracked
-        } else if journal.access.relocation_appendable() {
+        } else if journal.access().relocation_appendable() {
             Self::Tracked
         } else {
             Self::AwaitingRepair
@@ -193,7 +199,7 @@ impl Relocation {
 pub(super) struct Persistence {
     root: PathBuf,
     // A relocation keeps the generation stable through metadata Replace.
-    pub(super) relocation: tokio::sync::RwLock<()>,
+    relocation: tokio::sync::RwLock<()>,
     log_write: tokio::sync::Mutex<()>,
     disk: Mutex<DiskState>,
     bytes: AtomicU64,
@@ -219,6 +225,137 @@ impl Persistence {
 
     pub(super) fn allocated_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn state(&self) -> DiskState {
+        *self.disk.lock().unwrap()
+    }
+
+    fn checkpoint_interrupted(&self) {
+        self.disk.lock().unwrap().full = true;
+    }
+
+    fn record_checkpoint(&self, state: DiskState) {
+        *self.disk.lock().unwrap() = state;
+    }
+
+    fn mark_allocation_dirty(&self) {
+        self.allocation_dirty.store(true, Ordering::Relaxed);
+    }
+
+    async fn refresh_after_checkpoint(
+        &self,
+        flush: Flush<'_>,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.allocation_dirty.load(Ordering::Relaxed) {
+            return result;
+        }
+        let refresh = async {
+            let _log = flush.wait(self.log_write.lock()).await?;
+            self.refresh_allocated().await
+        };
+        result.and(refresh.await)
+    }
+
+    async fn reset_snapshot_log(&self, mut state: DiskState, magic: &[u8; 8]) -> io::Result<()> {
+        // The snapshot rename is visible. A retry must repair publication
+        // before appending to the new generation's log.
+        state.log_bytes = Some(0);
+        self.record_checkpoint(DiskState {
+            full: true,
+            ..state
+        });
+        create_log(&self.root, magic, state.generation).await?;
+        state.log_bytes = Some(HEADER);
+        state.full = false;
+        self.record_checkpoint(state);
+        Ok(())
+    }
+
+    pub(super) async fn hold_relocation_generation(
+        &self,
+        estimated_bytes: usize,
+        rows: usize,
+        budget: Option<&crate::background::BackgroundBudget>,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let mut generation = self.relocation.read().await;
+        if let Some(budget) = budget.filter(|_| estimated_bytes == 0 && self.has_base()) {
+            drop(generation);
+            budget.bytes(self.relocation_bytes(rows)).await;
+            generation = self.relocation.read().await;
+        }
+        generation
+    }
+
+    async fn write_keyed_checkpoint(
+        &self,
+        mut state: DiskState,
+        full: bool,
+        bytes: Bytes,
+        budget: Option<&crate::background::BackgroundBudget>,
+        flush: Flush<'_>,
+    ) -> io::Result<()> {
+        let root = &self.root;
+        if full || !bytes.is_empty() {
+            self.mark_allocation_dirty();
+        }
+        if full {
+            state.snapshot_bytes = bytes.len() as u64;
+            let open_io = flush.grant(budget, 0).await?;
+            let _io =
+                publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
+                    drop(open_io);
+                    self.write_access_chunks(&fd, bytes, 0, budget, flush)
+                        .await?;
+                    self.sync_access(fd, budget, flush).await?;
+                    // Hold the publication grant through both directory updates.
+                    flush.grant(budget, HEADER as usize).await
+                })
+                .await?;
+            return self.reset_snapshot_log(state, LOG_MAGIC).await;
+        }
+        if !bytes.is_empty() {
+            let fd = {
+                let _io = flush.grant(budget, 0).await?;
+                disk_io::open(root.join(LOG), disk_io::Open::Update).await?
+            };
+            let len = bytes.len() as u64;
+            let offset = state.log_bytes.unwrap();
+            self.write_access_chunks(&fd, bytes, offset, budget, flush)
+                .await?;
+            state.log_bytes = Some(offset + len);
+            self.sync_access(fd, budget, flush).await?;
+        }
+        state.full = false;
+        self.record_checkpoint(state);
+        Ok(())
+    }
+
+    async fn write_access_chunks(
+        &self,
+        fd: &Arc<OwnedFd>,
+        bytes: Bytes,
+        offset: u64,
+        budget: Option<&crate::background::BackgroundBudget>,
+        flush: Flush<'_>,
+    ) -> io::Result<()> {
+        for start in (0..bytes.len()).step_by(WRITE_BYTES) {
+            let end = (start + WRITE_BYTES).min(bytes.len());
+            let _io = flush.grant(budget, end - start).await?;
+            disk_io::write(fd.clone(), bytes.slice(start..end), offset + start as u64).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_access(
+        &self,
+        fd: Arc<OwnedFd>,
+        budget: Option<&crate::background::BackgroundBudget>,
+        flush: Flush<'_>,
+    ) -> io::Result<()> {
+        let _io = flush.grant(budget, 0).await?;
+        disk_io::sync(fd).await
     }
 
     pub(super) fn has_base(&self) -> bool {
@@ -260,34 +397,6 @@ impl Persistence {
             tracing::warn!(%error, root = %self.root.display(),
                 "refreshing small access allocation failed");
         }
-    }
-}
-
-// Publish each ring's relocation source under the catalog lock used for
-// dirty sampling and address replacement.
-pub(super) struct Relocating<'a> {
-    model: &'a super::catalog::LiveModel,
-    source: u64,
-}
-
-impl<'a> Relocating<'a> {
-    pub fn new(model: &'a super::catalog::LiveModel, source: u64) -> Self {
-        let mut catalog = model.0.write().unwrap();
-        let inserted = catalog.recency.as_mut().unwrap().relocating.insert(source);
-        debug_assert!(inserted);
-        Self { model, source }
-    }
-}
-
-impl Drop for Relocating<'_> {
-    fn drop(&mut self) {
-        let mut catalog = self.model.0.write().unwrap();
-        catalog
-            .recency
-            .as_mut()
-            .unwrap()
-            .relocating
-            .remove(&self.source);
     }
 }
 
@@ -451,7 +560,7 @@ impl SmallObjectStore {
             // A payload may have sealed after the last access flush. Its fresh
             // recovery age must be saved even if it is never read again.
             state.full |= matched < residents;
-            *self.journal.access.disk.lock().unwrap() = state;
+            self.journal.access().record_checkpoint(state);
             Ok(())
         })();
         if let Err(error) = result {
@@ -572,20 +681,13 @@ impl SmallObjectStore {
     ) -> io::Result<()> {
         let _gate = flush.wait(self.access_checkpoint.lock()).await?;
         self.enable_access_tracking()?;
-        let persistence = &self.journal.access;
+        let persistence = self.journal.access();
         let result = if self.has_recency() {
             self.checkpoint_compact_access(budget, flush).await
         } else {
             self.checkpoint_keyed_access(budget, flush).await
         };
-        if !persistence.allocation_dirty.load(Ordering::Relaxed) {
-            return result;
-        }
-        let refresh = async {
-            let _log = flush.wait(persistence.log_write.lock()).await?;
-            persistence.refresh_allocated().await
-        };
-        result.and(refresh.await)
+        persistence.refresh_after_checkpoint(flush, result).await
     }
 
     async fn checkpoint_keyed_access(
@@ -602,114 +704,74 @@ impl SmallObjectStore {
             Flush::Shutdown { deadline, bytes } => Some((deadline, bytes)),
             _ => None,
         };
-        let Some((mut state, full, bytes)) =
-            tokio::task::spawn_blocking(move || -> io::Result<_> {
-                let flush = shutdown.map_or(Flush::Periodic(stop.as_ref()), |(deadline, bytes)| {
-                    Flush::Shutdown { deadline, bytes }
-                });
-                let disk = &prepare.journal.access.disk;
-                let mut state = *disk.lock().unwrap();
-                let overflow = prepare.access_dirty.overflow.swap(false, Ordering::AcqRel);
-                let full = state.full
-                    || overflow
-                    || state.log_bytes.unwrap_or(0)
-                        >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
-                // An interrupted flush may have consumed dirty state.
-                disk.lock().unwrap().full = true;
-                if full && !flush.allows_full() {
-                    return Ok(None);
-                }
-                flush.check()?;
-                let pending = std::mem::take(&mut *prepare.access_dirty.pending.lock().unwrap());
-                let mut bytes = Vec::new();
-                if full {
-                    state.generation = state
-                        .generation
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("access generation exhausted"))?;
-                    bytes = header(MAGIC, state.generation);
-                    for stream in prepare.streams() {
+        let Some((state, full, bytes)) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let flush = shutdown.map_or(Flush::Periodic(stop.as_ref()), |(deadline, bytes)| {
+                Flush::Shutdown { deadline, bytes }
+            });
+            let persistence = prepare.journal.access();
+            let mut state = persistence.state();
+            let overflow = prepare.access_dirty.overflow.swap(false, Ordering::AcqRel);
+            let full = overflow || state.needs_full();
+            // An interrupted flush may have consumed dirty state.
+            persistence.checkpoint_interrupted();
+            if full && !flush.allows_full() {
+                return Ok(None);
+            }
+            flush.check()?;
+            let pending = std::mem::take(&mut *prepare.access_dirty.pending.lock().unwrap());
+            let mut bytes = Vec::new();
+            if full {
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("access generation exhausted"))?;
+                bytes = header(MAGIC, state.generation);
+                for stream in prepare.streams() {
+                    flush.check()?;
+                    let entries: Vec<_> = stream
+                        .entries
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|(key, loc)| {
+                            loc.access.clone().map(|access| (key.clone(), access))
+                        })
+                        .collect();
+                    for (key, access) in entries {
                         flush.check()?;
-                        let entries: Vec<_> = stream
-                            .entries
-                            .read()
-                            .unwrap()
-                            .iter()
-                            .filter_map(|(key, loc)| {
-                                loc.access.clone().map(|access| (key.clone(), access))
-                            })
-                            .collect();
-                        for (key, access) in entries {
-                            flush.check()?;
-                            encode(&mut bytes, &key, access.sample_small())?;
-                        }
+                        encode(&mut bytes, &key, access.sample_small())?;
                     }
-                } else {
-                    for token in pending.keys.values() {
-                        flush.check()?;
-                        token.consume();
-                        if let Some(access) =
-                            prepare.lookup_entry(&token.key)?.and_then(|loc| loc.access)
-                        {
-                            // Deleted/re-admitted keys have a different clock.
-                            if Arc::ptr_eq(access.clock(), &token.clock) {
-                                encode(&mut bytes, &token.key, access.last_access())?;
-                                if bytes.len() as u64 > flush.byte_limit() {
-                                    return Err(io::ErrorKind::Interrupted.into());
-                                }
+                }
+            } else {
+                for token in pending.keys.values() {
+                    flush.check()?;
+                    token.consume();
+                    if let Some(access) =
+                        prepare.lookup_entry(&token.key)?.and_then(|loc| loc.access)
+                    {
+                        // Deleted/re-admitted keys have a different clock.
+                        if Arc::ptr_eq(access.clock(), &token.clock) {
+                            encode(&mut bytes, &token.key, access.last_access())?;
+                            if bytes.len() as u64 > flush.byte_limit() {
+                                return Err(io::ErrorKind::Interrupted.into());
                             }
                         }
                     }
                 }
-                Ok(Some((state, full, Bytes::from(bytes))))
-            })
-            .await
-            .map_err(io::Error::other)??
+            }
+            Ok(Some((state, full, Bytes::from(bytes))))
+        })
+        .await
+        .map_err(io::Error::other)??
         else {
             return Ok(());
         };
         #[cfg(test)]
         self.pause_access_flush().await;
-        let persistence = &self.journal.access;
-        let root = &persistence.root;
-        if full || !bytes.is_empty() {
-            persistence.allocation_dirty.store(true, Ordering::Relaxed);
-        }
-        if full {
-            state.snapshot_bytes = bytes.len() as u64;
-            let open_io = flush.grant(budget, 0).await?;
-            let _io =
-                publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
-                    drop(open_io);
-                    self.write_access_chunks(&fd, bytes, 0, budget, flush)
-                        .await?;
-                    self.sync_access(fd, budget, flush).await?;
-                    // Hold the publication grant through both directory updates.
-                    flush.grant(budget, HEADER as usize).await
-                })
-                .await?;
-            state.log_bytes = Some(0);
-            *persistence.disk.lock().unwrap() = DiskState {
-                full: true,
-                ..state
-            };
-            create_log(root, LOG_MAGIC, state.generation).await?;
-            state.log_bytes = Some(HEADER);
-        } else if !bytes.is_empty() {
-            let fd = {
-                let _io = flush.grant(budget, 0).await?;
-                disk_io::open(root.join(LOG), disk_io::Open::Update).await?
-            };
-            let len = bytes.len() as u64;
-            let offset = state.log_bytes.unwrap();
-            self.write_access_chunks(&fd, bytes, offset, budget, flush)
-                .await?;
-            state.log_bytes = Some(offset + len);
-            self.sync_access(fd, budget, flush).await?;
-        }
-        state.full = false;
-        *persistence.disk.lock().unwrap() = state;
-        Ok(())
+        self.journal
+            .access()
+            .write_keyed_checkpoint(state, full, bytes, budget, flush)
+            .await
     }
 
     #[cfg(test)]
@@ -719,31 +781,5 @@ impl SmallObjectStore {
             entered.notify_one();
             release.notified().await;
         }
-    }
-
-    async fn write_access_chunks(
-        &self,
-        fd: &Arc<OwnedFd>,
-        bytes: Bytes,
-        offset: u64,
-        budget: Option<&crate::background::BackgroundBudget>,
-        flush: Flush<'_>,
-    ) -> io::Result<()> {
-        for start in (0..bytes.len()).step_by(WRITE_BYTES) {
-            let end = (start + WRITE_BYTES).min(bytes.len());
-            let _io = flush.grant(budget, end - start).await?;
-            disk_io::write(fd.clone(), bytes.slice(start..end), offset + start as u64).await?;
-        }
-        Ok(())
-    }
-
-    async fn sync_access(
-        &self,
-        fd: Arc<OwnedFd>,
-        budget: Option<&crate::background::BackgroundBudget>,
-        flush: Flush<'_>,
-    ) -> io::Result<()> {
-        let _io = flush.grant(budget, 0).await?;
-        disk_io::sync(fd).await
     }
 }

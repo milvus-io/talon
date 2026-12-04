@@ -13,7 +13,7 @@ const PERIODIC_DELTA_BATCHES: usize = 4;
 impl SmallObjectStore {
     #[cfg(test)]
     pub(crate) fn compact_access_age(&self, key: &talon_core::BlockId) -> u64 {
-        let catalog = self.journal.model.0.read().unwrap();
+        let catalog = self.journal.catalog().0.read().unwrap();
         let slot = catalog
             .find(&key.view(), super::super::lookup::VISIBLE)
             .unwrap();
@@ -22,17 +22,17 @@ impl SmallObjectStore {
     }
 
     pub(crate) fn init_recency(&self) {
-        let mut catalog = self.journal.model.0.write().unwrap();
-        catalog.recency = Some(crate::small_store::recency::Recency::new(&catalog.model));
+        let mut catalog = self.journal.catalog().0.write().unwrap();
+        catalog.init_recency();
     }
 
     pub(crate) fn has_recency(&self) -> bool {
-        self.journal.model.0.read().unwrap().recency.is_some()
+        self.journal.catalog().0.read().unwrap().has_recency()
     }
 
     pub(crate) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
-        let catalog = crate::small_store::read_for_unlink(&self.journal.model.0, nonblocking)?;
-        Some(catalog.recency.is_some())
+        let catalog = crate::small_store::read_for_unlink(&self.journal.catalog().0, nonblocking)?;
+        Some(catalog.has_recency())
     }
 
     pub(crate) fn idle_recency_candidates(
@@ -43,11 +43,8 @@ impl SmallObjectStore {
         scan: usize,
         deletes: usize,
     ) -> Vec<(CacheUnit, Arc<crate::small_store::policy::SmallAccess>)> {
-        let catalog = self.journal.model.0.read().unwrap();
-        let Some(end) = cursor.end.or_else(|| {
-            let (&id, segment) = catalog.model.segments.last_key_value()?;
-            Some((id, segment.bytes))
-        }) else {
+        let catalog = self.journal.catalog().0.read().unwrap();
+        let Some(end) = cursor.end.or_else(|| catalog.recency_ceiling()) else {
             return Vec::new();
         };
         // Freeze the active segment's extent as well as its ID. Otherwise a
@@ -64,7 +61,7 @@ impl SmallObjectStore {
                     .unwrap();
                 let ticket = catalog.compact_access(slot, (id, offset), record.stored_len());
                 let ticket = ticket.small().unwrap();
-                if ticket.state.lock().unwrap().pins == 0 {
+                if ticket.policy_state().pins == 0 {
                     let (_, record) = records.get(row).unwrap();
                     candidates.push((record.key.view().cache_unit(), ticket.clone()));
                 }
@@ -86,10 +83,9 @@ impl SmallObjectStore {
         open_log: impl FnOnce(&std::path::Path) -> io::Result<Option<R>>,
     ) {
         let started = Instant::now();
-        let persistence = &self.journal.access;
+        let persistence = self.journal.access();
         let root = &persistence.root;
-        let catalog = self.journal.model.0.read().unwrap();
-        let recency = catalog.recency.as_ref().unwrap();
+        let catalog = self.journal.catalog().0.read().unwrap();
         let result = (|| -> io::Result<(DiskState, usize)> {
             let Some(mut snapshot) = open_access(&root.join(FILE))? else {
                 return Ok((DiskState::default(), 0));
@@ -105,24 +101,9 @@ impl SmallObjectStore {
             let mut matched = 0;
             let mut repaired = false;
             let mut apply = |id, entries: &[u8]| {
-                let Some(segment) = catalog.model.segments.get(&id) else {
-                    return;
-                };
-                let records = &segment.records;
-                let times = recency.segment_times(id);
-                let mut row = 0;
-                for (offset, time) in decode_entries(entries) {
-                    let offset = u64::from(offset);
-                    if offset >= segment.durable_end {
-                        break;
-                    }
-                    row = records.position_from(row, offset);
-                    if records.offset_matches(row, offset) {
-                        matched += usize::from(recency.restore(&times[row], time));
-                        repaired |= time == 0 || time > recency.started;
-                        row += 1;
-                    }
-                }
+                let (count, repair) = catalog.restore_recency_rows(id, decode_entries(entries));
+                matched += count;
+                repaired |= repair;
             };
             replay_access(&mut snapshot, false, &mut apply)?;
             if let Some(mut log) = open_log(&root.join(LOG))? {
@@ -150,7 +131,7 @@ impl SmallObjectStore {
         })();
         match result {
             Ok((state, matched)) => {
-                *persistence.disk.lock().unwrap() = state;
+                persistence.record_checkpoint(state);
                 tracing::info!(root = %self.root.display(), matched,
                     access_ms = started.elapsed().as_secs_f64() * 1000.0,
                     snapshot_bytes = state.snapshot_bytes, log_bytes = ?state.log_bytes,
@@ -158,15 +139,15 @@ impl SmallObjectStore {
             }
             Err(error) => {
                 // Startup publishes no readers until the replay is complete.
-                recency.reset();
-                *persistence.disk.lock().unwrap() = DiskState::default();
+                catalog.reset_recency();
+                persistence.record_checkpoint(DiskState::default());
                 tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
             }
         }
         match allocated(root) {
             Ok(size) => persistence.bytes.store(size, Ordering::Relaxed),
             Err(error) => {
-                persistence.allocation_dirty.store(true, Ordering::Relaxed);
+                persistence.mark_allocation_dirty();
                 tracing::warn!(%error, root = %root.display(), "refreshing small access allocation failed")
             }
         }
@@ -177,11 +158,8 @@ impl SmallObjectStore {
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
     ) -> io::Result<()> {
-        let persistence = &self.journal.access;
-        let state = *persistence.disk.lock().unwrap();
-        let full = state.full
-            || state.log_bytes.unwrap_or(0)
-                >= MIN_COMPACT_BYTES.max(state.snapshot_bytes.div_ceil(2));
+        let persistence = self.journal.access();
+        let full = persistence.state().needs_full();
         let _relocation = if full && flush.allows_full() {
             Some(flush.wait(persistence.relocation.write()).await?)
         } else {
@@ -189,7 +167,7 @@ impl SmallObjectStore {
         };
         // A stopped or failed flush may already have sampled dirty rows.
         // Retry from all live ages, keeping the durable log end for relocation.
-        persistence.disk.lock().unwrap().full = true;
+        persistence.checkpoint_interrupted();
         if full && !flush.allows_full() {
             return Ok(());
         }
@@ -197,19 +175,17 @@ impl SmallObjectStore {
             cursor: (0, 0),
             ceiling: self
                 .journal
-                .model
+                .catalog()
                 .0
                 .read()
                 .unwrap()
-                .model
-                .segments
-                .last_key_value()
-                .map_or((0, 0), |(&id, segment)| (id, segment.bytes)),
+                .recency_ceiling()
+                .unwrap_or_default(),
             full,
         };
         let root = &persistence.root;
         if full {
-            let mut state = *persistence.disk.lock().unwrap();
+            let mut state = persistence.state();
             let generation = state.generation;
             let log_path = root.join(LOG);
             let _io = flush.grant(budget, 0).await?;
@@ -218,7 +194,7 @@ impl SmallObjectStore {
                     .await
                     .map_err(io::Error::other)??;
             drop(_io);
-            persistence.allocation_dirty.store(true, Ordering::Relaxed);
+            persistence.mark_allocation_dirty();
             let open_io = flush.grant(budget, HEADER as usize).await?;
             let (offset, _io) =
                 publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
@@ -233,7 +209,7 @@ impl SmallObjectStore {
                     self.pause_access_flush().await;
                     let mut offset = HEADER;
                     loop {
-                        let (bytes, done) = scan.next_batch(&self.journal.model, flush).await?;
+                        let (bytes, done) = scan.next_batch(self.journal.catalog(), flush).await?;
                         if !bytes.is_empty() {
                             let _io = flush.grant(budget, bytes.len()).await?;
                             let len = bytes.len() as u64;
@@ -258,17 +234,7 @@ impl SmallObjectStore {
                 })
                 .await?;
             state.snapshot_bytes = offset;
-            state.log_bytes = Some(0);
-            // A retry syncs this rename before replacing the preceding log.
-            *persistence.disk.lock().unwrap() = DiskState {
-                full: true,
-                ..state
-            };
-            create_log(root, DELTA_MAGIC, state.generation).await?;
-            state.log_bytes = Some(HEADER);
-            state.full = false;
-            *persistence.disk.lock().unwrap() = state;
-            return Ok(());
+            return persistence.reset_snapshot_log(state, DELTA_MAGIC).await;
         }
 
         #[cfg(test)]
@@ -282,7 +248,7 @@ impl SmallObjectStore {
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
     ) -> io::Result<()> {
-        let persistence = &self.journal.access;
+        let persistence = self.journal.access();
         // Amortize periodic syncs while keeping shutdown admissions short.
         let batch_limit = match flush {
             Flush::Periodic(_) => PERIODIC_DELTA_BATCHES,
@@ -294,7 +260,7 @@ impl SmallObjectStore {
         while !done {
             let mut group_bytes = 0;
             while group.len() < batch_limit && !done {
-                let (bytes, finished) = scan.next_batch(&self.journal.model, flush).await?;
+                let (bytes, finished) = scan.next_batch(self.journal.catalog(), flush).await?;
                 done = finished;
                 if !bytes.is_empty() {
                     group_bytes += bytes.len();
@@ -304,7 +270,7 @@ impl SmallObjectStore {
             if group.is_empty() {
                 break;
             }
-            if persistence.disk.lock().unwrap().log_bytes == Some(0) {
+            if persistence.state().log_bytes == Some(0) {
                 group_bytes += HEADER as usize;
             }
             remaining = remaining
@@ -314,34 +280,28 @@ impl SmallObjectStore {
             // A group admits I/O only after byte pacing, then uses the latest
             // synced append offset. Relocation can write between groups.
             let _io = flush.grant(budget, group_bytes).await?;
-            let _log = flush.wait(persistence.log_write.lock()).await?;
-            flush.check()?;
-            append_log(persistence, async |file, mut offset| {
-                for bytes in group.drain(..) {
-                    let len = bytes.len() as u64;
-                    disk_io::write(file.clone(), bytes, offset).await?;
-                    offset += len;
-                }
-                #[cfg(test)]
-                if self.journal.control.fail_delta_group.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |left| left.checked_sub(1),
-                ) == Ok(1)
-                {
-                    return Err(io::Error::other("injected access delta group sync failure"));
-                }
-                Ok(offset)
-            })
-            .await?;
-            // Account for the synced growth before the next pacing wait.
-            // A stat failure leaves accounting pending while ages stay durable.
-            drop(_io);
-            persistence.sample_after_append().await;
+            persistence
+                .append_checkpoint_group(flush, _io, async |file, mut offset| {
+                    for bytes in group.drain(..) {
+                        let len = bytes.len() as u64;
+                        disk_io::write(file.clone(), bytes, offset).await?;
+                        offset += len;
+                    }
+                    #[cfg(test)]
+                    if self.journal.control.fail_delta_group.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |left| left.checked_sub(1),
+                    ) == Ok(1)
+                    {
+                        return Err(io::Error::other("injected access delta group sync failure"));
+                    }
+                    Ok(offset)
+                })
+                .await?;
         }
         flush.check()?;
-        let mut state = persistence.disk.lock().unwrap();
-        state.full = state.log_bytes.is_none();
+        persistence.finish_delta_checkpoint();
         Ok(())
     }
 }
@@ -363,33 +323,13 @@ impl AccessScan {
             flush.check()?;
             let done = {
                 let catalog = model.0.read().unwrap();
-                let recency = catalog.recency.as_ref().unwrap();
-                let mut sample = |id, row| {
-                    let segment = catalog.segment(id).unwrap();
-                    let offset = segment.records.offset_at(row);
-                    // The journal applies events before acknowledging fsync.
-                    if offset < recency.durable_end(id) {
-                        if let Some(time) = recency.sample(id, row, self.full) {
-                            batch.push(id, offset as u32, time);
-                        }
-                    }
-                    true
-                };
-                if self.full {
-                    catalog.visit_recency(
-                        &mut self.cursor,
-                        self.ceiling,
-                        ROWS_PER_BATCH,
-                        |_, id, row| sample(id, row),
-                    )
-                } else {
-                    catalog.visit_dirty_recency(
-                        &mut self.cursor,
-                        self.ceiling,
-                        ROWS_PER_BATCH,
-                        sample,
-                    )
-                }
+                catalog.sample_recency(
+                    &mut self.cursor,
+                    self.ceiling,
+                    ROWS_PER_BATCH,
+                    self.full,
+                    |id, offset, time| batch.push(id, offset as u32, time),
+                )
             };
             // Keep each on-disk frame bounded independently of the write size.
             batch.flush();
@@ -416,51 +356,6 @@ fn open_access(path: &std::path::Path) -> io::Result<Option<BufReader<std::fs::F
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-async fn append_log(
-    persistence: &Persistence,
-    write: impl AsyncFnOnce(&Arc<OwnedFd>, u64) -> io::Result<u64>,
-) -> io::Result<()> {
-    let state = *persistence.disk.lock().unwrap();
-    let mut end = state
-        .log_bytes
-        .ok_or_else(|| invalid("compact access log needs a full rewrite"))?;
-    persistence.allocation_dirty.store(true, Ordering::Relaxed);
-    let file = if end == 0 {
-        let file = create_log(&persistence.root, DELTA_MAGIC, state.generation).await?;
-        end = HEADER;
-        persistence.disk.lock().unwrap().log_bytes = Some(end);
-        file
-    } else {
-        disk_io::open(persistence.root.join(LOG), disk_io::Open::Update).await?
-    };
-    let result = async {
-        let new_end = write(&file, end).await?;
-        disk_io::sync(file.clone()).await?;
-        Ok(new_end)
-    }
-    .await;
-    match result {
-        Ok(new_end) => persistence.disk.lock().unwrap().log_bytes = Some(new_end),
-        Err(error) => {
-            // This writer owns all changes beyond the previously synced end.
-            // Replay never takes this path or truncates unverified disk data.
-            let rollback = async {
-                disk_io::truncate(file.clone(), end).await?;
-                disk_io::sync(file).await
-            }
-            .await;
-            if let Err(rollback_error) = rollback {
-                let mut disk = persistence.disk.lock().unwrap();
-                disk.log_bytes = None;
-                disk.full = true;
-                tracing::warn!(%rollback_error, "rolling back access append failed");
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 fn read_header(reader: &mut impl Read, magic: &[u8; 8]) -> io::Result<Option<u64>> {
@@ -608,71 +503,131 @@ fn replay_access(
     }
 }
 
-// Called after syncing the destination data and directory, with the relocation
-// gate and I/O permit held but outside the foreground publication locks. A
-// failed Replace leaves the source visible. The destination stays invisible
-// and its durable file or WAL record prevents allocator reuse after a crash.
-pub(in crate::small_store) async fn persist_relocation(
-    journal: &journal::Journal,
-    old: u64,
-    copy: &StagedSegment,
-) -> io::Result<bool> {
-    let persistence = &journal.access;
-    let _writer = persistence.log_write.lock().await;
-    if !persistence.has_base() {
-        return Ok(false);
+impl Persistence {
+    fn finish_delta_checkpoint(&self) {
+        let mut state = self.disk.lock().unwrap();
+        state.full = state.log_bytes.is_none();
     }
-    let result = append_log(persistence, async |fd, mut offset| {
-        let mut translations: Vec<_> = copy
-            .records
-            .iter()
-            .map(|(&old, record)| (old, record.new_offset))
-            .collect();
-        translations.sort_unstable();
-        let mut batch = AgeBatch::default();
-        for rows in translations.chunks(ROWS_PER_BATCH) {
-            {
-                let catalog = journal.model.0.read().unwrap();
-                let recency = catalog.recency.as_ref().unwrap();
-                let times = recency.segment_times(old);
-                let records = &catalog.segment(old).unwrap().records;
-                let mut row = 0;
-                for &(offset, new_offset) in rows {
-                    row = records.position_from(row, offset);
-                    // Staged deletes are reconciled before Replace.
-                    if records.offset_matches(row, offset) {
-                        let time = recency.time(times[row].load(Ordering::Relaxed));
-                        batch.push(copy.id, new_offset as u32, time);
-                        row += 1;
+
+    async fn append_checkpoint_group(
+        &self,
+        flush: Flush<'_>,
+        io: Option<OwnedSemaphorePermit>,
+        write: impl AsyncFnOnce(&Arc<OwnedFd>, u64) -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let _log = flush.wait(self.log_write.lock()).await?;
+        flush.check()?;
+        self.append_log(write).await?;
+        // Account for the synced growth before the next pacing wait.
+        // A stat failure leaves accounting pending while ages stay durable.
+        drop(io);
+        self.sample_after_append().await;
+        Ok(())
+    }
+
+    async fn append_log(
+        &self,
+        write: impl AsyncFnOnce(&Arc<OwnedFd>, u64) -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let state = *self.disk.lock().unwrap();
+        let mut end = state
+            .log_bytes
+            .ok_or_else(|| invalid("compact access log needs a full rewrite"))?;
+        self.mark_allocation_dirty();
+        let file = if end == 0 {
+            let file = create_log(&self.root, DELTA_MAGIC, state.generation).await?;
+            end = HEADER;
+            self.disk.lock().unwrap().log_bytes = Some(end);
+            file
+        } else {
+            disk_io::open(self.root.join(LOG), disk_io::Open::Update).await?
+        };
+        let result = async {
+            let new_end = write(&file, end).await?;
+            disk_io::sync(file.clone()).await?;
+            Ok(new_end)
+        }
+        .await;
+        match result {
+            Ok(new_end) => self.disk.lock().unwrap().log_bytes = Some(new_end),
+            Err(error) => {
+                // This writer owns all changes beyond the previously synced end.
+                // Replay never takes this path or truncates unverified disk data.
+                let rollback = async {
+                    disk_io::truncate(file.clone(), end).await?;
+                    disk_io::sync(file).await
+                }
+                .await;
+                if let Err(rollback_error) = rollback {
+                    let mut disk = self.disk.lock().unwrap();
+                    disk.log_bytes = None;
+                    disk.full = true;
+                    tracing::warn!(%rollback_error, "rolling back access append failed");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Called after syncing the destination data and directory, with the
+    /// relocation gate held and outside the foreground publication locks.
+    /// Budgeted I/O also holds a permit.
+    /// A failed Replace leaves the source visible. The invisible destination's
+    /// durable file or WAL record prevents allocator reuse after a crash.
+    pub(in crate::small_store) async fn persist_relocation(
+        &self,
+        journal: &journal::Journal,
+        old: u64,
+        copy: &StagedSegment,
+    ) -> io::Result<bool> {
+        let _writer = self.log_write.lock().await;
+        if !self.has_base() {
+            return Ok(false);
+        }
+        let result = self
+            .append_log(async |fd, mut offset| {
+                let mut translations: Vec<_> = copy
+                    .records
+                    .iter()
+                    .map(|(&old, record)| (old, record.new_offset))
+                    .collect();
+                translations.sort_unstable();
+                let mut batch = AgeBatch::default();
+                for rows in translations.chunks(ROWS_PER_BATCH) {
+                    {
+                        let catalog = journal.catalog().0.read().unwrap();
+                        catalog.visit_relocation_ages(old, rows, |offset, time| {
+                            batch.push(copy.id, offset as u32, time);
+                        });
+                    }
+                    batch.flush();
+                    if batch.bytes.len() >= WRITE_BYTES {
+                        let bytes = std::mem::take(&mut batch.bytes);
+                        let len = bytes.len() as u64;
+                        disk_io::write(fd.clone(), bytes.into(), offset).await?;
+                        offset += len;
                     }
                 }
-            }
-            batch.flush();
-            if batch.bytes.len() >= WRITE_BYTES {
-                let bytes = std::mem::take(&mut batch.bytes);
-                let len = bytes.len() as u64;
-                disk_io::write(fd.clone(), bytes.into(), offset).await?;
-                offset += len;
-            }
-        }
-        if !batch.bytes.is_empty() {
-            let len = batch.bytes.len() as u64;
-            disk_io::write(fd.clone(), batch.bytes.into(), offset).await?;
-            offset += len;
-        }
-        #[cfg(test)]
-        if journal
-            .control
-            .fail_access_sync
-            .swap(false, Ordering::Relaxed)
-        {
-            return Err(io::Error::other("injected access relocation sync failure"));
-        }
-        Ok(offset)
-    })
-    .await;
-    persistence.sample_after_append().await;
-    result.map(|()| true)
+                if !batch.bytes.is_empty() {
+                    let len = batch.bytes.len() as u64;
+                    disk_io::write(fd.clone(), batch.bytes.into(), offset).await?;
+                    offset += len;
+                }
+                #[cfg(test)]
+                if journal
+                    .control
+                    .fail_access_sync
+                    .swap(false, Ordering::Relaxed)
+                {
+                    return Err(io::Error::other("injected access relocation sync failure"));
+                }
+                Ok(offset)
+            })
+            .await;
+        self.sample_after_append().await;
+        result.map(|()| true)
+    }
 }
 
 #[cfg(test)]

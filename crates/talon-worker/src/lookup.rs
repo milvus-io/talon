@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const EMPTY: u32 = 0;
 const DELETED: u32 = u32::MAX;
 const FINGERPRINT: u8 = 31;
-pub(super) const VISIBLE: u8 = 32;
-pub(super) const POLICY: u8 = 64;
-pub(super) const REFERENCED: u8 = 128;
+pub(crate) const VISIBLE: u8 = 32;
+pub(crate) const POLICY: u8 = 64;
+pub(crate) const REFERENCED: u8 = 128;
 
 #[derive(Default)]
 pub(crate) struct Lookup {

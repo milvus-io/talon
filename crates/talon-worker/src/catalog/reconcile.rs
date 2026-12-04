@@ -20,12 +20,14 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 impl Catalog {
     pub(super) fn reconcile(&self) -> anyhow::Result<()> {
-        let pending = self.live.pending.read().unwrap().transactions.clone();
+        let pending = self.live.pending.read().unwrap();
         if pending.is_empty() {
             return Ok(());
         }
+        let intents = pending.snapshot();
+        drop(pending);
         let result = (|| {
-            for (transaction, intent) in pending {
+            for (transaction, intent) in intents {
                 let disk_id = intent.disk_id.expect("catalog transaction disk ID");
                 let root = self.root.join(&intent.store);
                 if Path::new(&intent.store)

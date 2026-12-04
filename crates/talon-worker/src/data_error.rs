@@ -279,6 +279,15 @@ pub(crate) fn encode_request_error(
     ))
 }
 
+/// Preserve cache-miss semantics across the native and portable file engines.
+pub(crate) fn cache_read_error(error: std::io::Error, label: String) -> Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Error::NotFound(label)
+    } else {
+        error.into()
+    }
+}
+
 /// Marker returned when a cache-only request is not fully resident.
 #[derive(Debug)]
 pub(crate) struct CacheMiss;

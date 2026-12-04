@@ -1,9 +1,9 @@
 //! Snapshot-friendly slabs for durable file residency.
-use super::DiskId;
+use super::{DiskId, StoreKind};
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::eviction::UnitKind;
-use crate::page_lifecycle::{PageAge, PageRow, PageWord};
-use crate::small_store::lookup::Lookup;
+use crate::lookup::Lookup;
+use crate::page_state::{PageAge, PageRow, PageWord};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -25,29 +25,6 @@ fn page_chunk(index: u32) -> (u32, u32) {
 pub(crate) struct BlockRow {
     pub id: BlockKey,
     pub geometry: Geometry,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StoreKind {
-    Whole,
-    Paged,
-}
-
-impl StoreKind {
-    pub fn path(self) -> &'static str {
-        match self {
-            Self::Whole => "whole",
-            Self::Paged => "paged",
-        }
-    }
-
-    pub fn from_path(path: &str) -> Option<Self> {
-        match path {
-            "whole" => Some(Self::Whole),
-            "paged" => Some(Self::Paged),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -736,7 +713,7 @@ pub(crate) struct BlockRows {
 
 impl BlockRows {
     fn hash(&self, id: &dyn BlockIdentity) -> u32 {
-        let id = id.view();
+        let id = BlockIdentity::view(id);
         self.hash.hash_one((id.object, id.offset, id.block_size)) as u32
     }
 
@@ -790,7 +767,7 @@ impl BlockRows {
     }
 
     fn find(&self, id: &dyn BlockIdentity) -> Option<usize> {
-        let view = id.view();
+        let view = BlockIdentity::view(id);
         self.lookup.find(self.hash(id), |handle, _| {
             self.at(handle as usize - 1).unwrap().id.view() == view
         })
@@ -938,7 +915,7 @@ impl BlockRows {
     }
 
     pub fn versions(&self, id: &dyn BlockIdentity, mut visit: impl FnMut(u32, &BlockRow)) {
-        let view = id.view();
+        let view = BlockIdentity::view(id);
         self.lookup.find_all(self.hash(id), |_, handle| {
             let row = self.at(handle as usize - 1).unwrap();
             let candidate = row.id.view();

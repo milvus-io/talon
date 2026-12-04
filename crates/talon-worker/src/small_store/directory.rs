@@ -1,9 +1,10 @@
-use super::catalog::{Address, Catalog, LiveModel};
-use super::lookup::{POLICY, REFERENCED, VISIBLE};
+use super::catalog::LiveModel;
+use super::lookup::VISIBLE;
+use super::policy::SmallAccess;
 use super::Location;
-use crate::eviction::{AccessHandle, PolicyEntry, PolicyState};
+use crate::eviction::{AccessHandle, CacheUnit, PolicyEntry, PolicyState, SmallEvictionScan};
 use crate::small_store::key::{SmallIdentity, SmallKey};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, RwLock};
 
 #[derive(Default)]
 pub(crate) struct Directory {
@@ -22,27 +23,11 @@ impl Directory {
     }
 
     pub(crate) fn compact_totals(&self) -> (u64, usize) {
-        self.catalog
-            .0
-            .read()
-            .unwrap()
-            .compact_totals
-            .get(&self.slot)
-            .copied()
-            .unwrap_or_default()
+        self.catalog.0.read().unwrap().compact_totals(self.slot)
     }
 
     pub(crate) fn compact_capacity(&self) -> usize {
-        let catalog = self.catalog.0.read().unwrap();
-        if catalog
-            .compact_totals
-            .get(&self.slot)
-            .is_some_and(|total| total.1 != 0)
-        {
-            catalog.lookup.capacity()
-        } else {
-            0
-        }
+        self.catalog.0.read().unwrap().compact_capacity(self.slot)
     }
 
     pub(crate) fn compact_admit(
@@ -52,95 +37,42 @@ impl Directory {
         clock: bool,
     ) -> Option<AccessHandle> {
         let mut catalog = self.catalog.0.write().unwrap();
-        let slot = self
-            .pending(&catalog, id)
-            .or_else(|| self.find(&catalog, id, VISIBLE))?;
-        if !catalog.compact_streams.contains(&self.slot) {
-            catalog.enable_compact([self.slot]);
-        }
-        Some(catalog.compact_admit(slot, bytes, clock))
+        let slot = catalog
+            .pending(self.staged.map(|staged| staged.0), id)
+            .or_else(|| catalog.find_in_stream(self.slot, id, VISIBLE))?;
+        Some(catalog.admit_compact(self.slot, slot, bytes, clock))
     }
 
     pub(crate) fn has_recency(&self) -> bool {
-        self.catalog.0.read().unwrap().recency.is_some()
+        self.catalog.0.read().unwrap().has_recency()
     }
 
-    pub(crate) fn compact_candidates(
-        &mut self,
-        bytes: &mut u64,
-        excluded: &std::collections::HashSet<crate::eviction::CacheUnit>,
-        selected: &mut std::collections::HashSet<crate::eviction::CacheUnit>,
-        scans: &mut usize,
-        limit: usize,
-        second_pass: bool,
-    ) -> Vec<crate::eviction::EvictionCandidate> {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if catalog
-            .compact_totals
-            .get(&self.slot)
-            .map_or(true, |total| total.1 == 0)
+    /// Collects one scan slice, releasing both write locks before yielding victims.
+    pub(crate) fn compact_victims<'batch>(
+        directory: &RwLock<Self>,
+        scan: SmallEvictionScan<'_>,
+        victims: &'batch mut Vec<(CacheUnit, u64, Arc<SmallAccess>, u64)>,
+    ) -> std::vec::Drain<'batch, (CacheUnit, u64, Arc<SmallAccess>, u64)> {
+        debug_assert!(victims.is_empty());
+        victims.reserve_exact(scan.limit.min(*scan.scans));
         {
-            return Vec::new();
+            let mut directory = directory.write().unwrap();
+            let Directory {
+                catalog,
+                slot,
+                clock,
+                ..
+            } = &mut *directory;
+            catalog
+                .0
+                .write()
+                .unwrap()
+                .collect_compact_victims(*slot, clock, scan, victims);
         }
-        let mut out = Vec::new();
-        let capacity = catalog.lookup.capacity();
-        let mut walked = 0;
-        while walked < capacity && *scans > 0 && out.len() < limit && *bytes > 0 {
-            let slot = self.clock % capacity;
-            self.clock = slot + 1;
-            walked += 1;
-            *scans -= 1;
-            let Some((handle, flags)) = catalog.lookup.entry(slot) else {
-                continue;
-            };
-            if flags & (POLICY | VISIBLE) != POLICY | VISIBLE {
-                continue;
-            }
-            let (address, record) = catalog.record(handle).unwrap();
-            if catalog.segment(address.0).unwrap().slot != self.slot {
-                continue;
-            }
-            let unit = record.key.view().cache_unit();
-            if excluded.contains(&unit) || selected.contains(&unit) {
-                continue;
-            }
-            let entry = catalog.compact_entry(slot);
-            if entry.pins != 0 {
-                continue;
-            }
-            let ticket = entry.access.small().cloned().unwrap();
-            let revision = catalog.next_revision();
-            ticket.state.lock().unwrap().revision = revision;
-            catalog.lookup.set_flags(slot, flags & !REFERENCED);
-            if flags & REFERENCED != 0 && !second_pass {
-                continue;
-            }
-            *bytes = bytes.saturating_sub(entry.bytes);
-            selected.insert(unit.clone());
-            out.push(crate::eviction::EvictionCandidate {
-                unit,
-                revision,
-                small: Some(ticket),
-                compact: None,
-            });
-        }
-        out
+        victims.drain(..)
     }
     pub(super) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
-        let catalog = self.catalog.0.read().unwrap();
-        let Some(meta) = catalog.segment(segment) else {
-            return Vec::new();
-        };
-        meta.records
-            .iter()
-            .filter_map(|(offset, key)| {
-                let slot = catalog.at((segment, offset))?;
-                if catalog.lookup.flags(slot) & VISIBLE == 0 {
-                    return None;
-                }
-                Some((key.key, catalog.location_for_move(slot)?))
-            })
-            .collect()
+        self.catalog.0.read().unwrap().segment_entries(segment)
     }
 
     pub(super) fn new(catalog: LiveModel, slot: usize) -> Self {
@@ -153,49 +85,23 @@ impl Directory {
             before_relocation_publish: None,
         }
     }
-    fn find(&self, catalog: &Catalog, id: &dyn SmallIdentity, flags: u8) -> Option<usize> {
-        let encoded = super::key_codec::encode(id);
-        catalog.lookup.find(catalog.hash(id), |handle, state| {
-            state & flags == flags
-                && catalog.metadata(handle).is_some_and(|(address, _)| {
-                    catalog
-                        .segment(address.0)
-                        .is_some_and(|segment| segment.slot == self.slot)
-                })
-                && catalog.matches(handle, &encoded)
-        })
-    }
-    fn pending(&self, catalog: &Catalog, id: &dyn SmallIdentity) -> Option<usize> {
-        let slot = catalog.at(self.staged?.0)?;
-        catalog
-            .matches(catalog.lookup.handle(slot), &super::key_codec::encode(id))
-            .then_some(slot)
-    }
     pub fn len(&self) -> usize {
+        self.catalog.0.read().unwrap().stream_len(self.slot)
+    }
+
+    pub fn identity(&self, id: &dyn SmallIdentity) -> Option<SmallKey> {
+        self.catalog.0.read().unwrap().stream_identity(
+            self.slot,
+            self.staged.map(|staged| staged.0),
+            id,
+        )
+    }
+    pub fn get(&self, id: &dyn SmallIdentity) -> Option<Location> {
         self.catalog
             .0
             .read()
             .unwrap()
-            .live
-            .get(&self.slot)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub fn identity(&self, id: &dyn SmallIdentity) -> Option<SmallKey> {
-        let catalog = self.catalog.0.read().unwrap();
-        if self
-            .find(&catalog, id, VISIBLE)
-            .or_else(|| self.find(&catalog, id, POLICY))
-            .or_else(|| self.pending(&catalog, id))
-            .is_some()
-        {
-            return Some(SmallKey::new(id));
-        }
-        catalog.retired.get(id).map(|entry| entry.key.clone())
-    }
-    pub fn get(&self, id: &dyn SmallIdentity) -> Option<Location> {
-        self.get_in(&self.catalog.0.read().unwrap(), id)
+            .stream_location(self.slot, id)
     }
     pub(super) fn get_for_unlink(
         &self,
@@ -203,17 +109,7 @@ impl Directory {
         nonblocking: bool,
     ) -> Option<Option<Location>> {
         let catalog = super::read_for_unlink(&self.catalog.0, nonblocking)?;
-        Some(self.get_in(&catalog, id))
-    }
-    fn get_in(&self, catalog: &Catalog, id: &dyn SmallIdentity) -> Option<Location> {
-        if let Some(slot) = self.find(catalog, id, VISIBLE) {
-            return catalog.location(slot);
-        }
-        catalog
-            .retired
-            .get(id)
-            .filter(|entry| entry.live && entry.slot == self.slot)
-            .map(|entry| entry.location.clone())
+        Some(catalog.stream_location(self.slot, id))
     }
     pub fn get_key_value(&self, id: &dyn SmallIdentity) -> Option<(SmallKey, Location)> {
         self.get(id).map(|location| (SmallKey::new(id), location))
@@ -222,29 +118,7 @@ impl Directory {
         self.get(id).is_some()
     }
     pub fn iter(&self) -> std::vec::IntoIter<(SmallKey, Location)> {
-        let catalog = self.catalog.0.read().unwrap();
-        let entries: Vec<_> = catalog
-            .files
-            .keys()
-            .filter_map(|&segment| {
-                let meta = catalog.segment(segment)?;
-                (meta.slot == self.slot).then_some((segment, meta))
-            })
-            .flat_map(|(segment, meta)| {
-                meta.records
-                    .iter()
-                    .map(move |(offset, record)| ((segment, offset), record.key))
-            })
-            .collect();
-        entries
-            .into_iter()
-            .filter_map(|(address, key)| {
-                let slot = catalog.at(address)?;
-                (catalog.lookup.flags(slot) & VISIBLE != 0).then_some(())?;
-                Some((key, catalog.location(slot)?))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+        self.catalog.0.read().unwrap().stream_entries(self.slot)
     }
     #[cfg(test)]
     pub fn values(&self) -> impl Iterator<Item = Location> + '_ {
@@ -253,7 +127,16 @@ impl Directory {
     pub fn insert(&mut self, key: SmallKey, location: Location) -> Option<Location> {
         let model = self.catalog.clone();
         let mut catalog = model.0.write().unwrap();
-        self.relocate_row(&mut catalog, key, location)
+        let address = (location.segment, location.offset);
+        let stored_len = location.stored_len();
+        let old = catalog.stage_row(self.slot, &key, location, true);
+        #[cfg(test)]
+        if let Some(pause) = self.before_relocation_publish.take() {
+            pause();
+        }
+        self.staged = None;
+        catalog.publish_staged(self.slot, &key, (address, stored_len), None, old.is_none());
+        old
     }
 
     pub(super) fn replace_segment(
@@ -262,349 +145,86 @@ impl Directory {
         replacement: Option<&super::StagedSegment>,
         access_persisted: bool,
     ) {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if let Some(new) = replacement {
-            catalog.files.insert(new.id, new.segment.file.clone());
-            for (&old_offset, record) in &new.records {
-                let old_address = (old, old_offset);
-                let new_address = (new.id, record.new_offset);
-                let old_slot = catalog.at(old_address).expect("reconciled source record");
-                let new_slot = catalog.at(new_address).expect("staged replacement record");
-                Self::transfer_row(
-                    &mut catalog,
-                    old_slot,
-                    old_address,
-                    new_slot,
-                    new_address,
-                    access_persisted,
-                );
-                let flags = catalog.lookup.flags(new_slot);
-                catalog.lookup.set_flags(new_slot, flags | VISIBLE);
-                if let Some(ownership) = &mut catalog.ownership {
-                    ownership.relocate_retry(old_address, new_address);
-                }
-            }
-            catalog.replace_published_segment(old, new.id);
-            if let Some(recency) = &mut catalog.recency {
-                recency.mark_durable(new.id, new.segment.durable_end);
-            }
-        }
-        catalog.retire_segment(old);
+        self.catalog
+            .0
+            .write()
+            .unwrap()
+            .replace_segment(old, replacement, access_persisted);
     }
 
-    fn transfer_row(
-        catalog: &mut Catalog,
-        old_slot: usize,
-        old_address: Address,
-        new_slot: usize,
-        new_address: Address,
-        access_persisted: bool,
-    ) {
-        let flags = catalog.lookup.flags(old_slot);
-        catalog
-            .lookup
-            .set_flags(old_slot, flags & !(VISIBLE | POLICY | REFERENCED));
-        catalog.relocate_recency(old_address, new_slot, access_persisted);
-        catalog.relocate_policy(old_address, new_address, new_slot);
-        if let Some(policy) = catalog.policy.remove(&old_address) {
-            catalog.policy.insert(new_address, policy);
-        }
-        if let Some(access) = catalog.access.remove(&old_address) {
-            catalog.access.insert(new_address, access);
-        }
-        let flags = catalog.lookup.flags(new_slot) | flags & (POLICY | REFERENCED);
-        catalog.lookup.set_flags(new_slot, flags);
-    }
-
-    fn relocate_row(
-        &mut self,
-        catalog: &mut Catalog,
-        key: SmallKey,
-        location: Location,
-    ) -> Option<Location> {
-        let address = (location.segment, location.offset);
-        let old = self.stage_in(catalog, key.clone(), location, true);
-        if let (Some(old), Some(ownership)) = (&old, &mut catalog.ownership) {
-            ownership.relocate_retry((old.segment, old.offset), address);
-        }
-        #[cfg(test)]
-        if let Some(pause) = self.before_relocation_publish.take() {
-            pause();
-        }
-        self.publish_in(catalog, &key, old.is_none());
-        old
-    }
     pub fn stage(&mut self, key: SmallKey, location: Location) -> Option<Location> {
         let model = self.catalog.clone();
         let mut catalog = model.0.write().unwrap();
-        self.stage_in(&mut catalog, key, location, false)
+        let staged = ((location.segment, location.offset), location.stored_len());
+        let old = catalog.stage_row(self.slot, &key, location, false);
+        self.staged = Some(staged);
+        old
     }
 
     pub(crate) fn publish_compact(&mut self, location: &Location) -> bool {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if catalog.recency.is_none() {
-            return false;
-        }
-        let address = (location.segment, location.offset);
-        let slot = catalog.at(address).expect("journaled small object");
-        catalog
-            .files
-            .entry(location.segment)
-            .or_insert_with(|| location.file.clone());
-        let stored_len = location.stored_len();
-        catalog.admit_new_compact(slot, self.slot, stored_len);
-        Self::publish_slot(&mut catalog, self.slot, slot, address, stored_len, true);
-        true
+        self.catalog
+            .0
+            .write()
+            .unwrap()
+            .publish_compact(self.slot, location)
     }
 
-    fn stage_in(
-        &mut self,
-        catalog: &mut Catalog,
-        key: SmallKey,
-        location: Location,
-        relocating: bool,
-    ) -> Option<Location> {
-        catalog.activate().expect("validated small catalog");
-        catalog
-            .files
-            .insert(location.segment, location.file.clone());
-        let address = (location.segment, location.offset);
-        self.staged = Some((address, location.stored_len()));
-        #[cfg(test)]
-        if catalog.at(address).is_none() {
-            catalog
-                .apply(super::journal::Event::Insert {
-                    slot: self.slot,
-                    segment: address.0,
-                    offset: address.1,
-                    record: super::journal::Record {
-                        key: key.clone(),
-                        len: location.len,
-                        checksum: location.checksum,
-                    },
-                })
-                .expect("test locator metadata");
-        }
-        let slot = catalog.at(address).expect("journaled small object");
-        let old_slot = self.find(catalog, &key, VISIBLE);
-        let old = old_slot.and_then(|slot| catalog.location_for_move(slot));
-        if let Some(old_slot) = old_slot.filter(|old| *old != slot) {
-            let old_address = catalog.metadata(catalog.lookup.handle(old_slot)).unwrap().0;
-            Self::transfer_row(catalog, old_slot, old_address, slot, address, false);
-            *catalog.live.entry(self.slot).or_default() -= 1;
-            if !relocating {
-                catalog.shared.live_count.fetch_sub(1, Relaxed);
-            }
-        }
-        if let Some(access) = location
-            .access
-            .filter(|access| access.small().is_none() || access.tracks_clock())
-        {
-            if let Some(policy) = catalog.policy.get_mut(&address) {
-                policy.access = access;
-            } else {
-                catalog.access.insert(address, access);
-            }
-        }
-        old
-    }
     pub(crate) fn finish_publish(&mut self, id: &dyn SmallIdentity, access: AccessHandle) {
-        let model = self.catalog.clone();
-        let mut catalog = model.0.write().unwrap();
-        if access.small().is_none() || access.tracks_clock() {
-            let (address, _) = self.staged.expect("staged small object");
-            Self::attach_access_at(&mut catalog, address, access);
-        }
-        self.publish_in(&mut catalog, id, true);
-    }
-
-    fn publish_in(&mut self, catalog: &mut Catalog, id: &dyn SmallIdentity, admit: bool) {
-        let slot = self.pending(catalog, id).expect("staged small object");
-        let (address, stored_len) = self.staged.take().expect("staged small address");
-        Self::publish_slot(catalog, self.slot, slot, address, stored_len, admit);
-    }
-
-    fn publish_slot(
-        catalog: &mut Catalog,
-        stream: usize,
-        slot: usize,
-        address: Address,
-        stored_len: u64,
-        admit: bool,
-    ) {
-        let flags = catalog.lookup.flags(slot);
-        if flags & VISIBLE == 0 {
-            *catalog.live.entry(stream).or_default() += 1;
-            if admit {
-                catalog.shared.live_count.fetch_add(1, Relaxed);
-            }
-        }
-        catalog.lookup.set_flags(slot, flags | VISIBLE);
-        if admit {
-            catalog.publish_segment(address.0);
-            if let Some(ownership) = &mut catalog.ownership {
-                // A tail append can bound this pass without tracking holes or
-                // translating offsets when the segment moves.
-                let cutoff = (catalog.model.segments[&address.0].bytes == address.1 + stored_len)
-                    .then_some(address.1);
-                ownership.admit(address, catalog.shared.ownership.admit(), cutoff);
-            }
-        }
+        let mut catalog = self.catalog.0.write().unwrap();
+        let staged = self.staged.take().expect("staged small address");
+        catalog.publish_staged(self.slot, id, staged, Some(access), true);
     }
 
     pub fn attach_access(&mut self, id: &dyn SmallIdentity, access: AccessHandle) {
-        if access.small().is_some() && !access.tracks_clock() {
-            return;
-        }
-        let mut catalog = self.catalog.0.write().unwrap();
-        let slot = self
-            .pending(&catalog, id)
-            .or_else(|| self.find(&catalog, id, VISIBLE))
-            .expect("staged small object");
-        let address = catalog.metadata(catalog.lookup.handle(slot)).unwrap().0;
-        Self::attach_access_at(&mut catalog, address, access);
+        self.catalog.0.write().unwrap().attach_access(
+            self.slot,
+            self.staged.map(|staged| staged.0),
+            id,
+            access,
+        );
     }
 
-    fn attach_access_at(catalog: &mut Catalog, address: Address, access: AccessHandle) {
-        if let Some(policy) = catalog.policy.get_mut(&address) {
-            policy.access = access;
-        } else {
-            catalog.access.insert(address, access);
-        }
-    }
     pub fn remove(&mut self, id: &dyn SmallIdentity) -> Option<Location> {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if let Some(slot) = self.find(&catalog, id, VISIBLE) {
-            let location = catalog.location(slot);
-            let flags = catalog.lookup.flags(slot) & !VISIBLE;
-            catalog.lookup.set_flags(slot, flags);
-            *catalog.live.entry(self.slot).or_default() -= 1;
-            catalog.shared.live_count.fetch_sub(1, Relaxed);
-            return location;
-        }
-        let retired = catalog.retired.get_mut(id)?;
-        if !retired.live {
-            return None;
-        }
-        retired.live = false;
-        let location = retired.location.clone();
-        let remove = retired.policy.is_none();
-        catalog
-            .retired_addresses
-            .remove(&(location.segment, location.offset));
-        if remove {
-            catalog.retired.remove(id);
-        }
-        *catalog.live.entry(self.slot).or_default() -= 1;
-        catalog.shared.live_count.fetch_sub(1, Relaxed);
-        Some(location)
+        self.catalog.0.write().unwrap().remove_row(self.slot, id)
     }
     pub fn policy_get(&self, id: &dyn SmallIdentity) -> Option<PolicyEntry> {
-        let catalog = self.catalog.0.read().unwrap();
-        if let Some(slot) = self.find(&catalog, id, POLICY) {
-            if catalog.compact_streams.contains(&self.slot) {
-                return Some(catalog.compact_entry(slot));
-            }
-            let address = catalog.metadata(catalog.lookup.handle(slot))?.0;
-            return catalog.policy.get(&address).cloned();
-        }
-        let mut entry = catalog.retired.get(id)?.policy.clone()?;
-        if let Some(ticket) = entry.access.small() {
-            entry.state = *ticket.state.lock().unwrap();
-        }
-        Some(entry)
+        self.catalog.0.read().unwrap().policy_get(self.slot, id)
     }
     pub fn policy_insert(
         &mut self,
         id: &dyn SmallIdentity,
         policy: PolicyEntry,
     ) -> Option<AccessHandle> {
-        let mut catalog = self.catalog.0.write().unwrap();
-        let slot = self
-            .pending(&catalog, id)
-            .or_else(|| self.find(&catalog, id, VISIBLE))?;
-        let address = catalog.metadata(catalog.lookup.handle(slot))?.0;
-        let flags = catalog.lookup.flags(slot) | POLICY;
-        catalog.lookup.set_flags(slot, flags);
-        catalog.access.remove(&address);
-        let access = policy.access.clone();
-        catalog.policy.insert(address, policy);
-        Some(access)
+        self.catalog.0.write().unwrap().policy_insert(
+            self.slot,
+            self.staged.map(|staged| staged.0),
+            id,
+            policy,
+        )
     }
     pub fn policy_update<T>(
         &mut self,
         id: &dyn SmallIdentity,
         update: impl FnOnce(&mut PolicyState) -> T,
     ) -> Option<T> {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if let Some(slot) = self.find(&catalog, id, POLICY) {
-            if catalog.compact_streams.contains(&self.slot) {
-                return Some(catalog.compact_update(slot, update));
-            }
-            let address = catalog.metadata(catalog.lookup.handle(slot))?.0;
-            return Some(update(&mut catalog.policy.get_mut(&address)?.state));
-        }
-        if let Some(ticket) = catalog
-            .retired
-            .get(id)?
-            .policy
-            .as_ref()?
-            .access
-            .small()
-            .cloned()
-        {
-            let address = *ticket.address.lock().unwrap();
-            let mut state = ticket.state.lock().unwrap();
-            let result = update(&mut state);
-            if state.pins == 0 {
-                catalog.pins.remove(&address);
-            } else {
-                catalog.pins.insert(address, ticket.clone());
-            }
-            Some(result)
-        } else {
-            Some(update(
-                &mut catalog.retired.get_mut(id)?.policy.as_mut()?.state,
-            ))
-        }
+        self.catalog
+            .0
+            .write()
+            .unwrap()
+            .policy_update(self.slot, id, update)
     }
     pub fn policy_remove(&mut self, id: &dyn SmallIdentity) -> Option<PolicyEntry> {
-        let mut catalog = self.catalog.0.write().unwrap();
-        if let Some(slot) = self.find(&catalog, id, POLICY) {
-            if catalog.compact_streams.contains(&self.slot) {
-                return Some(catalog.compact_remove(slot));
-            }
-            let address = catalog.metadata(catalog.lookup.handle(slot))?.0;
-            let flags = catalog.lookup.flags(slot) & !POLICY;
-            catalog.lookup.set_flags(slot, flags);
-            let policy = catalog.policy.remove(&address)?;
-            policy.access.retire();
-            return Some(policy);
-        }
-        let retired = catalog.retired.get_mut(id)?;
-        let mut policy = retired.policy.take()?;
-        let stream = retired.slot;
-        let address = (retired.location.segment, retired.location.offset);
-        let live = retired.live;
-        if let Some(ticket) = policy.access.small() {
-            policy.state = *ticket.state.lock().unwrap();
-            catalog.compact_forget(address, stream, &policy);
-        } else {
-            policy.access.retire();
-        }
-        if !live {
-            catalog.retired.remove(id);
-        }
-        Some(policy)
+        self.catalog.0.write().unwrap().policy_remove(self.slot, id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eviction::{CacheUnit, SharedUnit};
+    use crate::eviction::SharedUnit;
     use crate::{BlockIndex, Lru};
-    use std::sync::{mpsc, Arc, RwLock};
+    use std::collections::HashMap;
+    use std::sync::mpsc;
     use std::time::Duration;
     use talon_core::{Backend, BlockId, ObjectId, Version};
 
@@ -959,6 +579,7 @@ mod tests {
             )
         });
         paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(model.len(), 1);
         let (attempt, attempted) = mpsc::channel();
         let (found, result) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -977,24 +598,189 @@ mod tests {
     }
 
     #[test]
+    fn durable_delete_keeps_visibility_and_count_until_locator_removal() {
+        for policy_first in [false, true] {
+            let (mut directory, key) = fixture(1);
+            let id = key(0);
+            let model = directory.catalog.clone();
+            directory
+                .policy_update(&id, |state| state.pins += 1)
+                .unwrap();
+            model
+                .0
+                .write()
+                .unwrap()
+                .apply(super::super::journal::Event::Delete {
+                    segment: 1,
+                    offset: 0,
+                })
+                .unwrap();
+
+            assert_eq!(model.len(), 1);
+            assert_eq!(directory.len(), 1);
+            assert!(model.lookup(&id).is_some());
+            assert_eq!(directory.policy_get(&id).unwrap().pins, 1);
+            directory
+                .policy_update(&id, |state| state.pins -= 1)
+                .unwrap();
+
+            if policy_first {
+                directory.policy_remove(&id).unwrap();
+                assert!(directory.get(&id).is_some());
+            }
+            assert!(directory.remove(&id).is_some());
+            assert!(directory.remove(&id).is_none());
+            assert!(model.lookup(&id).is_none());
+            assert_eq!((model.len(), directory.len()), (0, 0));
+            if !policy_first {
+                directory.policy_remove(&id).unwrap();
+            }
+            assert!(directory.identity(&id).is_none());
+            assert!(model.0.read().unwrap().pins.is_empty());
+        }
+    }
+
+    #[test]
     fn compact_scans_count_empty_and_pinned_slots() {
         let (mut directory, key) = fixture(1);
         directory
             .policy_update(&key(0), |state| state.pins = 1)
             .unwrap();
+        let directory = RwLock::new(directory);
         let mut scans = 7;
         let mut bytes = u64::MAX;
-        let candidates = directory.compact_candidates(
-            &mut bytes,
-            &Default::default(),
-            &mut Default::default(),
-            &mut scans,
-            10,
-            false,
+        let mut batch = Vec::new();
+        let victims = Directory::compact_victims(
+            &directory,
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &Default::default(),
+                selected: &mut Default::default(),
+                scans: &mut scans,
+                limit: 10,
+                second_pass: false,
+            },
+            &mut batch,
         );
-        assert!(candidates.is_empty());
+        assert_eq!(victims.len(), 0, "pinned row selected");
         assert_eq!(scans, 0);
-        assert_eq!(directory.clock, 7);
+        assert_eq!(directory.read().unwrap().clock, 7);
+    }
+
+    #[test]
+    fn compact_scan_preserves_second_chance_and_selected_ticket() {
+        let (mut directory, key) = fixture(3);
+        let charged_bytes = 17;
+        let access = directory
+            .compact_admit(&key(0), charged_bytes, false)
+            .unwrap();
+        let ticket = access.small().unwrap();
+        let original_revision = ticket.policy_state().revision;
+        let excluded = [CacheUnit::Whole(key(1))].into_iter().collect();
+        let mut selected = [CacheUnit::Whole(key(2))].into_iter().collect();
+        let mut bytes = charged_bytes - 1;
+        let capacity = directory.compact_capacity();
+        let catalog = directory.catalog.clone();
+        let directory = RwLock::new(directory);
+        let mut batch = Vec::new();
+
+        ticket.touch();
+        let mut scans = capacity + 1;
+        let victims = Directory::compact_victims(
+            &directory,
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &excluded,
+                selected: &mut selected,
+                scans: &mut scans,
+                limit: 1,
+                second_pass: false,
+            },
+            &mut batch,
+        );
+        assert_eq!(
+            victims.len(),
+            0,
+            "referenced, excluded or selected row emitted"
+        );
+        drop(victims);
+        assert_eq!(scans, 1, "the scan must stop after one revolution");
+        assert_eq!(bytes, charged_bytes - 1);
+        assert!(!ticket.referenced());
+        let cleared_revision = ticket.policy_state().revision;
+        assert_ne!(cleared_revision, original_revision);
+
+        ticket.touch();
+        scans = capacity;
+        let mut victims = Directory::compact_victims(
+            &directory,
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &excluded,
+                selected: &mut selected,
+                scans: &mut scans,
+                limit: 1,
+                second_pass: true,
+            },
+            &mut batch,
+        );
+        // A consumer can read both stores while it grows its candidate list.
+        let _directory_read = directory.try_read().expect("directory write lock released");
+        let _catalog_read = catalog.0.try_read().expect("catalog write lock released");
+        assert_eq!(victims.len(), 1);
+        let (unit, revision, selection, charge) = victims.next().unwrap();
+        assert_eq!(unit, CacheUnit::Whole(key(0)));
+        assert!(Arc::ptr_eq(ticket, &selection));
+        assert_ne!(revision, cleared_revision);
+        assert!(selection.is_current(revision));
+        assert!(selected.contains(&unit));
+        assert_eq!(bytes, 0);
+        assert_eq!(
+            charge, charged_bytes,
+            "the last victim overshoots by one byte"
+        );
+    }
+
+    #[test]
+    fn compact_scan_accumulates_lru_victims_across_slices() {
+        let (mut directory, key) = fixture(160);
+        let bytes = 17;
+        let touched = CacheUnit::Whole(key(0));
+        let excluded = CacheUnit::Whole(key(1));
+        let pinned = CacheUnit::Whole(key(2));
+        let mut tickets: HashMap<_, _> = (0..160)
+            .map(|n| {
+                let id = key(n);
+                let access = directory.compact_admit(&id, bytes, false).unwrap();
+                (CacheUnit::Whole(id), access.small().unwrap().clone())
+            })
+            .collect();
+        tickets[&touched].touch();
+        let directory = Arc::new(RwLock::new(directory));
+        let index = Arc::new(BlockIndex::new());
+        index.register_small_directory(&directory);
+        let lru = Lru::from_recovered(index, Vec::new(), 0, false);
+        assert!(lru.pin(&pinned));
+
+        let candidates = lru.candidates_to_fit(2 * bytes + 1, &[excluded.clone()].into());
+        assert_eq!(candidates.len(), 158);
+        assert!(
+            candidates.capacity() > 64,
+            "the result outgrows a scan slice"
+        );
+        assert_eq!(candidates.last().unwrap().unit, touched);
+        for candidate in candidates {
+            let ticket = candidate.small.unwrap();
+            assert!(Arc::ptr_eq(
+                &tickets.remove(&candidate.unit).unwrap(),
+                &ticket
+            ));
+            assert!(ticket.is_current(candidate.revision));
+        }
+        assert_eq!(tickets.len(), 2);
+        assert!(tickets.contains_key(&excluded));
+        assert!(tickets.contains_key(&pinned));
+        assert_eq!(lru.total_bytes(), 160 * bytes);
     }
 
     #[test]

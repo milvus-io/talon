@@ -95,7 +95,7 @@ impl BlockIndex {
             let entries = self.entries.read().unwrap();
             let slot = entries.slot(id)?;
             let (_, geometry, _) = entries.resident_at(slot)?;
-            let touch = |state: &crate::page_lifecycle::PageWord, ()| {
+            let touch = |state: &crate::page_state::PageWord, ()| {
                 state.touch(entries.clock(slot));
             };
             if start.0 + 1 == end.0 {

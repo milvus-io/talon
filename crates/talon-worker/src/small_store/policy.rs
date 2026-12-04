@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 pub(crate) struct SmallAccess {
     pub(super) catalog: Weak<RwLock<Catalog>>,
     tickets: Weak<super::tickets::Tickets>,
-    pub(super) address: Mutex<Address>,
+    address: Mutex<Address>,
     position: AtomicUsize,
     epoch: AtomicU64,
-    pub(crate) state: Mutex<PolicyState>,
+    state: Mutex<PolicyState>,
     pub(super) gc_revision: AtomicU64,
     retired: AtomicBool,
 }
@@ -33,6 +33,45 @@ impl Drop for SmallAccess {
 }
 
 impl SmallAccess {
+    pub(super) fn gc_is_current_for_unlink(&self, revision: u64, nonblocking: bool) -> bool {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return false;
+        };
+        let Some(catalog) = super::read_for_unlink(&catalog, nonblocking) else {
+            return false;
+        };
+        let Some(slot) = self.slot_for_unlink(&catalog, nonblocking) else {
+            return false;
+        };
+        if catalog.lookup.flags(slot) & VISIBLE == 0 {
+            return false;
+        }
+        let state = if nonblocking {
+            crate::lock::uncontended(self.state.try_lock())
+        } else {
+            Some(self.state.lock().unwrap())
+        };
+        state.is_some_and(|state| {
+            state.pins == 0
+                && self.gc_revision.load(Ordering::Relaxed) == revision
+                && catalog
+                    .recency_at(slot)
+                    .is_some_and(|(_, value)| super::recency::Recency::gc_unchanged(value))
+        })
+    }
+
+    pub(super) fn address(&self) -> Address {
+        *self.address.lock().unwrap()
+    }
+
+    pub(crate) fn policy_state(&self) -> PolicyState {
+        *self.state.lock().unwrap()
+    }
+
+    pub(super) fn set_revision(&self, revision: u64) {
+        self.state.lock().unwrap().revision = revision;
+    }
+
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
@@ -292,11 +331,20 @@ impl Catalog {
     ) -> T {
         let entry = self.compact_entry(slot);
         let ticket = entry.access.small().cloned().unwrap();
-        let address = *ticket.address.lock().unwrap();
+        self.update_ticket(&ticket, true, update)
+    }
+
+    pub(super) fn update_ticket<T>(
+        &mut self,
+        ticket: &Arc<SmallAccess>,
+        reset_gc_watch: bool,
+        update: impl FnOnce(&mut PolicyState) -> T,
+    ) -> T {
+        let address = ticket.address();
         let mut state = ticket.state.lock().unwrap();
         let pins = state.pins;
         let result = update(&mut state);
-        if state.pins > pins {
+        if reset_gc_watch && state.pins > pins {
             ticket.gc_revision.store(0, Ordering::Relaxed);
         }
         if state.pins == 0 {

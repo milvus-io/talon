@@ -1,7 +1,7 @@
 //! Access times live beside catalog rows. Journal snapshots share the packed
 //! records without retaining a copy of the live access times.
 
-use super::catalog::{Address, Catalog};
+use super::catalog::{Address, Catalog, LiveModel};
 use super::journal::Model;
 use crate::eviction::access_millis;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +28,7 @@ pub(super) struct Recency {
     dirty_groups: Mutex<BTreeSet<DirtyGroup>>,
     pub started: u64,
     // The delta scan leaves these sources' dirty bits for Replace to transfer.
-    pub relocating: BTreeSet<u64>,
+    relocating: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -262,7 +262,88 @@ impl Change {
     }
 }
 
+// Publish each ring's relocation source under the catalog lock used for
+// dirty sampling and address replacement.
+pub(super) struct Relocating<'a> {
+    model: &'a LiveModel,
+    source: u64,
+}
+
+impl<'a> Relocating<'a> {
+    pub fn new(model: &'a LiveModel, source: u64) -> Self {
+        let mut catalog = model.0.write().unwrap();
+        let inserted = catalog.recency.as_mut().unwrap().relocating.insert(source);
+        debug_assert!(inserted);
+        Self { model, source }
+    }
+}
+
+impl Drop for Relocating<'_> {
+    fn drop(&mut self) {
+        let mut catalog = self.model.0.write().unwrap();
+        catalog
+            .recency
+            .as_mut()
+            .unwrap()
+            .relocating
+            .remove(&self.source);
+    }
+}
+
 impl Catalog {
+    pub(super) fn restore_recency_rows(
+        &self,
+        id: u64,
+        entries: impl Iterator<Item = (u32, u64)>,
+    ) -> (usize, bool) {
+        let Some(segment) = self.active_segment(id) else {
+            return (0, false);
+        };
+        let recency = self.recency.as_ref().unwrap();
+        let records = &segment.records;
+        let times = recency.segment_times(id);
+        let mut row = 0;
+        let mut matched = 0;
+        let mut repaired = false;
+        for (offset, time) in entries {
+            let offset = u64::from(offset);
+            if offset >= segment.durable_end {
+                break;
+            }
+            row = records.position_from(row, offset);
+            if records.offset_matches(row, offset) {
+                matched += usize::from(recency.restore(&times[row], time));
+                repaired |= time == 0 || time > recency.started;
+                row += 1;
+            }
+        }
+        (matched, repaired)
+    }
+
+    pub(super) fn reset_recency(&self) {
+        self.recency.as_ref().unwrap().reset();
+    }
+
+    pub(super) fn visit_relocation_ages(
+        &self,
+        old: u64,
+        translations: &[(u64, u64)],
+        mut visit: impl FnMut(u64, u64),
+    ) {
+        let recency = self.recency.as_ref().unwrap();
+        let times = recency.segment_times(old);
+        let records = &self.segment(old).unwrap().records;
+        let mut row = 0;
+        for &(offset, new_offset) in translations {
+            row = records.position_from(row, offset);
+            // Staged deletes are reconciled before Replace.
+            if records.offset_matches(row, offset) {
+                visit(new_offset, recency.time(times[row].load(Relaxed)));
+                row += 1;
+            }
+        }
+    }
+
     pub(super) fn recency_at(&self, slot: usize) -> Option<(&Recency, &AtomicU64)> {
         let (segment, row) = self.row(self.lookup.handle(slot))?;
         let recency = self.recency.as_ref()?;
@@ -290,6 +371,32 @@ impl Catalog {
             if value & DIRTY != 0 {
                 recency.mark_dirty(segment, row);
             }
+        }
+    }
+
+    pub(super) fn sample_recency(
+        &self,
+        cursor: &mut Address,
+        ceiling: Address,
+        rows: usize,
+        full: bool,
+        mut visit: impl FnMut(u64, u64, u64),
+    ) -> bool {
+        let recency = self.recency.as_ref().unwrap();
+        let mut sample = |id, row| {
+            let offset = self.segment(id).unwrap().records.offset_at(row);
+            // The journal applies events before acknowledging fsync.
+            if offset < recency.durable_end(id) {
+                if let Some(time) = recency.sample(id, row, full) {
+                    visit(id, offset, time);
+                }
+            }
+            true
+        };
+        if full {
+            self.visit_recency(cursor, ceiling, rows, |_, id, row| sample(id, row))
+        } else {
+            self.visit_dirty_recency(cursor, ceiling, rows, sample)
         }
     }
 
@@ -358,7 +465,7 @@ impl Catalog {
         if *cursor >= end {
             return true;
         }
-        for (&id, segment) in self.model.segments.range(cursor.0..=end.0) {
+        for (&id, segment) in self.journal_segments(cursor.0..=end.0) {
             if limit == 0 {
                 return false;
             }
