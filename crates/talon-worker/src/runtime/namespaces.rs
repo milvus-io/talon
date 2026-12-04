@@ -59,11 +59,6 @@ pub(super) struct NamespaceRuntimes {
 }
 
 impl NamespaceRuntimes {
-    pub(super) fn namespace_config(&self, namespace: &NamespaceId) -> Result<WorkerConfig, String> {
-        self.config
-            .for_namespace(namespace)
-            .map_err(|error| error.to_string())
-    }
     pub(super) fn validate_settings(
         &self,
         config: &talon_core::dynamic_config::WorkerDynamicConfig,
@@ -96,7 +91,7 @@ impl NamespaceRuntimes {
             .collect();
         for name in names {
             if let Some(hours) = config.settings_for(name).page_tti_hours {
-                validate(&self.config.namespace_overrides(name), hours)?;
+                validate(self.config.namespaces.get(name).unwrap_or(&defaults), hours)?;
             }
         }
         Ok(())
@@ -120,7 +115,8 @@ impl NamespaceRuntimes {
         scope: Option<talon_core::backend::AccessScope>,
         backend: Option<Arc<dyn BackendStore>>,
     ) -> anyhow::Result<WorkerRuntime> {
-        let config = self.config.for_namespace(namespace)?;
+        let config = &self.config;
+        let cache = config.namespace_cache_config(namespace)?;
         let namespace_root = self.journal_service.root().join(namespace.effective_name());
         checked_dir(&namespace_root)?;
         let root = match &scope {
@@ -135,7 +131,7 @@ impl NamespaceRuntimes {
         // Persist geometry independently for each namespace. A changed page size
         // must never reinterpret existing page indices on restart.
         let identity_path = root.join("cache_geometry.json");
-        let geometry = (config.block_size, config.l2_page_size_bytes);
+        let geometry = (config.block_size, cache.l2_page_size_bytes);
         match std::fs::read(&identity_path) {
             Ok(bytes) => {
                 let stored = serde_json::from_slice::<(u32, u64)>(&bytes).map_err(|error| {
@@ -185,21 +181,21 @@ impl NamespaceRuntimes {
         let store =
             WholeBlockStore::open_with_catalog(&root, self.whole_fds.clone(), catalog.clone())?;
         let store = store.with_uring(self.uring)?;
-        let paged = if config.l2_page_size_bytes > 0 {
+        let paged = if cache.l2_page_size_bytes > 0 {
             let path = catalog.store_path(&root.join("paged"))?;
-            let registered = catalog.registered(&path, config.l2_page_size_bytes as u32)?;
+            let registered = catalog.registered(&path, cache.l2_page_size_bytes as u32)?;
             if !registered {
                 anyhow::ensure!(
                     !root.join("paged").try_exists()?,
                     incompatible("paged cache has no journal; use a new empty cache directory (legacy migration is not supported)")
                 );
-                catalog.register(&path, config.l2_page_size_bytes as u32)?;
+                catalog.register(&path, cache.l2_page_size_bytes as u32)?;
             }
             checked_dir(&root.join("paged"))?;
             Some(
                 PagedBlockStore::open_with_fd_cache(
                     root.join("paged"),
-                    config.l2_page_size_bytes as u32,
+                    cache.l2_page_size_bytes as u32,
                     self.page_fds.clone(),
                 )?
                 .with_catalog(catalog.clone(), path)
@@ -210,7 +206,7 @@ impl NamespaceRuntimes {
             None
         };
         let recovery_started = Instant::now();
-        let (index, recovered_pages) = catalog.startup_index(config.l2_page_size_bytes as u32)?;
+        let (index, recovered_pages) = catalog.startup_index(cache.l2_page_size_bytes as u32)?;
         tracing::info!(root = %root.display(), blocks = index.len(),
             elapsed_ms = recovery_started.elapsed().as_millis() as u64,
             "cache index restored");
@@ -225,13 +221,13 @@ impl NamespaceRuntimes {
             config.block_size,
             config.capacity_bytes,
             config.l1_capacity_bytes,
-            config.l1_page_size_bytes,
+            cache.l1_page_size_bytes,
             self.metrics.clone(),
             true,
         )
         .with_backend_kind(config.resolved_backend()?)
         .with_rate_limiter(self.limiter.clone())
-        .with_paged_miss_run_concurrency(config.paged_miss_run_concurrency);
+        .with_paged_miss_run_concurrency(cache.paged_miss_run_concurrency);
         if config.ownership_gc_enabled {
             if let Some(small) = &worker.small {
                 small.init_ownership();
@@ -250,11 +246,16 @@ impl NamespaceRuntimes {
         );
         worker.l1 = Arc::new(MemoryStore::with_shared_budget(
             config.l1_capacity_bytes,
-            config.l1_page_size_bytes,
+            cache.l1_page_size_bytes,
             self.l1_budget.clone(),
         ));
         let page_gc_started = Instant::now();
-        let page_gc = PageGcConfig::from(&config);
+        let page_gc = PageGcConfig::from_settings(
+            config,
+            cache.page_tti_hours,
+            cache.page_access_checkpoint_interval_minutes,
+            cache.page_gc_interval_minutes,
+        );
         worker = worker.with_recovered_page_gc(page_gc, Some(recovered_pages))?;
         tracing::info!(root = %root.display(),
             page_gc_ms = page_gc_started.elapsed().as_secs_f64() * 1000.0,
@@ -318,7 +319,7 @@ impl NamespaceRuntimes {
                     if registry.checkpoints_stopped.load(Ordering::Acquire) {
                         worker.stop_storage_checkpoints();
                     } else {
-                        worker.store.start_catalog_checkpoints();
+                        worker.start_storage_checkpoints();
                     }
                     workers.insert(identity, worker.clone());
                 }
@@ -360,6 +361,11 @@ fn existing_directory(path: &Path) -> std::io::Result<bool> {
 }
 
 impl WorkerRuntime {
+    fn start_storage_checkpoints(&self) {
+        // Small-store checkpoints already start during recovery.
+        self.store.start_catalog_checkpoints();
+    }
+
     fn stop_storage_checkpoints(&self) {
         self.store.stop_catalog_checkpoints();
         if let Some(small) = &self.small {
@@ -453,25 +459,27 @@ impl Worker {
         namespace: &talon_core::NamespaceId,
         config: Option<&talon_core::dynamic_config::WorkerDynamicConfig>,
     ) -> Result<talon_core::dynamic_config::NamespaceDynamicConfig, String> {
-        let startup = self
+        let startup = &self
             .registry
             .as_ref()
             .ok_or("namespace registry unavailable")?
-            .namespace_config(namespace)?;
+            .config;
+        let cache = startup
+            .namespace_cache_config(namespace)
+            .map_err(|error| error.to_string())?;
         let tuning = config
             .map(|config| config.settings_for(namespace.effective_name()))
             .unwrap_or_default();
-        let policy = config.map_or_else(
-            || startup.rate_limits.clone(),
-            |config| config.effective_rate_limits(&startup.rate_limits),
-        );
+        let dynamic_policy =
+            config.map(|config| config.effective_rate_limits(&startup.rate_limits));
+        let policy = dynamic_policy.as_ref().unwrap_or(&startup.rate_limits);
         Ok(talon_core::dynamic_config::NamespaceDynamicConfig {
             rate_limits: Some(if policy.enabled {
                 policy.limits_for(namespace)
             } else {
                 Default::default()
             }),
-            page_tti_hours: Some(tuning.page_tti_hours.unwrap_or(startup.page_tti_hours)),
+            page_tti_hours: Some(tuning.page_tti_hours.unwrap_or(cache.page_tti_hours)),
         })
     }
 
@@ -623,7 +631,7 @@ impl Worker {
         }
         let workers = registry.workers.read().unwrap();
         for worker in workers.values() {
-            worker.store.start_catalog_checkpoints();
+            worker.start_storage_checkpoints();
         }
         let default_runtime = workers[DEFAULT_NAMESPACE].clone();
         drop(workers);
@@ -3604,6 +3612,38 @@ page_tti_hours = 2
             a.background_budget.as_ref().unwrap(),
             b.background_budget.as_ref().unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn namespace_checkpoints_follow_shutdown_across_lazy_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = open(dir.path(), &config(), Arc::default());
+        let initialized = root
+            .for_namespace(&NamespaceId::named("initialized"))
+            .await
+            .unwrap();
+        for worker in [root.default_runtime(), &initialized] {
+            tokio::time::timeout(Duration::from_secs(2), worker.checkpoint_catalog())
+                .await
+                .expect("catalog checkpoints should start after recovery")
+                .unwrap();
+        }
+
+        root.stop_storage_checkpoints();
+        let late = root
+            .for_namespace(&NamespaceId::named("late"))
+            .await
+            .unwrap();
+        for worker in [root.default_runtime(), &initialized, &late] {
+            let error = tokio::time::timeout(Duration::from_secs(2), worker.checkpoint_catalog())
+                .await
+                .expect("checkpoint stop should release waiters")
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::Interrupted,
+            );
+        }
     }
 
     #[tokio::test]

@@ -627,6 +627,27 @@ impl WorkerRuntime {
         &self.rate_limiter
     }
 
+    /// Charge a read to the namespace selected for this runtime.
+    pub(crate) fn admit_read(
+        &self,
+        bytes: u64,
+    ) -> std::result::Result<(), crate::rate_limit::Throttled> {
+        self.rate_limiter.admit(&self.namespace, bytes)
+    }
+
+    /// Pay one bounded slice of an observed GC candidate's deletion cost.
+    async fn pay_gc_delete(&self, units: u64, paid: &mut u64) -> bool {
+        if *paid == units {
+            return true;
+        }
+        if let Some(budget) = &self.background_budget {
+            *paid += budget.delete_slice(units - *paid).await;
+        } else {
+            *paid = units;
+        }
+        *paid == units
+    }
+
     /// The paged L2 page size, or `None` when paged mode is off.
     fn paged_page_size(&self) -> Option<u32> {
         self.paged.as_ref().map(|p| p.page_size())
