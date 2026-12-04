@@ -139,7 +139,7 @@ impl InFlightLoads {
 
     /// Defer if either the registry or the key is busy.
     pub(crate) fn try_admit_owned(self: &Arc<Self>, key: LoadKey) -> Option<InFlightGuard> {
-        let mut entries = crate::runtime::uncontended(self.inner.try_lock())?;
+        let mut entries = crate::lock::uncontended(self.inner.try_lock())?;
         self.admit_in(&mut entries, key).ok()
     }
 

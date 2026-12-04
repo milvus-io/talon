@@ -155,7 +155,7 @@ impl LiveModel {
             .read()
             .unwrap()
             .store_geometry(kind, id)?
-            .disk_id
+            .disk_id()
     }
 }
 
@@ -286,7 +286,7 @@ impl State {
             .iter()
             .filter_map(|(handle, b)| {
                 let geometry = directory.rows.geometry(handle, kind)?;
-                geometry.disk_id.is_some().then_some((&b.id, geometry))
+                geometry.is_persisted().then_some((&b.id, geometry))
             })
             .collect();
         Ok(Some(crate::recovery::map(blocks, threads, |(id, b)| {
@@ -294,7 +294,7 @@ impl State {
                 return StoredBlock {
                     meta: StoredMeta {
                         id: id.clone(),
-                        disk_id: b.disk_id,
+                        disk_id: b.disk_id(),
                         len: b.len(),
                         form: BlockForm::Whole,
                     },
@@ -310,7 +310,7 @@ impl State {
             StoredBlock {
                 meta: StoredMeta {
                     id: id.clone(),
-                    disk_id: b.disk_id,
+                    disk_id: b.disk_id(),
                     len: b.len(),
                     form: BlockForm::Paged {
                         page_size: store.page_size,
@@ -387,7 +387,7 @@ fn restore_block(
     let geometry = handle.and_then(|handle| rows.geometry_mut(handle, kind));
     if continuation {
         let previous = geometry.ok_or_else(|| invalid("snapshot continuation without block"))?;
-        if previous.len() != len || previous.disk_id != disk_id || previous.last_page() >= first {
+        if previous.len() != len || previous.disk_id() != disk_id || previous.last_page() >= first {
             return Err(invalid("invalid/duplicate snapshot page chunk"));
         }
         for (page, bytes) in std::iter::once((first, bytes)).chain(pages) {

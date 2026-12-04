@@ -78,7 +78,7 @@ impl Snapshot {
         let mut consumed = 0;
         'batch: for slab in self.slabs.as_slice() {
             while let Some(row) = slab.get(self.slot) {
-                let Some(row) = row.as_ref().filter(|row| row.geometry.disk_id.is_some()) else {
+                let Some(row) = row.as_ref().filter(|row| row.geometry.is_persisted()) else {
                     self.slot += 1;
                     continue;
                 };
@@ -124,7 +124,7 @@ impl Snapshot {
                 rows.put_u16_le(prefix_id);
                 rows.put_u64_le(key.offset);
                 rows.put_u32_le(key.block_size);
-                rows.put_u64_le(row.geometry.disk_id.unwrap().raw());
+                rows.put_u64_le(row.geometry.disk_id().unwrap().raw());
                 rows.put_u32_le(row.geometry.len() as u32);
                 put_text(&mut rows, suffix);
                 put_text(&mut rows, key.version);
@@ -175,7 +175,7 @@ impl Iterator for Snapshot {
                 .as_slice()
                 .iter()
                 .flat_map(|slab| slab.iter().flatten())
-                .filter(|row| row.geometry.disk_id.is_some())
+                .filter(|row| row.geometry.is_persisted())
                 .count() as u64;
             let mut out = Vec::with_capacity(22);
             out.put_u8(HEADER);

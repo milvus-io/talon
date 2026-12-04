@@ -219,7 +219,7 @@ impl CompactPolicy {
     }
 
     pub fn try_block_pins(&self, slot: usize) -> Option<usize> {
-        let active = crate::runtime::uncontended(self.active.try_lock())?;
+        let active = crate::lock::uncontended(self.active.try_lock())?;
         Some(count_block_pins(&active, slot))
     }
 

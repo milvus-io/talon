@@ -49,7 +49,7 @@ impl SmallAccess {
             self.position.load(Ordering::Relaxed)
         } else {
             let address = if nonblocking {
-                *crate::runtime::uncontended(self.address.try_lock())?
+                *crate::lock::uncontended(self.address.try_lock())?
             } else {
                 *self.address.lock().unwrap()
             };

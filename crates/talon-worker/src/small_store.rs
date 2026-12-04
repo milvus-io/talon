@@ -14,7 +14,7 @@ pub(crate) mod directory;
 mod disk_io;
 mod flush;
 mod gc;
-pub(crate) use gc::{OwnershipCursor, OwnershipLimit, SmallGcCandidate, SmallStaleCursor};
+pub(crate) use gc::{OwnershipLimit, PublishedCursor, SmallGcCandidate, SmallStaleCursor};
 mod format;
 mod journal;
 mod key_codec;
@@ -48,7 +48,7 @@ fn read_for_unlink<T>(
     nonblocking: bool,
 ) -> Option<std::sync::RwLockReadGuard<'_, T>> {
     if nonblocking {
-        crate::runtime::uncontended(lock.try_read())
+        crate::lock::uncontended(lock.try_read())
     } else {
         Some(lock.read().unwrap())
     }

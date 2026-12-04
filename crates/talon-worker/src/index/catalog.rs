@@ -107,13 +107,13 @@ impl BlockIndex {
                     std::iter::once((row.state, ())),
                     touch,
                 )?;
-                return Some((geometry.disk_id, read));
+                return Some((geometry.disk_id(), read));
             }
             let rows = (start.0..end.0)
                 .zip(geometry.page_rows_from(start.0, entries.inline_age(slot)))
                 .map_while(|(want, (found, row))| (want == found).then_some((row.state, ())));
             let read = PageReadGuard::acquire(self, slot, start.0, rows, touch)?;
-            (geometry.disk_id, read)
+            (geometry.disk_id(), read)
         };
         read.covers(end.0 - start.0).then_some((disk_id, read))
     }
@@ -126,7 +126,7 @@ impl BlockIndex {
         candidate: &crate::eviction::StaleBlockCandidate,
         claim: impl FnOnce(usize, usize) -> Option<()>,
     ) -> Option<u64> {
-        let entries = crate::runtime::uncontended(self.entries.try_write())?;
+        let entries = crate::lock::uncontended(self.entries.try_write())?;
         let slot = entries.slot(&candidate.block)?;
         let (_, geometry, entry) = entries.resident_at(slot)?;
         let pins = self.compact.try_block_pins(slot)?;

@@ -19,6 +19,7 @@ pub mod flusher;
 pub mod identity;
 pub mod index;
 pub mod loader;
+mod lock;
 pub mod mapping_guard;
 pub mod memory_store;
 pub mod miss;

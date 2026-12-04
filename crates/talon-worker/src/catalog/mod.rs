@@ -5,6 +5,7 @@
 mod benchmark;
 mod codec;
 mod model;
+pub(crate) mod paged_paths;
 mod reconcile;
 mod rows;
 mod snapshot;
