@@ -37,10 +37,15 @@ pub(super) struct Journal {
     pub(super) control: Arc<TestControl>,
 }
 impl Journal {
+    /// Shares the replay model with foreground lookups and checkpoint batches.
+    /// Those callers choose their guard lifetimes so a batch never holds the
+    /// catalog across I/O and nonblocking unlink can try the same lock.
     pub(super) fn catalog(&self) -> &LiveModel {
         &self.model
     }
 
+    /// All streams and checkpoints share the same access-log generation.
+    /// The caller performing compaction holds its read guard through Replace.
     pub(super) fn access(&self) -> &super::access::Persistence {
         &self.access
     }

@@ -1,15 +1,7 @@
 use super::super::{lookup::REFERENCED, StagedSegment};
 use super::*;
-use crate::eviction::{CacheUnit, EvictionCandidate, PolicyState};
-
-pub(in crate::small_store) struct EvictionScan<'a> {
-    pub bytes: &'a mut u64,
-    pub excluded: &'a HashSet<CacheUnit>,
-    pub selected: &'a mut HashSet<CacheUnit>,
-    pub scans: &'a mut usize,
-    pub limit: usize,
-    pub second_pass: bool,
-}
+use crate::eviction::{CacheUnit, PolicyState, SmallEvictionScan};
+use crate::small_store::policy::SmallAccess;
 
 impl Catalog {
     pub(in crate::small_store) fn compact_totals(&self, stream: usize) -> (u64, usize) {
@@ -31,18 +23,19 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn compact_candidates(
+    pub(in crate::small_store) fn visit_compact_candidates(
         &mut self,
         stream: usize,
         clock: &mut usize,
-        scan: EvictionScan<'_>,
-    ) -> Vec<EvictionCandidate> {
-        let EvictionScan {
+        scan: SmallEvictionScan<'_>,
+        mut visit: impl FnMut(CacheUnit, u64, Arc<SmallAccess>),
+    ) {
+        let SmallEvictionScan {
             bytes,
             excluded,
             selected,
             scans,
-            limit,
+            mut limit,
             second_pass,
         } = scan;
         if self
@@ -50,12 +43,11 @@ impl Catalog {
             .get(&stream)
             .map_or(true, |total| total.1 == 0)
         {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::new();
         let capacity = self.lookup.capacity();
         let mut walked = 0;
-        while walked < capacity && *scans > 0 && out.len() < limit && *bytes > 0 {
+        while walked < capacity && *scans > 0 && limit > 0 && *bytes > 0 {
             let slot = *clock % capacity;
             *clock = slot + 1;
             walked += 1;
@@ -87,14 +79,9 @@ impl Catalog {
             }
             *bytes = bytes.saturating_sub(entry.bytes);
             selected.insert(unit.clone());
-            out.push(EvictionCandidate {
-                unit,
-                revision,
-                small: Some(ticket),
-                compact: None,
-            });
+            limit -= 1;
+            visit(unit, revision, ticket);
         }
-        out
     }
 
     pub(in crate::small_store) fn segment_entries(

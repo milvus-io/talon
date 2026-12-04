@@ -1,8 +1,10 @@
-use super::catalog::{EvictionScan, LiveModel};
+use super::catalog::LiveModel;
 use super::lookup::VISIBLE;
+use super::policy::SmallAccess;
 use super::Location;
-use crate::eviction::{AccessHandle, PolicyEntry, PolicyState};
+use crate::eviction::{AccessHandle, CacheUnit, PolicyEntry, PolicyState, SmallEvictionScan};
 use crate::small_store::key::{SmallIdentity, SmallKey};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Directory {
@@ -45,27 +47,18 @@ impl Directory {
         self.catalog.0.read().unwrap().has_recency()
     }
 
-    pub(crate) fn compact_candidates(
+    /// Emits selected tickets while holding the catalog write lock.
+    pub(crate) fn visit_compact_candidates(
         &mut self,
-        bytes: &mut u64,
-        excluded: &std::collections::HashSet<crate::eviction::CacheUnit>,
-        selected: &mut std::collections::HashSet<crate::eviction::CacheUnit>,
-        scans: &mut usize,
-        limit: usize,
-        second_pass: bool,
-    ) -> Vec<crate::eviction::EvictionCandidate> {
-        self.catalog.0.write().unwrap().compact_candidates(
+        scan: SmallEvictionScan<'_>,
+        visit: impl FnMut(CacheUnit, u64, Arc<SmallAccess>),
+    ) {
+        self.catalog.0.write().unwrap().visit_compact_candidates(
             self.slot,
             &mut self.clock,
-            EvictionScan {
-                bytes,
-                excluded,
-                selected,
-                scans,
-                limit,
-                second_pass,
-            },
-        )
+            scan,
+            visit,
+        );
     }
     pub(super) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
         self.catalog.0.read().unwrap().segment_entries(segment)
@@ -217,9 +210,9 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eviction::{CacheUnit, SharedUnit};
+    use crate::eviction::SharedUnit;
     use crate::{BlockIndex, Lru};
-    use std::sync::{mpsc, Arc, RwLock};
+    use std::sync::{mpsc, RwLock};
     use std::time::Duration;
     use talon_core::{Backend, BlockId, ObjectId, Version};
 
@@ -643,17 +636,72 @@ mod tests {
             .unwrap();
         let mut scans = 7;
         let mut bytes = u64::MAX;
-        let candidates = directory.compact_candidates(
-            &mut bytes,
-            &Default::default(),
-            &mut Default::default(),
-            &mut scans,
-            10,
-            false,
+        directory.visit_compact_candidates(
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &Default::default(),
+                selected: &mut Default::default(),
+                scans: &mut scans,
+                limit: 10,
+                second_pass: false,
+            },
+            |_, _, _| panic!("pinned row selected"),
         );
-        assert!(candidates.is_empty());
         assert_eq!(scans, 0);
         assert_eq!(directory.clock, 7);
+    }
+
+    #[test]
+    fn compact_scan_preserves_second_chance_and_selected_ticket() {
+        let (mut directory, key) = fixture(3);
+        let entry = directory.policy_get(&key(0)).unwrap();
+        let ticket = entry.access.small().unwrap();
+        let excluded = [CacheUnit::Whole(key(1))].into_iter().collect();
+        let mut selected = [CacheUnit::Whole(key(2))].into_iter().collect();
+        let mut bytes = entry.bytes;
+        let capacity = directory.compact_capacity();
+
+        ticket.touch();
+        let mut scans = capacity + 1;
+        directory.visit_compact_candidates(
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &excluded,
+                selected: &mut selected,
+                scans: &mut scans,
+                limit: 1,
+                second_pass: false,
+            },
+            |_, _, _| panic!("referenced, excluded or selected row emitted"),
+        );
+        assert_eq!(scans, 1, "the scan must stop after one revolution");
+        assert_eq!(bytes, entry.bytes);
+        assert!(!ticket.referenced());
+        let cleared_revision = ticket.policy_state().revision;
+        assert_ne!(cleared_revision, entry.revision);
+
+        ticket.touch();
+        scans = capacity;
+        let mut emitted = Vec::new();
+        directory.visit_compact_candidates(
+            SmallEvictionScan {
+                bytes: &mut bytes,
+                excluded: &excluded,
+                selected: &mut selected,
+                scans: &mut scans,
+                limit: 1,
+                second_pass: true,
+            },
+            |unit, revision, ticket| emitted.push((unit, revision, ticket)),
+        );
+        assert_eq!(emitted.len(), 1);
+        let (unit, revision, selection) = emitted.pop().unwrap();
+        assert_eq!(unit, CacheUnit::Whole(key(0)));
+        assert!(Arc::ptr_eq(ticket, &selection));
+        assert_ne!(revision, cleared_revision);
+        assert!(selection.is_current(revision));
+        assert!(selected.contains(&unit));
+        assert_eq!(bytes, 0);
     }
 
     #[test]

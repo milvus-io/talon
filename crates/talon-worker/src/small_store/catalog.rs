@@ -1,5 +1,4 @@
 mod visibility;
-pub(super) use visibility::EvictionScan;
 
 use super::journal::{Event, Model, SegmentMeta};
 use super::lookup::{Lookup, POLICY, VISIBLE};

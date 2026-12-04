@@ -454,6 +454,9 @@ impl PageReads {
 }
 
 impl BlockIndex {
+    /// Page reads and mutations use the same work table as directory updates.
+    /// Leases can retain it for drop or cancellation after releasing page rows,
+    /// which may already be borrowed when the caller obtains this handle.
     pub(crate) fn page_work(&self) -> &Arc<PageWork> {
         &self.page_work
     }

@@ -505,10 +505,6 @@ fn replay_access(
     }
 }
 
-// Called after syncing the destination data and directory, with the relocation
-// gate and I/O permit held but outside the foreground publication locks. A
-// failed Replace leaves the source visible. The destination stays invisible
-// and its durable file or WAL record prevents allocator reuse after a crash.
 impl Persistence {
     fn finish_delta_checkpoint(&self) {
         let mut state = self.disk.lock().unwrap();
@@ -576,6 +572,10 @@ impl Persistence {
         Ok(())
     }
 
+    /// Called after syncing the destination data and directory, with the relocation
+    /// gate and I/O permit held and outside the foreground publication locks.
+    /// A failed Replace leaves the source visible. The invisible destination's
+    /// durable file or WAL record prevents allocator reuse after a crash.
     pub(in crate::small_store) async fn persist_relocation(
         &self,
         journal: &journal::Journal,

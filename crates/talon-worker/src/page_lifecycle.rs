@@ -1169,6 +1169,21 @@ impl PageWork {
         self.has_pending.store(true, Ordering::Relaxed);
     }
 
+    fn scan_pending(&self, slot: usize, retry_from: Option<u32>, limit: usize) -> (bool, Vec<u32>) {
+        let pending = self.pending.lock().unwrap();
+        pending.get(&slot).map_or((false, Vec::new()), |pending| {
+            let retries = retry_from.map_or_else(Vec::new, |start| {
+                pending
+                    .retries
+                    .range(start..)
+                    .copied()
+                    .take(limit)
+                    .collect()
+            });
+            (pending.cleanup, retries)
+        })
+    }
+
     pub(crate) fn cancel_retry(&self, slot: usize, page: u32) {
         let mut pending = self.pending.lock().unwrap();
         if let Some(work) = pending.get_mut(&slot) {
@@ -1439,24 +1454,14 @@ impl PageLifecycle {
                 if slot != start_slot {
                     cursor.page = 0;
                 }
-                let (cleanup, retries) = {
-                    let pending = self.index.page_work().pending.lock().unwrap();
-                    pending.get(&slot).map_or((false, Vec::new()), |pending| {
-                        let retries = if tti.is_none() {
-                            u32::try_from(cursor.page).ok().map_or(Vec::new(), |start| {
-                                pending
-                                    .retries
-                                    .range(start..)
-                                    .copied()
-                                    .take(budget + 1)
-                                    .collect()
-                            })
-                        } else {
-                            Vec::new()
-                        };
-                        (pending.cleanup, retries)
-                    })
-                };
+                let retry_from = tti
+                    .is_none()
+                    .then(|| u32::try_from(cursor.page).ok())
+                    .flatten();
+                let (cleanup, retries) =
+                    self.index
+                        .page_work()
+                        .scan_pending(slot, retry_from, budget + 1);
                 if cleanup {
                     report.empty.push(self.mutation(id.clone()));
                     return false;

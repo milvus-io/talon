@@ -96,8 +96,8 @@ impl Operation {
 }
 
 impl PendingIntents {
-    pub(super) fn get(&self, transaction: u64) -> Option<Arc<Intent>> {
-        self.transactions.get(&transaction).cloned()
+    pub(super) fn get(&self, transaction: u64) -> Option<&Arc<Intent>> {
+        self.transactions.get(&transaction)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -109,12 +109,6 @@ impl PendingIntents {
             .iter()
             .map(|(&id, intent)| (id, intent.clone()))
             .collect()
-    }
-
-    pub(super) fn checkpoint_intents(&self) -> impl ExactSizeIterator<Item = (u64, Intent)> + '_ {
-        self.transactions
-            .iter()
-            .map(|(&id, intent)| (id, (**intent).clone()))
     }
 
     fn validate_new(&self, transaction: u64) -> anyhow::Result<()> {
@@ -198,6 +192,7 @@ impl State {
             .read()
             .unwrap()
             .get(transaction)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown catalog transaction"))?;
         let kind = StoreKind::from_path(&intent.store).expect("validated store");
         self.live.directory.write().unwrap().apply(

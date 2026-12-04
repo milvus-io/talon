@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::small_store::policy::SmallAccess;
 #[cfg(test)]
 use talon_core::Version;
 use talon_core::{BlockId, PageIndex};
@@ -359,8 +360,17 @@ impl AccessHandle {
 pub(crate) struct EvictionCandidate {
     pub unit: CacheUnit,
     pub(crate) revision: u64,
-    pub(crate) small: Option<Arc<crate::small_store::policy::SmallAccess>>,
+    pub(crate) small: Option<Arc<SmallAccess>>,
     pub(crate) compact: Option<Arc<compact::Selection>>,
+}
+
+pub(crate) struct SmallEvictionScan<'a> {
+    pub bytes: &'a mut u64,
+    pub excluded: &'a HashSet<CacheUnit>,
+    pub selected: &'a mut HashSet<CacheUnit>,
+    pub scans: &'a mut usize,
+    pub limit: usize,
+    pub second_pass: bool,
 }
 
 /// One complete resident block, independent of its whole/paged representation.
@@ -963,20 +973,30 @@ impl Lru {
                             }
                             let batch = remaining.min(scan_budget).min(64);
                             let mut scans = batch;
-                            let candidates = directory.write().unwrap().compact_candidates(
-                                &mut needed,
-                                excluded,
-                                &mut selected,
-                                &mut scans,
-                                delete_budget - out.len(),
-                                second_pass,
+                            let first_candidate = out.len();
+                            directory.write().unwrap().visit_compact_candidates(
+                                SmallEvictionScan {
+                                    bytes: &mut needed,
+                                    excluded,
+                                    selected: &mut selected,
+                                    scans: &mut scans,
+                                    limit: delete_budget - first_candidate,
+                                    second_pass,
+                                },
+                                |unit, revision, ticket| {
+                                    out.push(EvictionCandidate {
+                                        unit,
+                                        revision,
+                                        small: Some(ticket),
+                                        compact: None,
+                                    });
+                                },
                             );
-                            for candidate in &candidates {
+                            for candidate in &out[first_candidate..] {
                                 selected_bytes = selected_bytes.saturating_add(
                                     candidate.small.as_ref().unwrap().policy_state().bytes,
                                 );
                             }
-                            out.extend(candidates);
                             scan_budget -= batch - scans;
                             remaining -= batch;
                         }
