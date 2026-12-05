@@ -586,17 +586,17 @@ async fn standalone_paged_store_retains_and_reclaims_a_fill() {
         calls: AtomicUsize::new(0),
     });
     let lock = Arc::new(crate::page_access_store::CacheRootLock::acquire(root.path()).unwrap());
-    let service = crate::catalog::service(lock).unwrap();
-    let catalog = crate::catalog::Catalog::with_service(
+    let service = crate::store::catalog::service(lock).unwrap();
+    let catalog = crate::store::catalog::Catalog::with_service(
         &service,
         root.path(),
-        crate::catalog::transaction_budget(),
+        crate::store::catalog::transaction_budget(),
         None,
     )
     .unwrap();
     let store = WholeBlockStore::open_with_catalog(
         root.path(),
-        Arc::new(crate::fd_cache::FdCache::new(8)),
+        Arc::new(crate::fs::fd_cache::FdCache::new(8)),
         catalog.clone(),
     )
     .unwrap();

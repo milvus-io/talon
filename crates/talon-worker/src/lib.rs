@@ -4,75 +4,47 @@
 //! provides an in-memory [`ObjectStore`](talon_core::ObjectStore)
 //! implementation, with room to add tiered/persistent backends later.
 
-pub mod background;
-mod block_key;
-pub mod block_store;
-pub mod cache_reset;
-pub mod capacity;
-mod catalog;
-mod clock;
-pub mod connection_admission;
-mod data_error;
-mod directory_sync;
-pub mod eviction;
-mod fd_cache;
-pub mod flusher;
-pub mod identity;
+mod admin;
+mod admission;
+mod connection;
+mod fs;
 pub mod index;
-pub mod loader;
-mod lock;
-mod lookup;
-pub mod mapping_guard;
-pub mod memory_store;
-pub mod miss;
-pub mod observability;
-mod page_access_shard;
-pub mod page_access_store;
-mod page_cleanup;
-pub mod page_gc;
-mod page_lifecycle;
-pub mod paged_store;
-pub mod rate_limit;
-mod recovery;
-mod residency;
+mod meta;
 pub mod runtime;
-pub mod sendfile;
-pub mod small_store;
-#[cfg(target_os = "linux")]
-pub mod splice;
-pub mod staging;
-mod storage_address;
-pub mod tokio_conn;
-#[cfg(target_os = "linux")]
-pub mod uring_conn;
-#[cfg(target_os = "linux")]
-pub mod uring_serve;
-pub mod wal;
-pub mod wal_checkpoint;
-pub mod wal_commit;
+mod scheduler;
+mod store;
 mod worker_metrics;
-pub mod write_cache;
+mod write_back;
 
-pub use block_store::WholeBlockStore;
-pub use capacity::{CacheDirConfig, CacheDirs};
-pub use connection_admission::ConnectionAdmission;
-pub use eviction::{CacheUnit, Lru};
-pub use flusher::{FlushOutcome, FlushPolicy, FlushStats, Flusher};
-pub use index::{BlockIndex, Presence};
-pub use loader::{LoadOutcome, LoadTask, LoaderPool};
-pub use memory_store::{MemoryInsert, MemoryPageKey, MemoryStore};
-pub use miss::{touched_pages, Admission, InFlightGuard, InFlightLoads, LoadKey};
-pub use observability::{serve_admin, WorkerObservability, WorkerReadiness};
-pub use paged_store::PagedBlockStore;
-pub use rate_limit::{NamespaceRateLimiter, Throttled};
-pub use runtime::{ServeOutcome, Worker, WorkerRuntime};
-pub use sendfile::{
+pub use admin::{dynamic_config, mapping_guard, observability};
+pub use admission::{loader, miss, rate_limit};
+pub use connection::{connection_admission, sendfile, tokio_conn};
+#[cfg(target_os = "linux")]
+pub use connection::{splice, uring_conn, uring_serve};
+pub use fs::{cache_reset, capacity, identity, page_access_store};
+pub use index::eviction;
+pub use scheduler::{background, page_gc};
+pub use store::{block_store, memory_store, paged_store, small_store};
+pub use write_back::{flusher, staging, wal, wal_checkpoint, wal_commit, write_cache};
+
+pub use admin::observability::{serve_admin, WorkerObservability, WorkerReadiness};
+pub use admission::loader::{LoadOutcome, LoadTask, LoaderPool};
+pub use admission::miss::{touched_pages, Admission, InFlightGuard, InFlightLoads, LoadKey};
+pub use admission::rate_limit::{NamespaceRateLimiter, Throttled};
+pub use connection::connection_admission::ConnectionAdmission;
+pub use connection::sendfile::{
     send_file_range, send_header_and_file_range, send_header_and_file_ranges, DEFAULT_CHUNK,
 };
 #[cfg(target_os = "linux")]
-pub use splice::{ingest_put, splice_to_file};
-pub use staging::{Checksum, Stager};
+pub use connection::splice::{ingest_put, splice_to_file};
+pub use fs::capacity::{CacheDirConfig, CacheDirs};
+pub use index::access::{BlockIndex, Presence};
+pub use index::eviction::{CacheUnit, Lru};
+pub use runtime::{ServeOutcome, Worker, WorkerRuntime};
+pub use store::block_store::WholeBlockStore;
+pub use store::memory_store::{MemoryInsert, MemoryPageKey, MemoryStore};
+pub use store::paged_store::PagedBlockStore;
 pub use worker_metrics::WorkerMetrics;
-pub use write_cache::{FlushItem, WriteCache};
-
-pub mod dynamic_config;
+pub use write_back::flusher::{FlushOutcome, FlushPolicy, FlushStats, Flusher};
+pub use write_back::staging::{Checksum, Stager};
+pub use write_back::write_cache::{FlushItem, WriteCache};

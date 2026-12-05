@@ -59,10 +59,10 @@ charged_pages 8。ResidentMeta 的 24 B = BlockKey 8 + len 8 + page_size 4 + pag
 这是结构体本体；上表还包括它关联的身份、索引和容器内存。
 PagedBlockStore 自身的 104 B 是共享 store 对象，不按 block 复制。
 
-源码：[identity](../../crates/talon-worker/src/block_key.rs)、
-[directory](../../crates/talon-worker/src/index/directory.rs)、
-[index](../../crates/talon-worker/src/index/mod.rs)、
-[catalog](../../crates/talon-worker/src/catalog/model.rs)。
+源码：[identity](../../crates/talon-worker/src/meta/block_key.rs)、
+[directory](../../crates/talon-worker/src/index/access/directory.rs)、
+[index](../../crates/talon-worker/src/index/access/mod.rs)、
+[catalog](../../crates/talon-worker/src/store/catalog/model.rs)。
 
 ## Page 侧元数据
 
@@ -106,7 +106,7 @@ catalog 页分配表叶节点 **144 B**、第二个 PageState **48 B**，以及�
 这里 page_count 指实际 resident pages，逻辑上存在但未缓存的页不各分配一套元数据。
 `PresentBitmap` 在当前 resident 表示中已删除，只在 API/恢复等临时表示中重建。
 
-源码：[PageMap](../../crates/talon-worker/src/residency/page_table.rs)、
+源码：[PageMap](../../crates/talon-worker/src/meta/page_table.rs)、
 [基线的 PageEntry/PageState](https://github.com/milvus-io/talon/blob/0205d79ab3287691c1623bc389a859744abed5da/crates/talon-worker/src/page_lifecycle.rs)。
 
 ## 默认维护功能增加的内存
@@ -153,8 +153,8 @@ page 填充和相关删除路径仍可按需创建。关闭 TTI 的完整按需�
 这些是 sidecar 尚未退休时的增加量，维护扫描满足退休条件后可回收。
 
 源码：[恢复配置](../../crates/talon-worker/src/runtime/namespaces.rs)、
-[LRU 恢复](../../crates/talon-worker/src/eviction/recovery.rs)、
-[TTI 绑定](../../crates/talon-worker/src/runtime/page_maintenance.rs)。
+[LRU 恢复](../../crates/talon-worker/src/index/eviction/recovery.rs)、
+[TTI 绑定](../../crates/talon-worker/src/runtime/mod.rs)。
 
 ## 容量、在线填充和热读附加项
 
@@ -186,9 +186,9 @@ Directory.slots 及其他容器的历史峰值容量也可能在删除后继续�
 version cache 在本例字符串长度、相同装载率下约为 `105/0.5 + 144 = 354 B/object`。
 这两个数字是基于实测类型布局的公式示例，不是本次对真实 FD/version cache 的分配实测。
 
-源码：[FD cache](../../crates/talon-worker/src/fd_cache.rs)、
-[version cache](../../crates/talon-worker/src/runtime.rs)、
-[L1](../../crates/talon-worker/src/memory_store.rs)。
+源码：[FD cache](../../crates/talon-worker/src/fs/fd_cache.rs)、
+[version cache](../../crates/talon-worker/src/runtime/mod.rs)、
+[L1](../../crates/talon-worker/src/store/memory_store.rs)。
 
 ## 复现与证据
 

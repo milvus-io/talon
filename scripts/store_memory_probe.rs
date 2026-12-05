@@ -1,5 +1,5 @@
 use super::*;
-use crate::{eviction::Lru, page_lifecycle::PageLifecycle};
+use crate::{eviction::Lru, store::paged_store::lifecycle::PageLifecycle};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     mem::{align_of, size_of},
