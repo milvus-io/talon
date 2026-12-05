@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::{AuthenticatedPrincipal, GatewayAccess, GatewayTarget, ProviderProtocol};
+use crate::model::{AuthenticatedPrincipal, GatewayAccess, GatewayTarget, ProviderProtocol};
 
 /// One authentication or authorization audit decision.
 #[derive(Debug, Clone, PartialEq, Eq)]

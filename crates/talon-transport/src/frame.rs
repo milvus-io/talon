@@ -36,6 +36,14 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// `sendfile` and are not required to fit in one framed control payload.
 pub const MAX_PAYLOAD_LEN: u32 = 320 << 20;
 
+/// Maximum payload for a control-plane frame (bincode `ControlMessage`). These
+/// are small membership/placement messages; 1 MiB is generous and keeps a
+/// control listener from ever committing a data-plane-sized buffer.
+pub const MAX_CONTROL_PAYLOAD_LEN: u32 = talon_core::MAX_CONTROL_PAYLOAD_BYTES as u32;
+
+/// Maximum payload for a `Ping` frame — it carries no payload at all.
+pub const MAX_PING_PAYLOAD_LEN: u32 = 0;
+
 /// The kind of message a frame carries.
 ///
 /// Data-plane variants (`Get`, `GetRange`, `Put`) are followed by raw bytes;
@@ -113,6 +121,47 @@ impl MsgType {
             other => return Err(FrameError::UnknownMsgType(other)),
         })
     }
+}
+
+/// The maximum accepted payload length for a given message type.
+///
+/// `Get`/`GetRange` data frames may be large (a block), so they keep the
+/// transport maximum. A `Put`/`Delete` *frame* only carries a small bincode
+/// header (the raw object body for a Put streams separately and is length-capped
+/// by the worker, not by this frame limit), so they are capped tightly like
+/// control frames. Ping frames are capped tightly too.
+pub fn max_payload_for(msg_type: MsgType) -> u32 {
+    match msg_type {
+        MsgType::Control => MAX_CONTROL_PAYLOAD_LEN,
+        MsgType::Ping => MAX_PING_PAYLOAD_LEN,
+        MsgType::Put
+        | MsgType::Delete
+        | MsgType::GetCachedRange
+        | MsgType::AdmitCachedBlock
+        | MsgType::GetRangeNamespace
+        | MsgType::GetCachedRangeNamespace
+        | MsgType::GetVersionedRange
+        | MsgType::GetVersionedRangeNamespace
+        | MsgType::GetExactRange
+        | MsgType::GetExactRangeNamespace => MAX_CONTROL_PAYLOAD_LEN,
+        MsgType::Get | MsgType::GetRange => MAX_PAYLOAD_LEN,
+    }
+}
+
+/// Whether this message type accepts a v2 request metadata envelope.
+pub fn supports_v2(kind: MsgType) -> bool {
+    matches!(
+        kind,
+        MsgType::Control
+            | MsgType::GetRange
+            | MsgType::GetRangeNamespace
+            | MsgType::GetCachedRange
+            | MsgType::GetCachedRangeNamespace
+            | MsgType::GetVersionedRange
+            | MsgType::GetVersionedRangeNamespace
+            | MsgType::GetExactRange
+            | MsgType::GetExactRangeNamespace
+    )
 }
 
 /// Frame flag bitset.
@@ -218,7 +267,7 @@ impl FrameHeader {
             return Err(FrameError::UnsupportedVersion(version));
         }
         let msg_type = MsgType::from_u8(buf[3])?;
-        if version == 2 && !crate::envelope::supports_v2(msg_type) {
+        if version == 2 && !supports_v2(msg_type) {
             return Err(FrameError::InvalidEnvelope);
         }
         let flags = Flags(u16::from_be_bytes([buf[4], buf[5]]));

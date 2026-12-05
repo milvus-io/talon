@@ -19,8 +19,8 @@ mod tls;
 
 pub use audit::{GatewayAuditSink, SecurityAuditEvent};
 pub use authorization::{
-    AuthenticatedPrincipal, AuthorizationGrant, AuthorizationPolicy, AuthorizationPolicyError,
-    GatewayAuthenticationError, GatewayAuthenticator,
+    AuthorizationGrant, AuthorizationPolicy, AuthorizationPolicyError, GatewayAuthenticationError,
+    GatewayAuthenticator,
 };
 pub use cache_mark::{
     CacheFallback, CacheLookup, CacheMarkError, CachePopulation, EffectiveDecision,
@@ -29,9 +29,9 @@ pub use cache_mark::{
 pub use config::{GatewayConfig, GatewayConfigError, GatewayMode, GatewaySecurity, OriginAuthMode};
 pub use metrics::GatewayMetrics;
 pub use model::{
-    FailureReason, GatewayAccess, GatewayAccessRequirement, GatewayAdapter, GatewayOperation,
-    GatewayOutcome, GatewayRequestContext, GatewayResponse, GatewayRoute, GatewayTarget,
-    ProviderProtocol,
+    AuthenticatedPrincipal, FailureReason, GatewayAccess, GatewayAccessRequirement, GatewayAdapter,
+    GatewayOperation, GatewayOutcome, GatewayRequestContext, GatewayResponse, GatewayRoute,
+    GatewayTarget, ProviderProtocol,
 };
 pub use origin_metadata::{OriginMetadataIndex, OriginObjectMetadata};
 pub use runtime::{

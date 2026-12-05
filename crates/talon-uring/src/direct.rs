@@ -41,6 +41,22 @@ impl DirectIoAlignment {
                 io::Error::new(io::ErrorKind::InvalidInput, "direct I/O length overflow")
             })
     }
+
+    /// Allocate a zeroed buffer and return the start of its padded, aligned window.
+    pub(crate) fn allocate_zeroed(self, len: usize) -> io::Result<(Vec<u8>, usize)> {
+        let total = self
+            .round_len(len)?
+            .checked_add(self.memory - 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "download too large"))?;
+        let mut allocation = Vec::new();
+        allocation
+            .try_reserve_exact(total)
+            .map_err(|_| io::Error::other("download buffer allocation failed"))?;
+        allocation.resize(total, 0);
+        let start = allocation.as_ptr().align_offset(self.memory);
+        Ok((allocation, start))
+    }
+
     /// Probe a regular file in the actual cache directory, not the directory's
     /// block size or a guessed device sector size. Older kernels without
     /// STATX_DIOALIGN use verified direct writes to this private temporary file.
@@ -89,7 +105,8 @@ impl DirectIoAlignment {
         let capacity = bound
             .checked_mul(2)
             .ok_or_else(|| io::Error::other("direct I/O probe size overflow"))?;
-        let buffer = crate::AlignedBuf::new(capacity, Self::new(bound, bound)?)?;
+        let (allocation, start) = Self::new(bound, bound)?.allocate_zeroed(capacity)?;
+        let buffer = &allocation[start..start + capacity];
         // SAFETY: the fd is live and exclusively owned by this probe. Set
         // O_DIRECT before any writes; never mix it with buffered writes.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -100,7 +117,7 @@ impl DirectIoAlignment {
         }
         let write = |start: usize, len: usize, offset: usize| -> io::Result<bool> {
             let written = loop {
-                match file.write_at(&buffer.as_ref()[start..start + len], offset as u64) {
+                match file.write_at(&buffer[start..start + len], offset as u64) {
                     Ok(written) => break written,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.raw_os_error() == Some(libc::EINVAL) => return Ok(false),

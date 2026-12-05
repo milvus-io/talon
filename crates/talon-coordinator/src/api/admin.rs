@@ -12,8 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use tokio::net::TcpListener;
 
-use super::state::CoordinatorObservability;
-use super::state_error_kind;
+use crate::observability::{state_error_kind, CoordinatorObservability};
 
 /// Serve coordinator health, readiness, and metrics endpoints.
 pub async fn serve_admin(
@@ -56,7 +55,7 @@ pub fn admin_router(state: Arc<CoordinatorObservability>) -> Router {
         .route("/api/v1/worker-discovery", get(worker_discovery))
         .with_state(Arc::clone(&state))
         // Read-only versioned management API under /api/v1 (issue #82).
-        .merge(crate::api::router(state))
+        .merge(super::router(state))
         // Embedded management UI under / and /ui (issue #83).
         .merge(crate::ui::router())
 }
@@ -186,7 +185,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::observability::state::{observability, observability_with_state_failure_grace};
+    use crate::observability::{
+        observability, observability_with_state_failure_grace, worker_status,
+    };
 
     #[tokio::test]
     async fn discovery_api_exposes_retained_states_and_bounded_metrics() {
@@ -214,7 +215,7 @@ mod tests {
             ("conflict", "second"),
             ("retired", "stale"),
         ] {
-            let mut status = crate::observability::state::worker_status();
+            let mut status = worker_status();
             status.node.id = talon_core::NodeId::new(id);
             status.incarnation_id = incarnation.into();
             store

@@ -40,9 +40,9 @@ use etcd_client::{Client, Compare, CompareOp, GetOptions, Txn, TxnOp};
 use tokio::time::timeout;
 
 use crate::capability::{Capability, CapabilitySet};
-use crate::error::{MetadataBackend, MetadataError, MetadataResult};
+use crate::error::{MetadataBackend, MetadataError, MetadataResult, StoreRevision};
 use crate::record::{InodeNumber, InodeRecord, LinkCount, NamespaceId, PathIndexEntry};
-use crate::revision::{MappingRevision, StoreRevision};
+use crate::revision::MappingRevision;
 use crate::transaction::{Operation, Precondition, Transaction, TransactionOutcome};
 use crate::{BackendHealth, MetadataStore, DEFAULT_METADATA_PREFIX};
 

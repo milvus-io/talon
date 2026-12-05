@@ -5,6 +5,7 @@ use std::sync::Arc;
 use talon_core::{Backend, BackendStore, OriginOptions};
 
 use crate::broker::{self, NormalizedBrokerConfig};
+use crate::credentials::env_var;
 use crate::workload_identity::{
     self as identity, ResolutionContext, SelectedAzure, SelectedGcs, SelectedS3,
 };
@@ -175,7 +176,7 @@ impl S3Origin {
         if let Some(tls) = input.use_ssl {
             config.tls = tls;
         }
-        let credentials = identity::select_s3(input.keys, input.credentials, &identity::env_var)?;
+        let credentials = identity::select_s3(input.keys, input.credentials, &env_var)?;
         validate_s3_broker_endpoint(
             input.endpoint.as_deref(),
             credentials.broker().map(NormalizedBrokerConfig::request),
@@ -216,7 +217,7 @@ impl GcsOrigin {
         }
         let credentials = match input.credentials {
             GcsCredentialInput::Resolve { keys, options } => {
-                GcsAuth::Selected(identity::select_gcs(keys, *options, &identity::env_var)?)
+                GcsAuth::Selected(identity::select_gcs(keys, *options, &env_var)?)
             }
             GcsCredentialInput::Fixed(token) => GcsAuth::Fixed(token),
         };
@@ -280,7 +281,7 @@ impl AzureOrigin {
                 &input.account,
                 shared_key,
                 *options,
-                &identity::env_var,
+                &env_var,
             )?),
             AzureCredentialInput::FixedSas(sas) => AzureAuth::FixedSas(sas),
         };
@@ -378,7 +379,7 @@ impl BackendBuildConfig {
     pub(crate) fn dynamic(
         backend: Backend,
         broker: crate::BrokerConfig,
-        defaults: &crate::DynamicBackendDefaults,
+        default_s3_path_style: Option<bool>,
     ) -> Result<(Self, Option<OriginOptions>), String> {
         broker.validate_request()?;
         let mut origin = broker.origin.clone().expect("validated request origin");
@@ -404,7 +405,7 @@ impl BackendBuildConfig {
                         .use_virtual_host
                         .take()
                         .map(|v| !v)
-                        .or(defaults.s3_path_style)
+                        .or(default_s3_path_style)
                         .unwrap_or(false),
                     use_ssl,
                     validation,

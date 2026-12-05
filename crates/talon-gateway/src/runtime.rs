@@ -19,14 +19,12 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutBody;
 
 use crate::audit::{GatewayAuditSink, SecurityAuditEvent, TracingAuditSink};
-use crate::authorization::{
-    AuthenticatedPrincipal, AuthorizationPolicy, AuthorizationTelemetry, GatewayAuthenticator,
-};
+use crate::authorization::{AuthorizationPolicy, AuthorizationTelemetry, GatewayAuthenticator};
 use crate::config::{GatewayConfig, GatewayConfigError, GatewayMode, GatewaySecurity};
 use crate::metrics::{GatewayMetrics, RequestObservation, ResponseObserver};
 use crate::model::{
-    FailureReason, GatewayAdapter, GatewayOperation, GatewayOutcome, GatewayRequestContext,
-    GatewayResponse, GatewayRoute,
+    AuthenticatedPrincipal, FailureReason, GatewayAdapter, GatewayOperation, GatewayOutcome,
+    GatewayRequestContext, GatewayResponse, GatewayRoute,
 };
 use crate::tls::{GatewayConnectionInfo, GatewayTlsConfig, GatewayTlsError, GatewayTlsListener};
 

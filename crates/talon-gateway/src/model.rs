@@ -8,6 +8,25 @@ use axum::extract::Request;
 use axum::response::Response;
 use talon_core::{Backend, ObjectId};
 
+/// Identity established by a trusted provider authenticator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal {
+    /// Stable policy identity. This value is never emitted in metrics or audit logs.
+    pub id: String,
+    /// Provider tenant or storage account established from the credential.
+    pub provider_account: String,
+}
+
+impl AuthenticatedPrincipal {
+    /// Construct a trusted principal for insertion into request extensions.
+    pub fn new(id: impl Into<String>, provider_account: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            provider_account: provider_account.into(),
+        }
+    }
+}
+
 /// Object-store protocol served by one gateway process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderProtocol {

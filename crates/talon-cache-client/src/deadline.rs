@@ -21,6 +21,19 @@ thread_local! {
     static SHARD: Cell<usize> = Cell::new(NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS);
 }
 
+/// Build the `io::Error` a timeout surfaces as.
+///
+/// Timeouts are reported as [`std::io::ErrorKind::TimedOut`] so they flow
+/// through the existing `WorkerError::Io` / `CoordinatorError::Io` paths and
+/// trigger the callers' replica-fallback and placement-refresh logic, exactly
+/// like a connection reset does.
+pub fn timeout_error(what: &str, after: Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{what} timed out after {after:?}"),
+    )
+}
+
 struct Wakeup {
     runtime: Id,
     at: Instant,
@@ -71,7 +84,7 @@ impl Deadlines {
         let Some(deadline) = now.checked_add(timeout) else {
             return tokio::time::timeout(timeout, future)
                 .await
-                .unwrap_or_else(|_| Err(E::from(crate::pool::timeout_error(what, timeout))));
+                .unwrap_or_else(|_| Err(E::from(timeout_error(what, timeout))));
         };
         tokio::pin!(future);
         if timeout > GRACE {
@@ -97,7 +110,7 @@ impl Deadlines {
         }
         match tokio::time::timeout_at(deadline, future).await {
             Ok(result) => result,
-            Err(_) => Err(E::from(crate::pool::timeout_error(what, timeout))),
+            Err(_) => Err(E::from(timeout_error(what, timeout))),
         }
     }
 }
