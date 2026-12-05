@@ -95,34 +95,44 @@ class DeslopCheckTests(unittest.TestCase):
             "Previous output\n\n## deslop-please\n\nNo new findings.\n\n",
         )
 
-    def test_module_cycle_blocks(self):
-        code, output, summary = self.run_report(report(finding("module-cycle")))
-        self.assertEqual(code, 1)
-        self.assertEqual(output, "::error file=src/lib.rs,line=17::module-cycle: new module-cycle finding\n")
-        self.assertIn("Blocking findings: 1. Warnings: 0.", summary)
-        self.assertIn("<strong>Error</strong> module-cycle: new module-cycle finding", summary)
-        self.assertIn("<code>src/lib.rs:17</code>", summary)
-        self.assertIn("<li>how to find it</li>", summary)
+    def test_blocking_rules_fail(self):
+        for rule in ("module-cycle", "wide-directory", "shallow-module"):
+            with self.subTest(rule=rule):
+                code, output, summary = self.run_report(report(finding(rule)))
+                self.assertEqual(code, 1)
+                self.assertEqual(output, f"::error file=src/lib.rs,line=17::{rule}: new {rule} finding\n")
+                self.assertIn("Blocking findings: 1. Warnings: 0.", summary)
+                self.assertIn(f"<strong>Error</strong> {rule}: new {rule} finding", summary)
+                self.assertIn("<code>src/lib.rs:17</code>", summary)
+                self.assertIn("<li>how to find it</li>", summary)
 
     def test_other_rules_and_unknown_rule_warn(self):
-        rules = ("field-leak", "long-file", "tangle", "wide-directory", "shallow-module", "new-rule")
+        rules = ("field-leak", "long-file", "tangle", "new-rule")
         code, output, summary = self.run_report(report(*(finding(rule) for rule in rules)))
         self.assertEqual(code, 0)
         self.assertEqual(output.splitlines(), [
             f"::warning file=src/lib.rs,line=17::{rule}: new {rule} finding" for rule in rules
         ])
-        self.assertIn("Blocking findings: 0. Warnings: 6.", summary)
+        self.assertIn("Blocking findings: 0. Warnings: 4.", summary)
         for rule in rules:
             self.assertIn(f"<strong>Warning</strong> {rule}: new {rule} finding", summary)
 
     def test_mixed_findings_report_both_severities(self):
-        code, output, summary = self.run_report(report(finding("field-leak"), finding("module-cycle")))
+        code, output, summary = self.run_report(
+            report(
+                finding("field-leak"),
+                finding("module-cycle"),
+                finding("wide-directory"),
+                finding("shallow-module"),
+            )
+        )
         self.assertEqual(code, 1)
         self.assertIn("::warning file=src/lib.rs,line=17::field-leak:", output)
-        self.assertIn("::error file=src/lib.rs,line=17::module-cycle:", output)
-        self.assertIn("Blocking findings: 1. Warnings: 1.", summary)
+        for rule in ("module-cycle", "wide-directory", "shallow-module"):
+            self.assertIn(f"::error file=src/lib.rs,line=17::{rule}:", output)
+            self.assertIn(f"<strong>Error</strong> {rule}:", summary)
+        self.assertIn("Blocking findings: 3. Warnings: 1.", summary)
         self.assertIn("<strong>Warning</strong> field-leak:", summary)
-        self.assertIn("<strong>Error</strong> module-cycle:", summary)
 
     def test_missing_executable_fails_closed(self):
         missing = self.summary_path.with_name("missing-deslop")
