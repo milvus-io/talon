@@ -43,17 +43,9 @@ impl WorkerBackground {
                 }
             }
         });
-        let gc = &runtime.page_gc_config;
         let global_gc = crate::page_gc::PageGcConfig::from(config);
-        let period = Duration::from_millis(
-            worker
-                .namespace_runtimes()
-                .iter()
-                .map(|w| w.page_gc_config.interval_ms)
-                .chain([gc.interval_ms, global_gc.interval_ms])
-                .min()
-                .unwrap(),
-        );
+        let initial_namespaces = worker.namespace_runtimes();
+        let period = WorkerRuntime::tti_gc_period(&initial_namespaces, runtime, &global_gc);
         let w = worker.clone();
         let gc_schedule = Arc::new(tokio::sync::Mutex::new(SliceSchedule::default()));
         scheduler.register_adaptive("tti_gc", period, move || {
@@ -62,18 +54,7 @@ impl WorkerBackground {
             async move {
                 let mut schedule = schedule.lock().await;
                 for namespace in w.namespace_runtimes() {
-                    let name = &namespace.cache_identity;
-                    if schedule.ready(name) {
-                        let complete = namespace.gc_next_batch().await.completed_scan;
-                        schedule.defer(
-                            name,
-                            if complete {
-                                Duration::from_millis(namespace.page_gc_config.interval_ms)
-                            } else {
-                                Duration::ZERO
-                            },
-                        );
-                    }
+                    namespace.run_tti_gc_slice(&mut schedule).await;
                 }
                 Some(schedule.delay(period))
             }
@@ -87,38 +68,17 @@ impl WorkerBackground {
             async move {
                 let mut schedule = schedule.lock().await;
                 for namespace in w.namespace_runtimes() {
-                    let name = &namespace.cache_identity;
-                    if schedule.ready(name) {
-                        let complete = namespace
-                            .cleanup_page_files_batch(4096, 64)
-                            .await
-                            .completed_scan;
-                        schedule.defer(
-                            name,
-                            if complete {
-                                cleanup_period
-                            } else {
-                                Duration::ZERO
-                            },
-                        );
-                    }
+                    namespace
+                        .run_file_cleanup_slice(&mut schedule, cleanup_period)
+                        .await;
                 }
                 Some(schedule.delay(cleanup_period))
             }
         });
         {
             let w = worker.clone();
-            let period = Duration::from_millis(
-                (worker
-                    .namespace_runtimes()
-                    .iter()
-                    .map(|w| w.page_gc_config.checkpoint_interval_ms)
-                    .chain([gc.checkpoint_interval_ms, global_gc.checkpoint_interval_ms])
-                    .min()
-                    .unwrap()
-                    / crate::index::pages::SHARDS as u64)
-                    .max(1),
-            );
+            let period =
+                WorkerRuntime::access_checkpoint_period(&initial_namespaces, runtime, &global_gc);
             let last_checkpoint = Arc::new(Mutex::new(HashMap::new()));
             let last_small_checkpoint = Arc::new(Mutex::new(HashMap::new()));
             let stop = scheduler.stop_signal();
@@ -129,27 +89,11 @@ impl WorkerBackground {
                 let stop = stop.clone();
                 async move {
                     for namespace in w.namespace_runtimes() {
-                        if *stop.borrow() {
+                        if !namespace
+                            .checkpoint_due_access(&last, &last_small, &stop)
+                            .await
+                        {
                             break;
-                        }
-                        if due(
-                            &last,
-                            &namespace,
-                            (namespace.page_gc_config.checkpoint_interval_ms
-                                / crate::index::pages::SHARDS as u64)
-                                .max(1),
-                        ) {
-                            namespace.checkpoint_next_shard().await;
-                        }
-                        if *stop.borrow() {
-                            break;
-                        }
-                        if due(
-                            &last_small,
-                            &namespace,
-                            namespace.page_gc_config.checkpoint_interval_ms,
-                        ) {
-                            namespace.checkpoint_small_access(Some(&stop)).await;
                         }
                     }
                 }
@@ -174,9 +118,8 @@ impl WorkerBackground {
                     let mut states = states.lock().await;
                     let (schedule, collectors) = &mut *states;
                     for namespace in w.namespace_runtimes() {
-                        let name = &namespace.cache_identity;
-                        if schedule.ready(name) {
-                            let gc = collectors.entry(name.to_owned()).or_insert_with(|| {
+                        if namespace.schedule_ready(schedule) {
+                            let gc = namespace.namespace_state(collectors, || {
                                 super::stale_gc::StaleGc::with_head_rate(
                                     &config,
                                     heads.clone(),
@@ -187,7 +130,7 @@ impl WorkerBackground {
                                 .run_slice(&namespace)
                                 .await
                                 .unwrap_or(policy.round_interval);
-                            schedule.defer(name, delay);
+                            namespace.schedule_defer(schedule, delay);
                         }
                     }
                     Some(schedule.delay(policy.round_interval))
@@ -200,7 +143,7 @@ impl WorkerBackground {
             let w = worker.clone();
             scheduler.register_triggered(
                 "ownership_gc",
-                runtime.membership_changed.subscribe(),
+                runtime.subscribe_membership_changes(),
                 move || {
                     let w = w.clone();
                     let states = states.clone();
@@ -211,9 +154,8 @@ impl WorkerBackground {
                         let mut states = states.lock().await;
                         let mut next = None;
                         for namespace in w.namespace_runtimes() {
-                            let state = states
-                                .entry(namespace.cache_identity.clone())
-                                .or_insert_with(|| NamespaceOwnership {
+                            let state =
+                                namespace.namespace_state(&mut states, || NamespaceOwnership {
                                     gc: OwnershipGc::new(&config),
                                     membership: None,
                                     next: None,
@@ -275,30 +217,14 @@ impl WorkerBackground {
         let namespaces = self.worker.namespace_runtimes();
         for namespace in &namespaces {
             namespace.drain_page_mutations().await;
-            if let Some(small) = &namespace.small {
-                // Seals make payloads replayable. WAL rotation and compaction
-                // can wait until the next run without losing those writes.
-                if let Err(error) = small
-                    .seal_for_shutdown(namespace.background_budget.clone())
-                    .await
-                {
-                    tracing::warn!(%error, "small object shutdown seal failed");
-                }
-            }
+            namespace.seal_small_for_shutdown().await;
         }
         // Small Store and paged access deltas share the deadline across namespaces.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         for namespace in &namespaces {
-            if let Some(small) = &namespace.small {
-                if let Err(error) = small
-                    .checkpoint_access_on_shutdown(namespace.background_budget.clone(), deadline)
-                    .await
-                {
-                    if error.kind() != std::io::ErrorKind::Interrupted {
-                        tracing::warn!(%error, "small object shutdown access flush failed");
-                    }
-                }
-            }
+            namespace
+                .checkpoint_small_access_on_shutdown(deadline)
+                .await;
         }
         let budget = Arc::new(super::page_maintenance::ShutdownCheckpoint::new(
             deadline,
@@ -352,12 +278,119 @@ impl WorkerRuntime {
             tracing::warn!(%error, "small object maintenance failed");
         }
     }
+
+    fn tti_gc_period(
+        namespaces: &[Arc<Self>],
+        default_runtime: &Self,
+        global: &crate::page_gc::PageGcConfig,
+    ) -> Duration {
+        Duration::from_millis(
+            namespaces
+                .iter()
+                .map(|w| w.page_gc_config.interval_ms)
+                .chain([
+                    default_runtime.page_gc_config.interval_ms,
+                    global.interval_ms,
+                ])
+                .min()
+                .unwrap(),
+        )
+    }
+
+    fn access_checkpoint_period(
+        namespaces: &[Arc<Self>],
+        default_runtime: &Self,
+        global: &crate::page_gc::PageGcConfig,
+    ) -> Duration {
+        Duration::from_millis(
+            (namespaces
+                .iter()
+                .map(|w| w.page_gc_config.checkpoint_interval_ms)
+                .chain([
+                    default_runtime.page_gc_config.checkpoint_interval_ms,
+                    global.checkpoint_interval_ms,
+                ])
+                .min()
+                .unwrap()
+                / crate::index::pages::SHARDS as u64)
+                .max(1),
+        )
+    }
+
+    async fn run_tti_gc_slice(&self, schedule: &mut SliceSchedule) {
+        if schedule.ready(&self.cache_identity) {
+            let delay = if self.gc_next_batch().await.completed_scan {
+                Duration::from_millis(self.page_gc_config.interval_ms)
+            } else {
+                Duration::ZERO
+            };
+            schedule.defer(&self.cache_identity, delay);
+        }
+    }
+
+    async fn run_file_cleanup_slice(&self, schedule: &mut SliceSchedule, cleanup_period: Duration) {
+        if schedule.ready(&self.cache_identity) {
+            let delay = if self.cleanup_page_files_batch(4096, 64).await.completed_scan {
+                cleanup_period
+            } else {
+                Duration::ZERO
+            };
+            schedule.defer(&self.cache_identity, delay);
+        }
+    }
+
+    async fn checkpoint_due_access(
+        &self,
+        last_page: &Mutex<HashMap<CacheIdentity, Instant>>,
+        last_small: &Mutex<HashMap<CacheIdentity, Instant>>,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        if *stop.borrow() {
+            return false;
+        }
+        if due(
+            last_page,
+            &self.cache_identity,
+            (self.page_gc_config.checkpoint_interval_ms / crate::index::pages::SHARDS as u64)
+                .max(1),
+        ) {
+            self.checkpoint_next_shard().await;
+        }
+        if *stop.borrow() {
+            return false;
+        }
+        if due(
+            last_small,
+            &self.cache_identity,
+            self.page_gc_config.checkpoint_interval_ms,
+        ) {
+            self.checkpoint_small_access(Some(stop)).await;
+        }
+        true
+    }
+
+    fn schedule_ready(&self, schedule: &SliceSchedule) -> bool {
+        schedule.ready(&self.cache_identity)
+    }
+
+    fn schedule_defer(&self, schedule: &mut SliceSchedule, delay: Duration) {
+        schedule.defer(&self.cache_identity, delay);
+    }
+
+    fn namespace_state<'a, T>(
+        &self,
+        states: &'a mut HashMap<CacheIdentity, T>,
+        init: impl FnOnce() -> T,
+    ) -> &'a mut T {
+        states
+            .entry(self.cache_identity.clone())
+            .or_insert_with(init)
+    }
 }
 
-fn due(last: &Mutex<HashMap<CacheIdentity, Instant>>, worker: &WorkerRuntime, millis: u64) -> bool {
+fn due(last: &Mutex<HashMap<CacheIdentity, Instant>>, name: &CacheIdentity, millis: u64) -> bool {
     let mut last = last.lock().unwrap();
     let now = Instant::now();
-    let name = &worker.cache_identity;
     if last
         .get(name)
         .is_some_and(|previous| now.duration_since(*previous) < Duration::from_millis(millis))

@@ -503,6 +503,10 @@ impl WorkerRuntime {
             .is_some_and(|current| current.generation == expected.generation)
     }
 
+    pub(super) fn subscribe_membership_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.membership_changed.subscribe()
+    }
+
     #[cfg(test)]
     fn with_test_maintenance(mut self) -> Self {
         self.fallback_background_io =
@@ -871,6 +875,32 @@ impl WorkerRuntime {
                     || !stop.is_some_and(|stop| *stop.borrow())
                 {
                     tracing::warn!(%error, "small object access checkpoint failed");
+                }
+            }
+        }
+    }
+
+    pub(super) async fn seal_small_for_shutdown(&self) {
+        if let Some(small) = &self.small {
+            // Seals make payloads replayable. WAL rotation and compaction
+            // can wait until the next run without losing those writes.
+            if let Err(error) = small
+                .seal_for_shutdown(self.background_budget.clone())
+                .await
+            {
+                tracing::warn!(%error, "small object shutdown seal failed");
+            }
+        }
+    }
+
+    pub(super) async fn checkpoint_small_access_on_shutdown(&self, deadline: tokio::time::Instant) {
+        if let Some(small) = &self.small {
+            if let Err(error) = small
+                .checkpoint_access_on_shutdown(self.background_budget.clone(), deadline)
+                .await
+            {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    tracing::warn!(%error, "small object shutdown access flush failed");
                 }
             }
         }
