@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Report new deslop-please findings and fail CI on module cycles."""
+"""Report new deslop-please findings.
+
+Fail CI on module-cycle, wide-directory, and shallow-module; warn on other
+rules, including unfamiliar ones.
+"""
 
 import argparse
 import html
@@ -7,6 +11,8 @@ import json
 import os
 import subprocess
 from pathlib import Path
+
+BLOCKING_LINTS = frozenset({"module-cycle", "wide-directory", "shallow-module"})
 
 
 def escape_command(value, *, property_value=False):
@@ -83,8 +89,8 @@ def report_findings(diagnostics, summary_path):
     items = []
     errors = 0
     for diagnostic in diagnostics:
-        # Any rule other than module-cycle, including an unfamiliar rule, warns.
-        blocking = diagnostic["lint"] == "module-cycle"
+        # Block on module-cycle, wide-directory, and shallow-module; other rules, including unfamiliar ones, warn.
+        blocking = diagnostic["lint"] in BLOCKING_LINTS
         level = "error" if blocking else "warning"
         errors += blocking
         file, line = diagnostic.get("file"), diagnostic.get("line")
