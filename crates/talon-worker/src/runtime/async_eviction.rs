@@ -67,62 +67,68 @@ impl EvictionCycle {
                 (self.capacity as f64 * low).floor() as u64
             });
         drop(tuning);
-        self.progressed = false;
-        if let Some(registry) = worker.registry() {
+        (self.active, self.progressed) = worker
+            .run_async_eviction_tick(self.high, self.low, self.active)
+            .await;
+    }
+}
+
+impl WorkerRuntime {
+    async fn run_async_eviction_tick(&self, high: u64, low: u64, mut active: bool) -> (bool, bool) {
+        let mut progressed = false;
+        if let Some(registry) = self.registry() {
             let workers = registry.snapshot();
             let total: u64 = workers.iter().map(|w| w.resident_bytes()).sum();
             let logical: u64 = workers.iter().map(|w| w.lru.total_bytes()).sum();
-            if total <= self.low {
-                self.active = false;
-            } else if total >= self.high {
-                self.active = true;
+            if total <= low {
+                active = false;
+            } else if total >= high {
+                active = true;
             }
-            if self.active {
+            if active {
                 for namespace in &workers {
                     // Cache units are indivisible: one namespace can release more
                     // than requested. Recompute the global excess before reclaiming
                     // from the next namespace instead of giving each a fixed share.
                     let total: u64 = workers.iter().map(|w| w.resident_bytes()).sum();
-                    if total <= self.low {
+                    if total <= low {
                         break;
                     }
                     let target =
-                        WorkerRuntime::namespace_eviction_target(&workers, namespace, self.low)
-                            .await;
+                        WorkerRuntime::namespace_eviction_target(&workers, namespace, low).await;
                     namespace.evict_background_batch(target).await;
                 }
                 let remaining = workers.iter().map(|w| w.resident_bytes()).sum::<u64>();
-                self.progressed = remaining < total
+                progressed = remaining < total
                     || workers.iter().map(|w| w.lru.total_bytes()).sum::<u64>() < logical;
-                self.active = remaining > self.low;
+                active = remaining > low;
             }
-            if !self.active {
+            if !active {
                 for namespace in workers {
                     *namespace.small_capacity_eviction.lock().await = SmallCapacityPhase::Idle;
                 }
             }
-            return;
+            return (active, progressed);
         }
-        let bytes = worker.resident_bytes();
-        let logical = worker.lru.total_bytes();
-        if bytes <= self.low {
-            self.active = false;
-        } else if bytes >= self.high {
-            self.active = true;
+        let bytes = self.resident_bytes();
+        let logical = self.lru.total_bytes();
+        if bytes <= low {
+            active = false;
+        } else if bytes >= high {
+            active = true;
         }
-        if self.active {
-            worker.evict_background_batch(self.low).await;
-            let remaining = worker.resident_bytes();
-            self.progressed = remaining < bytes || worker.lru.total_bytes() < logical;
-            self.active = remaining > self.low;
+        if active {
+            self.evict_background_batch(low).await;
+            let remaining = self.resident_bytes();
+            progressed = remaining < bytes || self.lru.total_bytes() < logical;
+            active = remaining > low;
         }
-        if !self.active {
-            *worker.small_capacity_eviction.lock().await = SmallCapacityPhase::Idle;
+        if !active {
+            *self.small_capacity_eviction.lock().await = SmallCapacityPhase::Idle;
         }
+        (active, progressed)
     }
-}
 
-impl WorkerRuntime {
     async fn evict_background_batch(&self, target: u64) {
         let mut phase = if self.small.as_ref().is_some() {
             Some(self.small_capacity_eviction.lock().await)

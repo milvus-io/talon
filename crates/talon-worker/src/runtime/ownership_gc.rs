@@ -157,16 +157,7 @@ impl OwnershipGc {
         if self.pass.is_none() {
             let (range, small) = if view.generation != self.completed_generation {
                 self.supplement = None;
-                // Keep any history newer than the event cutoff across generations.
-                // A first pickup can start past that cutoff; a supplement with
-                // an uncovered interval scans occupied slots.
-                worker.index.start_ownership_changes();
-                // Each namespace retains its own publication boundaries.
-                let limits = view
-                    .scan_limits
-                    .get(&worker.cache_identity)
-                    .copied()
-                    .unwrap_or_default();
+                let limits = worker.begin_ownership_event(&view);
                 (
                     0..limits.block,
                     limits.small.map(|limit| SmallPass::new(0, limit)),
@@ -191,21 +182,9 @@ impl OwnershipGc {
                 )
             };
             if let Some(pass) = &small {
-                drop(
-                    worker
-                        .small
-                        .as_ref()
-                        .unwrap()
-                        .take_superseded_retries(pass.limit),
-                );
+                worker.discard_superseded_small_ownership_retries(pass.limit);
             }
-            let cursor = if range.is_empty() {
-                OwnershipScan::Occupied(0..0)
-            } else if self.supplement.is_some() && worker.index.ownership_changes_cover(&range) {
-                OwnershipScan::Changed(range.clone())
-            } else {
-                OwnershipScan::Occupied(0..worker.lru.block_scan_ceiling())
-            };
+            let cursor = worker.open_ownership_scan(&range, self.supplement.is_some());
             self.pass = Some(OwnershipPass {
                 generation: view.generation,
                 cursor,
@@ -245,14 +224,7 @@ impl OwnershipGc {
             let pass = self.pass.as_mut().unwrap();
             if pass.attempt.is_none() {
                 let candidate = if pass.scanning {
-                    let step = match &mut pass.cursor {
-                        OwnershipScan::Occupied(slots) => {
-                            worker.lru.ownership_block_step(slots, &pass.range)
-                        }
-                        OwnershipScan::Changed(revisions) => {
-                            worker.lru.ownership_change_step(revisions)
-                        }
-                    };
+                    let step = worker.step_ownership_scan(&mut pass.cursor, &pass.range);
                     let Some(candidate) = step else {
                         pass.scanning = false;
                         self.finish_block_round(worker, &view);
@@ -275,7 +247,7 @@ impl OwnershipGc {
                     pass.retry_cursor = revision + 1;
                     // A later admission belongs to a future pass. Re-read the
                     // access age and pin state for this incarnation's retry.
-                    let Some(candidate) = worker.lru.refresh_ownership_candidate(retry) else {
+                    let Some(candidate) = worker.refresh_ownership_candidate(retry) else {
                         pass.retries.remove(&revision);
                         continue;
                     };
@@ -293,18 +265,17 @@ impl OwnershipGc {
                 .unwrap()
                 .0
                 .clone();
-            let success = if self.owns(&candidate.block)
-                || !worker.lru.contains_tracked_block(&candidate.block)
-            {
+            let success = if self.owns(&candidate.block) {
                 true
-            } else if !worker.lru.stale_candidate_is_current(&candidate) {
-                false
             } else {
                 let (_, paid) = self.pass.as_mut().unwrap().attempt.as_mut().unwrap();
-                if !worker.pay_gc_delete(candidate.units as u64, paid).await {
+                let Some(outcome) = worker
+                    .try_reclaim_unowned_block(&candidate, paid, &view)
+                    .await
+                else {
                     return;
-                }
-                self.reclaim_block(worker, candidate.clone(), &view).await
+                };
+                outcome
             };
             let pass = self.pass.as_mut().unwrap();
             pass.attempt = None;
@@ -328,7 +299,6 @@ impl OwnershipGc {
     }
 
     async fn run_small_slice(&mut self, worker: &WorkerRuntime, view: &Arc<MembershipSnapshot>) {
-        let small = worker.small.as_ref().unwrap();
         let pass = self.pass.as_mut().unwrap().small.as_mut().unwrap();
         let started = Instant::now();
         let limit = pass.limit;
@@ -336,15 +306,18 @@ impl OwnershipGc {
             let mut cursor = pass.cursor;
             let first_epoch = pass.first_epoch;
             if let Some(retry_cursor) = &mut pass.retry_cursor {
-                let (done, candidates) = small.ownership_retry_candidates(retry_cursor, limit, 64);
+                let (done, candidates) =
+                    worker.small_ownership_retry_candidates(retry_cursor, limit, 64);
                 pass.pending = candidates.into();
                 pass.scan_done = done;
             } else if !pass.scan_done {
-                let (done, candidates) =
-                    small.ownership_candidates(&mut cursor, first_epoch, limit, 64, |block| {
-                        worker.page_gc_metrics.ownership_checked.inc();
-                        self.owns(block)
-                    });
+                let (done, candidates) = worker.small_ownership_candidates(
+                    &mut cursor,
+                    first_epoch,
+                    limit,
+                    64,
+                    |block| self.owns(block),
+                );
                 let pass = self.pass.as_mut().unwrap().small.as_mut().unwrap();
                 pass.cursor = cursor;
                 pass.scan_done = done;
@@ -359,7 +332,7 @@ impl OwnershipGc {
             if pass.attempt.is_none() {
                 let Some(mut candidate) = pass.pending.pop_front() else {
                     if pass.scan_done {
-                        let retries = small.has_ownership_retries(pass.limit);
+                        let retries = worker.has_small_ownership_retries(pass.limit);
                         self.finish_round(worker, view, retries);
                     }
                     return;
@@ -405,7 +378,7 @@ impl OwnershipGc {
         if pass.retries.is_empty() && !small_retries {
             self.completed_generation = view.generation;
             self.completed_limit = pass.range.end;
-            worker.index.retire_ownership_changes(self.completed_limit);
+            worker.retire_ownership_changes(self.completed_limit);
             if let Some(small) = &pass.small {
                 self.completed_small_epoch = small.limit.epoch;
             } else if self.supplement.is_none() {
@@ -466,29 +439,132 @@ impl OwnershipGc {
             }
         })
     }
+}
 
-    /// Reclaim one pre-boundary block; false leaves the pass pending for retry.
-    async fn reclaim_block(
+impl WorkerRuntime {
+    fn begin_ownership_event(&self, view: &MembershipSnapshot) -> OwnershipLimits {
+        // Keep any history newer than the event cutoff across generations.
+        // A first pickup can start past that cutoff; a supplement with
+        // an uncovered interval scans occupied slots.
+        self.index.start_ownership_changes();
+        // Each namespace retains its own publication boundaries.
+        view.scan_limits
+            .get(&self.cache_identity)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn discard_superseded_small_ownership_retries(&self, limit: OwnershipLimit) {
+        if let Some(small) = &self.small {
+            drop(small.take_superseded_retries(limit));
+        }
+    }
+
+    fn open_ownership_scan(
         &self,
-        worker: &WorkerRuntime,
-        candidate: StaleBlockCandidate,
+        range: &std::ops::Range<u64>,
+        supplemental: bool,
+    ) -> OwnershipScan {
+        if range.is_empty() {
+            OwnershipScan::Occupied(0..0)
+        } else if supplemental && self.index.ownership_changes_cover(range) {
+            OwnershipScan::Changed(range.clone())
+        } else {
+            OwnershipScan::Occupied(0..self.lru.block_scan_ceiling())
+        }
+    }
+
+    fn step_ownership_scan(
+        &self,
+        cursor: &mut OwnershipScan,
+        range: &std::ops::Range<u64>,
+    ) -> Option<Option<StaleBlockCandidate>> {
+        match cursor {
+            OwnershipScan::Occupied(slots) => self.lru.ownership_block_step(slots, range),
+            OwnershipScan::Changed(revisions) => self.lru.ownership_change_step(revisions),
+        }
+    }
+
+    fn refresh_ownership_candidate(
+        &self,
+        retry: &StaleBlockCandidate,
+    ) -> Option<StaleBlockCandidate> {
+        self.lru.refresh_ownership_candidate(retry)
+    }
+
+    /// Reclaim one unowned pre-boundary block; `None` means the shared deletion
+    /// budget deferred the slice, `Some(true)` completes the candidate, and
+    /// `Some(false)` leaves it pending for retry.
+    async fn try_reclaim_unowned_block(
+        &self,
+        candidate: &StaleBlockCandidate,
+        paid: &mut u64,
         expected: &Arc<MembershipSnapshot>,
-    ) -> bool {
+    ) -> Option<bool> {
+        if !self.lru.contains_tracked_block(&candidate.block) {
+            return Some(true);
+        }
+        if !self.lru.stale_candidate_is_current(candidate) {
+            return Some(false);
+        }
+        if !self.pay_gc_delete(candidate.units as u64, paid).await {
+            return None;
+        }
         // Rate waiting may outlive an observation: consume its latest renewal,
         // while requiring the original event generation.
-        let Some(snapshot) = worker
+        let Some(snapshot) = self
             .membership_snapshot()
             .filter(|view| view.generation == expected.generation)
         else {
-            return false;
+            return Some(false);
         };
-        worker
-            .page_gc_metrics
+        self.page_gc_metrics
             .ownership_attempted
             .add(candidate.units as u64);
-        worker
-            .unlink_stale_block_for(candidate, Some(snapshot))
-            .await
+        Some(
+            self.unlink_stale_block_for(candidate.clone(), Some(snapshot))
+                .await,
+        )
+    }
+
+    fn small_ownership_retry_candidates(
+        &self,
+        retry_cursor: &mut u64,
+        limit: OwnershipLimit,
+        batch_limit: usize,
+    ) -> (bool, Vec<SmallGcCandidate>) {
+        self.small
+            .as_ref()
+            .expect("small store required for small ownership pass")
+            .ownership_retry_candidates(retry_cursor, limit, batch_limit)
+    }
+
+    fn small_ownership_candidates(
+        &self,
+        cursor: &mut PublishedCursor,
+        first_epoch: u64,
+        limit: OwnershipLimit,
+        batch_limit: usize,
+        owns: impl Fn(&BlockId) -> bool,
+    ) -> (bool, Vec<SmallGcCandidate>) {
+        self.small
+            .as_ref()
+            .expect("small store required for small ownership pass")
+            .ownership_candidates(cursor, first_epoch, limit, batch_limit, |block| {
+                self.page_gc_metrics.ownership_checked.inc();
+                owns(block)
+            })
+    }
+
+    fn has_small_ownership_retries(&self, limit: OwnershipLimit) -> bool {
+        self.small
+            .as_ref()
+            .expect("small store required for small ownership pass")
+            .has_ownership_retries(limit)
+    }
+
+    fn retire_ownership_changes(&self, completed_limit: u64) {
+        self.index.retire_ownership_changes(completed_limit);
     }
 }
 

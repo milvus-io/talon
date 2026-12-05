@@ -60,7 +60,7 @@ impl Candidate {
 
     fn is_current(&self, worker: &WorkerRuntime) -> bool {
         match self {
-            Self::Block(candidate) => worker.lru.stale_candidate_is_current(candidate),
+            Self::Block(candidate) => worker.stale_block_candidate_is_current(candidate),
             Self::Small(candidate, revision) => candidate.ticket.gc_is_current(*revision),
         }
     }
@@ -304,8 +304,7 @@ impl StaleGc {
         if !backend.ready_for_background() {
             return;
         }
-        let compact = worker.small.as_ref().filter(|small| small.has_recency());
-        if compact.is_none() {
+        if !worker.has_compact_small_recency() {
             self.small_done = true;
         }
         let has_blocks = !self.blocks_done || !self.pending.is_empty();
@@ -326,22 +325,17 @@ impl StaleGc {
         let checked = self.positive_heads.checked.clone();
         let pending = if scan_small {
             if self.small_pending.is_empty() {
-                let small = compact.expect("compact small store").clone();
-                let mut cursor = self.small_cursor;
-                let (cursor, done, candidates) = tokio::task::spawn_blocking(move || {
-                    let checked = checked.read().unwrap();
-                    let (done, candidates) = small.stale_candidates(
-                        &mut cursor,
+                let (cursor, done, candidates) = worker
+                    .scan_stale_small_candidates(
+                        self.small_cursor,
                         round_now,
-                        policy.idle_after_ms,
+                        policy,
                         scan,
                         deletes,
-                        |object| head_due(&checked, object, now, policy.positive_head_ms),
-                    );
-                    (cursor, done, candidates)
-                })
-                .await
-                .expect("stale small GC scan panicked");
+                        checked,
+                        now,
+                    )
+                    .await;
                 self.small_cursor = cursor;
                 self.small_done = done;
                 self.small_pending.extend(
@@ -353,22 +347,17 @@ impl StaleGc {
             &mut self.small_pending
         } else {
             if self.pending.is_empty() {
-                let lru = worker.lru.clone();
-                let mut cursor = self.cursor;
-                let (cursor, candidates) = tokio::task::spawn_blocking(move || {
-                    let checked = checked.read().unwrap();
-                    let candidates = lru.filtered_idle_candidates(
-                        &mut cursor,
+                let (cursor, candidates) = worker
+                    .scan_stale_block_candidates(
+                        self.cursor,
                         round_now,
-                        policy.idle_after_ms,
+                        policy,
                         scan,
                         deletes,
-                        |object| head_due(&checked, object, now, policy.positive_head_ms),
-                    );
-                    (cursor, candidates)
-                })
-                .await
-                .expect("stale block GC scan panicked");
+                        checked,
+                        now,
+                    )
+                    .await;
                 self.cursor = cursor;
                 self.blocks_done = cursor.0 >= cursor.1;
                 self.pending
@@ -444,6 +433,77 @@ impl StaleGc {
                 Err(_) => {}
             }
         }
+    }
+}
+
+impl WorkerRuntime {
+    fn has_compact_small_recency(&self) -> bool {
+        self.small.as_ref().is_some_and(|small| small.has_recency())
+    }
+
+    fn stale_block_candidate_is_current(&self, candidate: &StaleBlockCandidate) -> bool {
+        self.lru.stale_candidate_is_current(candidate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_stale_small_candidates(
+        &self,
+        mut cursor: SmallStaleCursor,
+        round_now: u64,
+        policy: StaleGcPolicy,
+        scan: usize,
+        deletes: usize,
+        checked: Arc<RwLock<HeadTimes>>,
+        now: u64,
+    ) -> (SmallStaleCursor, bool, Vec<(SmallGcCandidate, u64)>) {
+        let small = self
+            .small
+            .as_ref()
+            .filter(|small| small.has_recency())
+            .expect("compact small store")
+            .clone();
+        tokio::task::spawn_blocking(move || {
+            let checked = checked.read().unwrap();
+            let (done, candidates) = small.stale_candidates(
+                &mut cursor,
+                round_now,
+                policy.idle_after_ms,
+                scan,
+                deletes,
+                |object| head_due(&checked, object, now, policy.positive_head_ms),
+            );
+            (cursor, done, candidates)
+        })
+        .await
+        .expect("stale small GC scan panicked")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_stale_block_candidates(
+        &self,
+        mut cursor: (usize, usize),
+        round_now: u64,
+        policy: StaleGcPolicy,
+        scan: usize,
+        deletes: usize,
+        checked: Arc<RwLock<HeadTimes>>,
+        now: u64,
+    ) -> ((usize, usize), Vec<StaleBlockCandidate>) {
+        let lru = self.lru.clone();
+        tokio::task::spawn_blocking(move || {
+            let checked = checked.read().unwrap();
+            let candidates = lru.filtered_idle_candidates(
+                &mut cursor,
+                round_now,
+                policy.idle_after_ms,
+                scan,
+                deletes,
+                |object| head_due(&checked, object, now, policy.positive_head_ms),
+            );
+            (cursor, candidates)
+        })
+        .await
+        .expect("stale block GC scan panicked")
     }
 }
 
