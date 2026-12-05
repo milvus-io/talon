@@ -1,10 +1,11 @@
 //! Inbound-frame resource limits and a safe framed reader (issue #111).
 //!
 //! The naive accept-loop pattern reads a [`FrameHeader`] and then immediately
-//! allocates `header.length` bytes (up to [`MAX_PAYLOAD_LEN`] = 320 MiB) *before*
-//! checking the message type, with no read timeout. An unauthenticated peer can
-//! advertise a huge length, send nothing, and pin a committed 320 MiB buffer per
-//! connection indefinitely; a handful of connections exhaust memory.
+//! allocates `header.length` bytes (up to [`MAX_PAYLOAD_LEN`](crate::frame::MAX_PAYLOAD_LEN)
+//! = 320 MiB) *before* checking the message type, with no read timeout. An
+//! unauthenticated peer can advertise a huge length, send nothing, and pin a
+//! committed 320 MiB buffer per connection indefinitely; a handful of connections
+//! exhaust memory.
 //!
 //! [`read_frame`] closes that hole:
 //! - it validates the advertised length against a **per-message-type cap**
