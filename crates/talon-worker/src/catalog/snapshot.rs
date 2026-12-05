@@ -1,8 +1,7 @@
 //! The header describes all stores and counts logical rows, not frames.
 //! Each row batch carries its own object prefixes for independent decoding.
 use super::{
-    codec::{put_text, Input},
-    model::{invalid, Intent, State},
+    codec::{invalid, put_text, Input, Intent},
     DiskId, StoreKind,
 };
 use crate::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
@@ -42,19 +41,16 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn new(state: &State) -> Self {
-        let pending = state.live.pending.read().unwrap();
-        let directory = state.live.directory.read().unwrap();
-        let mut slabs: Vec<_> = directory.rows.slabs().collect();
-        let overlap: Slab = directory.rows.overlap().map(Some).collect();
-        if !overlap.is_empty() {
-            slabs.push(overlap);
-        }
-        let intents = pending.snapshot();
+    pub(super) fn new(
+        whole: bool,
+        page_size: u32,
+        slabs: Vec<Slab>,
+        intents: Vec<(u64, Arc<Intent>)>,
+    ) -> Self {
         Self {
             header: Some(Header {
-                whole: state.stores.contains_key("whole"),
-                page_size: state.stores.get("paged").map_or(0, |store| store.page_size),
+                whole,
+                page_size,
                 blocks: 0,
                 pending: intents.len() as u64,
             }),
@@ -331,7 +327,7 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{model, Operation};
+    use crate::catalog::{codec, model::State, Operation};
     use talon_core::{Backend, BlockId, ObjectId, Version};
     use talon_journal::Machine;
 
@@ -341,7 +337,7 @@ mod tests {
         state
             .apply(
                 1,
-                model::Record::PagedStore {
+                codec::Record::PagedStore {
                     path: "paged".into(),
                     page_size: 4,
                 },

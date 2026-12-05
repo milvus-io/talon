@@ -1,13 +1,14 @@
 //! Durable directory identity. Only the directory lock holder may initialize it.
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::{cache_reset::incompatible, page_access_store::CacheRootLock};
+use crate::page_access_store::CacheRootLock;
 
 pub(crate) const IDENTITY_FILE: &str = "worker_identity";
+pub(crate) const RESET_MARKER: &str = ".worker-reset";
 
 /// The identity and cache geometry travel with the disk, never with a Pod IP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +36,10 @@ impl CacheRootLock {
         self.check_reset_complete()?;
         ensure!(
             identity.block_size == block_size && identity.page_size == page_size,
-            incompatible("cache geometry conflicts with directory identity")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cache geometry conflicts with directory identity",
+            )
         );
         Ok(identity)
     }
@@ -67,7 +71,7 @@ impl CacheRootLock {
                 serde_json::from_slice::<WorkerIdentity>(&bytes)
                     .context("corrupt worker_identity; refusing to replace directory identity")?
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.check_reset_complete()
                     .context("cannot recover interrupted reset without worker_identity")?;
                 let has_cache =
@@ -79,7 +83,7 @@ impl CacheRootLock {
                         // directory. Do not follow symlinks or ignore other data.
                         let filesystem_metadata =
                             name == "lost+found" && entry.file_type()?.is_dir();
-                        Ok::<_, std::io::Error>(
+                        Ok::<_, io::Error>(
                             found
                                 || (name != ".worker.lock"
                                     && !name.starts_with(".worker_identity.tmp.")
@@ -128,6 +132,17 @@ impl CacheRootLock {
             "configured node_id conflicts with directory identity"
         );
         Ok(identity)
+    }
+
+    fn check_reset_complete(&self) -> io::Result<()> {
+        match std::fs::symlink_metadata(self.root.join(RESET_MARKER)) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "interrupted cache reset; enable reset_incompatible_cache to finish",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn persist_identity(

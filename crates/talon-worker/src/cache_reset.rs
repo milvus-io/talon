@@ -3,11 +3,9 @@ use std::{fs::File, future::Future, io, sync::Arc};
 use talon_core::WorkerConfig;
 
 use crate::{
-    identity::{WorkerIdentity, IDENTITY_FILE},
+    identity::{WorkerIdentity, IDENTITY_FILE, RESET_MARKER},
     page_access_store::CacheRootLock,
 };
-
-const RESET_MARKER: &str = ".worker-reset";
 
 /// Marks a local startup failure eligible for cache reset.
 #[derive(Debug)]
@@ -78,16 +76,6 @@ where
 }
 
 impl CacheRootLock {
-    pub(crate) fn check_reset_complete(&self) -> io::Result<()> {
-        match std::fs::symlink_metadata(self.root.join(RESET_MARKER)) {
-            Ok(_) => Err(incompatible(
-                "interrupted cache reset; enable reset_incompatible_cache to finish",
-            )),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Requires sole ownership after all store handles and retiring writers exit.
     /// Keep the root and lock inode throughout deletion, including on failure.
     fn reset(&mut self, identity: &WorkerIdentity) -> anyhow::Result<()> {
