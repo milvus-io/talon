@@ -247,7 +247,7 @@ The successful Worker checks targeted the library and server binary. A separate
 `env!("CARGO_BIN_EXE_talon-worker")`, which that command did not provide; the
 routing integration suite was not executed in this validation.
 
-The release `disk::catalog::benchmark::restart_replay_and_index` benchmark exercises
+The release `store::catalog::benchmark::restart_replay_and_index` benchmark exercises
 service startup, shared replay, the real paged state machine and index building.
 Each mode runs in three fresh processes against a warm 100,000-block snapshot
 with 32 pages per block. The first r1 measurement is retained in

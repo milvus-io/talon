@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod async_eviction;
 mod background;
 mod cache_routing;
 mod io;
@@ -13,14 +12,16 @@ mod load;
 mod namespaces;
 pub use namespaces::Worker;
 mod origin_head;
-mod ownership_gc;
-mod stale_gc;
 pub use background::WorkerBackground;
-mod page_maintenance;
+use background::{async_eviction, page_maintenance};
 #[cfg(test)]
 mod page_tti_tests;
 #[cfg(test)]
 mod small_tests;
+use crate::admission::rate_limit::NamespaceRateLimiter;
+use crate::fs::page_access_shard::{self, Address};
+use crate::index::access::PagedAccessRecovery;
+use crate::page_access_store::{AccessRecovery, PageAccessStore};
 use crate::page_gc::{Mutations, PageGcConfig, PageGcMetrics};
 
 #[cfg(test)]
@@ -32,9 +33,9 @@ const TEST_PAGE_GC: PageGcConfig = PageGcConfig {
     delete_batch_size: 256,
     io_concurrency: 4,
 };
-use crate::page_lifecycle::{PageLifecycle, ScanCursor};
-use crate::residency::clock::AccessClock;
+use crate::meta::clock::AccessClock;
 use crate::small_store::{IdleRecencyCursor, OwnershipLimit, SmallObjectStore};
+use crate::store::paged_store::lifecycle::{PageLifecycle, ScanCursor};
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -46,11 +47,11 @@ use talon_transport::data::{CachedBlockPutRequest, CachedRangeRequest, RangeRequ
 use talon_transport::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
 use talon_transport::{codec, ControlMessage, ObjectEntry, MAX_CONTROL_PAYLOAD_LEN};
 
-use crate::disk::data_error::{origin_result, CacheMiss};
-use crate::{disk::catalog::DiskId, index::BlockShape, worker_metrics::WorkerMetrics};
+use crate::store::data_error::{origin_result, CacheMiss};
+use crate::{index::access::BlockShape, store::catalog::DiskId, worker_metrics::WorkerMetrics};
 use crate::{
     miss::touched_pages, BlockIndex, CacheUnit, InFlightLoads, LoadKey, Lru, MemoryInsert,
-    MemoryStore, NamespaceRateLimiter, PagedBlockStore, WholeBlockStore,
+    MemoryStore, PagedBlockStore, WholeBlockStore,
 };
 
 /// Default lifetime of a cached resolved object version.
@@ -160,7 +161,7 @@ pub struct WorkerRuntime {
     page_checkpoint: Arc<tokio::sync::Mutex<page_maintenance::CheckpointCursor>>,
     small_idle_cursor: Arc<tokio::sync::Mutex<SmallIdleCursor>>,
     small_capacity_eviction: Arc<tokio::sync::Mutex<async_eviction::SmallCapacityPhase>>,
-    page_cleanup: Arc<tokio::sync::Mutex<crate::page_lifecycle::page_cleanup::CleanupCursor>>,
+    page_cleanup: Arc<tokio::sync::Mutex<crate::store::paged_store::cleanup::CleanupCursor>>,
 }
 
 #[derive(Default)]
@@ -323,7 +324,7 @@ impl WorkerRuntime {
             namespace_parent: std::sync::Weak::new(),
             l1,
             page_cleanup: Arc::new(tokio::sync::Mutex::new(
-                crate::page_lifecycle::page_cleanup::CleanupCursor::new(cleanup_root),
+                crate::store::paged_store::cleanup::CleanupCursor::new(cleanup_root),
             )),
             store: Arc::new(store),
             small,
@@ -612,6 +613,172 @@ impl WorkerRuntime {
                 .and_then(|c| c.background_delete_batch_size)
                 .unwrap_or(self.page_gc_config.delete_batch_size),
         )
+    }
+
+    /// Configure page idle collection and restore persisted ages before serving traffic.
+    pub fn with_page_gc(self, config: PageGcConfig) -> anyhow::Result<Self> {
+        self.with_recovered_page_gc(config, None)
+    }
+
+    fn with_recovered_page_gc(
+        mut self,
+        config: PageGcConfig,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.interval_ms > 0
+                && config.checkpoint_interval_ms > 0
+                && config.scan_batch_size > 0
+                && config.delete_batch_size > 0
+                && config.io_concurrency > 0,
+            "invalid page GC budget"
+        );
+        anyhow::ensure!(
+            config.io_concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
+            "page GC concurrency exceeds semaphore capacity"
+        );
+        for millis in [
+            config.tti_ms,
+            config.interval_ms,
+            config.checkpoint_interval_ms,
+        ] {
+            anyhow::ensure!(
+                Instant::now()
+                    .checked_add(Duration::from_millis(millis))
+                    .is_some(),
+                "page GC duration overflows clock"
+            );
+        }
+        let effective_tti = self
+            .dynamic_settings
+            .load()
+            .as_ref()
+            .and_then(|c| {
+                c.settings_for(self.namespace.effective_name())
+                    .page_tti_hours
+            })
+            .map(|hours| hours * 3_600_000)
+            .unwrap_or(config.tti_ms);
+        talon_core::config::validate_page_tti(
+            effective_tti,
+            self.paged.is_some() || self.small.is_some(),
+            config.checkpoint_interval_ms,
+        )?;
+        if let Some(small) = self.small.as_ref() {
+            small.enable_access_tracking()?;
+        }
+        if let Some(paged) = self.paged.as_ref() {
+            self.restore_paged_access(paged, recovered_pages);
+        }
+        self.page_gc_metrics
+            .tti_seconds
+            .set(effective_tti as f64 / 1000.0);
+        self.page_gc_metrics
+            .checkpoint_interval
+            .set(config.checkpoint_interval_ms as f64 / 1000.0);
+        self.fallback_background_io = Arc::new(tokio::sync::Semaphore::new(config.io_concurrency));
+        self.page_gc_config = config;
+        Ok(self)
+    }
+
+    fn restore_paged_access(
+        &self,
+        paged: &PagedBlockStore,
+        recovered_pages: Option<PagedAccessRecovery>,
+    ) {
+        // Checkpoints also provide ages for enabling TTI through live settings.
+        self.page_lifecycle.enable_access_tracking();
+        let now = self.page_clock.now();
+        let slots = if recovered_pages.is_some() {
+            std::array::from_fn(|_| Vec::new())
+        } else {
+            self.page_lifecycle.recovery_slots()
+        };
+        for (shard, slots) in slots.into_iter().enumerate() {
+            let dir = paged.root().join(format!("{shard:02x}"));
+            let mut recovered_shard = page_access_shard::load(&dir, shard, paged.page_size(), now);
+            if let Some(recovered) = &recovered_shard {
+                self.page_lifecycle
+                    .checkpoint_work()
+                    .set_checkpoint_journal(shard, recovered.journal);
+            }
+            let catalog = recovered_pages.as_ref().map(|pages| &pages[shard]);
+            if recovered_shard.is_some()
+                || !slots.is_empty()
+                || catalog.is_some_and(|blocks| !blocks.is_empty())
+            {
+                self.page_lifecycle
+                    .checkpoint_work()
+                    .checkpoint_recovered(shard);
+            }
+            if let Some(blocks) = catalog {
+                let resident: u64 = blocks.values().map(|block| block.pages).sum();
+                let mut known = 0;
+                let mut future = 0;
+                if let Some(recovered) = recovered_shard {
+                    if recovered.corrupt {
+                        self.page_gc_metrics.corrupt.add(resident);
+                    }
+                    for (address, access) in recovered.records {
+                        let Address::Catalog(disk_id) = address else {
+                            continue;
+                        };
+                        let Some(block) = blocks.get(&disk_id) else {
+                            continue;
+                        };
+                        future += access.future as u64;
+                        if !access.records.is_empty() {
+                            known += self
+                                .page_lifecycle
+                                .restore_catalog_ages(block.slot, &access.records);
+                        }
+                    }
+                }
+                self.page_gc_metrics.future.add(future);
+                self.page_gc_metrics.missing.add(resident - known);
+                continue;
+            }
+            for slot in slots {
+                let Some((address, state)) = self.page_lifecycle.recovery_entry(slot) else {
+                    continue;
+                };
+                let recovered = match &mut recovered_shard {
+                    Some(shard) => {
+                        shard
+                            .records
+                            .remove(&address)
+                            .unwrap_or_else(|| AccessRecovery {
+                                corrupt: shard.corrupt,
+                                ..Default::default()
+                            })
+                    }
+                    None if paged.journaled() => Default::default(),
+                    None => {
+                        let id = state.id.materialize();
+                        PageAccessStore::load(&paged.dir_for(&id), &id, paged.page_size(), now)
+                    }
+                };
+                let (resident, missing) = state.restore_ages(&recovered.records);
+                if recovered.corrupt {
+                    self.page_gc_metrics.corrupt.add(resident);
+                }
+                self.page_gc_metrics.future.add(recovered.future as u64);
+                self.page_gc_metrics.missing.add(missing);
+            }
+        }
+        self.refresh_checkpoint_metrics();
+    }
+
+    fn refresh_checkpoint_metrics(&self) {
+        let (remaining, since) = self.page_lifecycle.checkpoint_work().dirty_summary();
+        let oldest = since.map_or(0, |since| self.page_clock.now().saturating_sub(since));
+        self.page_gc_metrics.dirty_blocks.set(remaining as f64);
+        self.page_gc_metrics.dirty_age.set(oldest as f64 / 1000.0);
+        let (deletions, rebuilds) = self.page_lifecycle.checkpoint_work().checkpoint_backlog();
+        self.page_gc_metrics.pending_deletions.set(deletions as f64);
+        self.page_gc_metrics
+            .pending_rebuild_shards
+            .set(rebuilds as f64);
     }
 
     /// Attach a per-namespace rate limiter. Without this the runtime admits every

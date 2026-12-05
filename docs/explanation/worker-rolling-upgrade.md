@@ -49,7 +49,7 @@ The following facts describe the source baseline, not an implementation of this 
 | Path | Existing capability | Required change |
 | --- | --- | --- |
 | [Worker startup and shutdown](../../crates/talon-worker/src/main.rs) | Holds the root directory lock; scans whole-block and paged caches to rebuild indexes; handles SIGINT/SIGTERM, stops ring accepts, and shuts down page maintenance | Persist directory identity; fully drain foreground and background tasks; advertise availability only after recovery |
-| [CacheRootLock](../../crates/talon-worker/src/filesystem/page_access_store.rs) | Uses nonblocking exclusive `flock` on `.worker.lock`; some background disk operations retain lock ownership | Make lock lifetime cover every cache mutation path |
+| [CacheRootLock](../../crates/talon-worker/src/fs/page_access_store.rs) | Uses nonblocking exclusive `flock` on `.worker.lock`; some background disk operations retain lock ownership | Make lock lifetime cover every cache mutation path |
 | [Shared state contract](../../crates/talon-coordinator/src/state_store/mod.rs) | Stores leased node state; snapshots contain unexpired nodes | Add a member registry independent of lease expiration; separate process and member records |
 | [Coordinator membership synchronization](../../crates/talon-coordinator/src/observability/state.rs) | Includes only healthy, ready Workers in placement membership | Separate all logical members from serving instances |
 | [Maglev](../../crates/talon-core/src/placement.rs) | Builds deterministic placement from Worker IDs; the current membership token also includes addresses | Preserve the placement algorithm; address and liveness updates must not change logical ownership |

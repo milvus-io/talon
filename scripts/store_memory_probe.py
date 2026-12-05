@@ -8,7 +8,7 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "crates/talon-worker/src"
 OUTPUT = ROOT / "target/memory-analysis/current"
-TEST_SOURCE = "disk/catalog/model.rs"
+TEST_SOURCE = "store/catalog/model.rs"
 
 # The probe accesses private counters from the defining modules.
 ROW_COMPONENTS = """
@@ -82,8 +82,8 @@ impl Directory {
 """
 
 MODULES = {
-    "residency/block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
-    "index/mod.rs": {
+    "meta/block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
+    "index/access/mod.rs": {
         "types": [
             "LegacyPolicy", "Entry", "IndexedUnits", "Option<PolicyState>",
             "Option<AccessHandle>", "RwLock<UnitSlot>",
@@ -96,33 +96,33 @@ MODULES = {
             "PageUnit": "allocated access",
         },
     },
-    "index/directory.rs": {
+    "index/access/directory.rs": {
         "types": ["Directory", "CatalogRevisions", "AtomicU64", "u32"],
         "components": DIRECTORY_COMPONENTS,
     },
-    "index/pages.rs": {
+    "index/access/pages.rs": {
         "types": ["PageReadGuard", "PageWork", "DirtyGroup", "CheckpointShard"],
         "fields": {"PageEntry": "unit state", "PageRows": "rows ages"},
     },
-    "index/rows.rs": {
+    "index/access/rows.rs": {
         "types": [
             "BlockRow", "Option<BlockRow>", "BlockRows", "Geometry", "Pages",
             "InlinePage", "CompactPage", "PageRows", "SharedPages", "ChunkedPages",
         ],
         "components": ROW_COMPONENTS,
     },
-    "eviction/mod.rs": {"types": ["Inner"]},
-    "residency/packed/catalog.rs": {
+    "index/eviction/mod.rs": {"types": ["Inner"]},
+    "meta/packed/catalog.rs": {
         "types": ["AccessHandle", "Access"],
         "fields": {"PolicyState": "independent bytes revision pins"},
     },
-    "residency/unit.rs": {
+    "meta/unit.rs": {
         "types": ["SharedUnit"],
         "fields": {"LegacyBlockActivity": "pins revision access"},
     },
-    "residency/page_state.rs": {"types": ["PageWord", "PageAge"]},
-    "page_lifecycle/mod.rs": {"types": ["PageMutationGate", "talon_core::BlockId", "talon_core::ObjectId"]},
-    "filesystem/fd_cache.rs": {"types": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"]},
+    "meta/page_state.rs": {"types": ["PageWord", "PageAge"]},
+    "store/paged_store/lifecycle/mod.rs": {"types": ["PageMutationGate", "talon_core::BlockId", "talon_core::ObjectId"]},
+    "fs/fd_cache.rs": {"types": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"]},
     "runtime/mod.rs": {
         "types": [
             "CachedVersion", "(ObjectId, CachedVersion)", "crate::WholeBlockStore",

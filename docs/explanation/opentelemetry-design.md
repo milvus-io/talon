@@ -108,10 +108,10 @@ flowchart TD
 | [WorkerRuntime 的 serve/serve_range](../../crates/talon-worker/src/runtime/io/read.rs) | 解析版本，412 后失效并重新解析、重试 | 区分版本恢复和 HTTP 瞬态重试 |
 | WorkerRuntime 的 paged_block_range | 连续 leader page 合并为 run，run 有界并发，follower 等待共享加载 | page miss 数不等于 GET 数 |
 | WorkerRuntime 的 fetch_and_commit / fetch_and_commit_pages | 后端取数完成后再提交本地缓存 | GET 成功不代表回填提交成功 |
-| [InFlightLoads](../../crates/talon-worker/src/cache/miss.rs) | 当前保存 LoadKey 到 Notify 的映射，guard drop 清理并唤醒 | 关联必须与实际 flight 生命周期一致 |
+| [InFlightLoads](../../crates/talon-worker/src/admission/miss.rs) | 当前保存 LoadKey 到 Notify 的映射，guard drop 清理并唤醒 | 关联必须与实际 flight 生命周期一致 |
 | [RetryingHttpClient](../../crates/talon-backend/src/retry.rs) | 对 HTTP 执行做 timeout、retry、backoff | 逻辑 fetch 与底层 attempt 分层 |
 | [ReqwestClient](../../crates/talon-backend/src/http/reqwest_client.rs) | send 获取响应后再消费 body；也支持流式返回 | span 不能提前结束于响应头 |
-| [PagedBlockStore](../../crates/talon-worker/src/disk/paged_store.rs) | page 写入包含 write_all、sync_all、rename | 本地 I/O 成本必须与网络分开 |
+| [PagedBlockStore](../../crates/talon-worker/src/store/paged_store/mod.rs) | page 写入包含 write_all、sync_all、rename | 本地 I/O 成本必须与网络分开 |
 
 ### 3.2 协议与运行时
 
@@ -119,7 +119,7 @@ Talon 使用自定义 TCP framing。当前 [FrameHeader](../../crates/talon-tran
 
 request_id 只用于请求响应关联，不能作为跨进程 trace ID；它也不是永久唯一标识。trace ID 必须来自 OTel/W3C 上下文。
 
-Worker 同时存在 [Tokio handler](../../crates/talon-worker/src/server/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/server/uring_conn.rs) 和 blocking pool。仅依赖线程局部的当前 span 无法自动跨越这些执行边界。
+Worker 同时存在 [Tokio handler](../../crates/talon-worker/src/connection/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/connection/uring_conn.rs) 和 blocking pool。仅依赖线程局部的当前 span 无法自动跨越这些执行边界。
 
 现有两套 handler 在等待下一帧之前开始 request_started 计时，长连接空闲可能被计入延迟。新 trace 将明确定义服务时间；修正原有 histogram 口径应作为独立、可审阅变更，避免悄悄改变监控含义。
 
@@ -127,7 +127,7 @@ Worker 同时存在 [Tokio handler](../../crates/talon-worker/src/server/tokio_c
 
 [talon-core::trace](../../crates/talon-core/src/observability/trace.rs) 提供 RequestId、格式化日志初始化和辅助 span 宏，尚未形成 OTel 传播/导出闭环。可执行程序也各自初始化 fmt subscriber，必须统一处理。
 
-[WorkerObservability](../../crates/talon-worker/src/server/observability.rs) 已有请求、缓存、后端 fetch、重试、timeout 等指标。[talon-observability](../../crates/talon-observability/src/lib.rs) 主要负责 Prometheus/Grafana 资产及验证。新 tracing 接入不要求替换这些指标。
+[WorkerObservability](../../crates/talon-worker/src/admin/observability.rs) 已有请求、缓存、后端 fetch、重试、timeout 等指标。[talon-observability](../../crates/talon-observability/src/lib.rs) 主要负责 Prometheus/Grafana 资产及验证。新 tracing 接入不要求替换这些指标。
 
 ### 3.4 其他读取入口
 
@@ -623,10 +623,10 @@ cache-only miss 属于该操作的预期结果类型，记录 outcome=cache_miss
 | talon-cache-client/coordinator_client.rs、block_reader.rs | 控制面传播、placement、retry/replica 关系 |
 | talon-coordinator/src/main/[control.rs](../../crates/talon-coordinator/src/main/control.rs)、[proxy.rs](../../crates/talon-coordinator/src/main/proxy.rs) | SERVER span、proxy outbound CLIENT span |
 | talon-transport/frame.rs、codec.rs、data.rs、uring.rs | v1/v2 编解码及有界 carrier |
-| [Tokio handler](../../crates/talon-worker/src/server/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/server/uring_conn.rs) | 请求 scope、早期拒绝、send 和错误终态 |
+| [Tokio handler](../../crates/talon-worker/src/connection/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/connection/uring_conn.rs) | 请求 scope、早期拒绝、send 和错误终态 |
 | [talon-worker/src/runtime/io/](../../crates/talon-worker/src/runtime/io/) | 版本解析、run/whole 回填、等待、提交摘要 |
-| [talon-worker/src/cache/miss.rs](../../crates/talon-worker/src/cache/miss.rs) | 可选 flight 关联，保持业务 guard 生命周期 |
-| [Whole block store](../../crates/talon-worker/src/disk/block_store/mod.rs)、[paged store](../../crates/talon-worker/src/disk/paged_store.rs) | blocking 排队和本地 I/O 明细 |
+| [talon-worker/src/admission/miss.rs](../../crates/talon-worker/src/admission/miss.rs) | 可选 flight 关联，保持业务 guard 生命周期 |
+| [Whole block store](../../crates/talon-worker/src/store/block_store/mod.rs)、[paged store](../../crates/talon-worker/src/store/paged_store/mod.rs) | blocking 排队和本地 I/O 明细 |
 | talon-backend/retry.rs | retry/backoff/timeout 原因和 attempt 关联 |
 | talon-backend/http/reqwest_client.rs | HTTP attempt、响应头、body、流式 drop |
 | [talon-backend/src/s3/](../../crates/talon-backend/src/s3/) | 逻辑操作语义、范围校验、S3 request ID |
@@ -976,9 +976,9 @@ bounded_queue_memory ≤ queue_slots × bounded_max_record_bytes + 固定批处�
 - [CoordinatorClient](../../crates/talon-cache-client/src/coordinator_client.rs)、[连接池](../../crates/talon-cache-client/src/pool.rs)
 - [Coordinator 主入口与代理](../../crates/talon-coordinator/src/main/mod.rs)
 - [FrameHeader](../../crates/talon-transport/src/frame.rs)、[data codec](../../crates/talon-transport/src/data.rs)、[control codec](../../crates/talon-transport/src/codec.rs)
-- [WorkerRuntime](../../crates/talon-worker/src/runtime/mod.rs)、[singleflight](../../crates/talon-worker/src/cache/miss.rs)
-- [Tokio handler](../../crates/talon-worker/src/server/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/server/uring_conn.rs)、[ring 启动](../../crates/talon-worker/src/server/uring_serve.rs)
-- [Whole block store](../../crates/talon-worker/src/disk/block_store/mod.rs)、[paged store](../../crates/talon-worker/src/disk/paged_store.rs)
+- [WorkerRuntime](../../crates/talon-worker/src/runtime/mod.rs)、[singleflight](../../crates/talon-worker/src/admission/miss.rs)
+- [Tokio handler](../../crates/talon-worker/src/connection/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/connection/uring_conn.rs)、[ring 启动](../../crates/talon-worker/src/connection/uring_serve.rs)
+- [Whole block store](../../crates/talon-worker/src/store/block_store/mod.rs)、[paged store](../../crates/talon-worker/src/store/paged_store/mod.rs)
 - [S3 backend](../../crates/talon-backend/src/s3/mod.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/http/reqwest_client.rs)
 - [Worker metrics](https://github.com/milvus-io/talon/blob/81e09496cc13cf270d1f919a56d109f6888b105f/crates/talon-worker/src/observability.rs)、[现有部署资产说明](../../deploy/observability/README.md)
 
