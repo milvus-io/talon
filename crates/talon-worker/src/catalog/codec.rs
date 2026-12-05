@@ -1,12 +1,10 @@
 //! Catalog payloads. The journal supplies checksums, framing and ordering.
-use super::{
-    model::{invalid, Intent, Record},
-    DiskId, Operation,
-};
+use super::{DiskId, Operation};
 use crate::block_key::{BlockIdentity, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};
+use serde::{Deserialize, Serialize};
 use std::{io, str};
-use talon_core::Backend;
+use talon_core::{Backend, BlockId};
 
 // Binary tags are outside the legacy JSON object prefix.
 const WHOLE: u8 = 0x80;
@@ -15,6 +13,33 @@ const BEGIN: u8 = 0x82;
 const COMPLETE: u8 = 0x83;
 const RESOLVE: u8 = 0x84;
 const KEY_BYTES: usize = 1 + 3 * 4 + 8 + 4;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Intent {
+    pub store: String,
+    pub block: BlockId,
+    pub operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<u8>,
+    // A live Begin derives this from the catalog. A pending snapshot retains
+    // the address even if the Begin that first allocated it was compacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_id: Option<DiskId>,
+}
+
+/// Domain records contain no physical journal framing or checkpoint generation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Record {
+    WholeStore { path: String, page_size: u32 },
+    PagedStore { path: String, page_size: u32 },
+    Begin { intent: Intent },
+    Complete { transaction: u64, allocated: u64 },
+    Resolve { transaction: u64 },
+}
+
+pub(super) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
 
 pub(super) fn legacy(bytes: &[u8]) -> bool {
     bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')

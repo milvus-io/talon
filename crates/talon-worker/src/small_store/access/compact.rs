@@ -1,6 +1,7 @@
 use super::*;
 use crate::residency::packed::catalog::{Address, LiveCatalog};
-use std::io::{BufReader, Read};
+use crate::small_store::StagedSegment;
+use std::io::Read;
 
 const ROWS_PER_BATCH: usize = 512;
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TLSA0003";
@@ -9,44 +10,6 @@ const ENTRY_BYTES: usize = 12;
 const GROUP_HEADER_BYTES: usize = 12;
 const FRAME_HEADER_BYTES: usize = 12;
 const PERIODIC_DELTA_BATCHES: usize = 4;
-
-impl SmallObjectStore {
-    #[cfg(test)]
-    pub(crate) fn compact_access_age(&self, key: &talon_core::BlockId) -> u64 {
-        self.catalog.packed_access_time(&key.view(), None)
-    }
-
-    pub(crate) fn init_recency(&self) {
-        self.catalog.init_recency();
-    }
-
-    pub(crate) fn has_recency(&self) -> bool {
-        self.catalog.has_recency()
-    }
-
-    pub(crate) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
-        self.catalog.recency_for_unlink(nonblocking)
-    }
-
-    pub(crate) fn idle_recency_candidates(
-        &self,
-        cursor: &mut IdleRecencyCursor,
-        now: u64,
-        age: u64,
-        scan: usize,
-        deletes: usize,
-    ) -> Vec<(
-        CacheUnit,
-        Arc<crate::residency::packed::catalog::SmallAccess>,
-    )> {
-        self.catalog
-            .idle_recency_candidates(cursor, now, age, scan, deletes)
-    }
-
-    pub(super) fn restore_compact_access(&self) {
-        self.journal.restore_compact_access(open_access);
-    }
-}
 
 impl Persistence {
     pub(in crate::small_store) fn restore_compact_access<R: Read>(
@@ -120,7 +83,7 @@ impl Persistence {
         catalog: &LiveCatalog,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
-        #[cfg(test)] control: &journal::TestControl,
+        #[cfg(test)] control: &TestControl,
     ) -> io::Result<()> {
         let mut scan = AccessScan::new(catalog, true);
         let root = &self.root;
@@ -181,7 +144,7 @@ impl Persistence {
         catalog: &LiveCatalog,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
-        #[cfg(test)] control: &journal::TestControl,
+        #[cfg(test)] control: &TestControl,
     ) -> io::Result<()> {
         let mut scan = AccessScan::new(catalog, false);
         #[cfg(test)]
@@ -279,23 +242,6 @@ impl AccessScan {
             }
             tokio::task::yield_now().await;
         }
-    }
-}
-
-pub(super) fn relocation_bytes(rows: usize) -> usize {
-    if rows == 0 {
-        return 0;
-    }
-    rows * ENTRY_BYTES
-        + rows.div_ceil(ROWS_PER_BATCH) * (GROUP_HEADER_BYTES + FRAME_HEADER_BYTES)
-        + HEADER as usize
-}
-
-fn open_access(path: &std::path::Path) -> io::Result<Option<BufReader<std::fs::File>>> {
-    match std::fs::File::open(path) {
-        Ok(file) => Ok(Some(BufReader::with_capacity(1 << 20, file))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -445,6 +391,15 @@ fn replay_access(
 }
 
 impl Persistence {
+    pub(in crate::small_store) fn relocation_bytes(&self, rows: usize) -> usize {
+        if !self.has_base() || rows == 0 {
+            return 0;
+        }
+        rows * ENTRY_BYTES
+            + rows.div_ceil(ROWS_PER_BATCH) * (GROUP_HEADER_BYTES + FRAME_HEADER_BYTES)
+            + HEADER as usize
+    }
+
     fn finish_delta_checkpoint(&self) {
         let mut state = self.disk.lock().unwrap();
         state.full = state.log_bytes.is_none();
@@ -521,7 +476,7 @@ impl Persistence {
         catalog: &LiveCatalog,
         old: u64,
         copy: &StagedSegment,
-        #[cfg(test)] control: &journal::TestControl,
+        #[cfg(test)] control: &TestControl,
     ) -> io::Result<bool> {
         let _writer = self.log_write.lock().await;
         if !self.has_base() {

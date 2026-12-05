@@ -1,6 +1,8 @@
 //! Independent append/rollover pipelines on the worker's existing rings.
 //! Slot zero serves non-ring callers. Native ring N owns slot N+1. Every
 //! stream shares a metadata writer and globally unique sharded payload paths.
+mod checkpoint;
+
 use super::*;
 use crate::miss::{InFlightGuard, InFlightLoads, LoadKey};
 use crate::residency::packed::key::SmallIdentity;
@@ -20,7 +22,7 @@ pub struct SmallObjectStore {
     pub(super) journal: Arc<journal::Journal>,
     pub(super) catalog: catalog::LiveCatalog,
     allocation_unit: u64,
-    pub(super) access_checkpoint: tokio::sync::Mutex<()>,
+    access_checkpoint: tokio::sync::Mutex<()>,
     pub(super) access_dirty: Arc<crate::residency::packed::dirty::DirtyQueue>,
     streams: RwLock<BTreeMap<usize, Stream>>,
     policy: std::sync::OnceLock<Arc<Lru>>,
@@ -715,7 +717,7 @@ impl SmallObjectStore {
 
     #[cfg(test)]
     pub(crate) fn pause_next_access_flush(&self, pause: Arc<super::tests::AppendPause>) {
-        *self.journal.control.access_pause.lock().unwrap() = Some(pause);
+        *self.journal.control.access.access_pause.lock().unwrap() = Some(pause);
     }
 
     pub(crate) async fn maintain_with_budget(
@@ -738,6 +740,69 @@ impl SmallObjectStore {
                 Ok(reclaimed)
             })
             .await
+    }
+}
+
+impl SmallObjectStore {
+    #[cfg(test)]
+    pub(crate) fn compact_access_age(&self, key: &talon_core::BlockId) -> u64 {
+        self.catalog.packed_access_time(&key.view(), None)
+    }
+
+    pub(crate) fn init_recency(&self) {
+        self.catalog.init_recency();
+    }
+
+    pub(crate) fn has_recency(&self) -> bool {
+        self.catalog.has_recency()
+    }
+
+    pub(crate) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
+        self.catalog.recency_for_unlink(nonblocking)
+    }
+
+    pub(crate) fn idle_recency_candidates(
+        &self,
+        cursor: &mut IdleRecencyCursor,
+        now: u64,
+        age: u64,
+        scan: usize,
+        deletes: usize,
+    ) -> Vec<(
+        CacheUnit,
+        Arc<crate::residency::packed::catalog::SmallAccess>,
+    )> {
+        self.catalog
+            .idle_recency_candidates(cursor, now, age, scan, deletes)
+    }
+
+    /// Startup only, after policy reconstruction. Validate both files before
+    /// applying any ages; corruption gives fresh windows without losing payloads.
+    fn restore_access(&self) {
+        let result = self.journal.restore_keyed_access(|ages| {
+            let mut matched = 0;
+            let mut dirty = false;
+            for (id, last) in ages {
+                if let Some(access) = self.lookup_entry(&id)?.and_then(|loc| loc.access) {
+                    access.restore(last);
+                    matched += 1;
+                    // Persist repaired zero/future ages rather than resetting
+                    // their idle window again on every subsequent restart.
+                    dirty |= last == 0 || last > access.last_access();
+                }
+            }
+            let residents: usize = self
+                .streams()
+                .iter()
+                .map(|stream| stream.entries.read().unwrap().len())
+                .sum();
+            // A payload may have sealed after the last access flush. Its fresh
+            // recovery age must be saved even if it is never read again.
+            Ok(dirty || matched < residents)
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
+        }
     }
 }
 

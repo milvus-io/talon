@@ -1,8 +1,11 @@
-//! File-cache residency state and codec; the shared journal owns ordering and I/O.
-use super::{codec, snapshot, DiskId, Operation, StoreKind};
+//! File-cache residency and recovery state; the shared journal owns ordering and I/O.
+use super::{
+    codec::{self, invalid, Intent, Record},
+    snapshot, DiskId, Operation, StoreKind,
+};
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::{
-    index::{BlockRows, Directory, Geometry, StoredBlock, StoredMeta},
+    index::{BlockRows, Directory, Geometry, Slab, StoredBlock, StoredMeta},
     residency::page_table::PageMap,
 };
 use bytes::Bytes;
@@ -23,29 +26,6 @@ pub(super) struct Block {
     pub disk_id: Option<DiskId>,
     pub len: u64,
     pub pages: PageMap<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Intent {
-    pub store: String,
-    pub block: BlockId,
-    pub operation: Operation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shard: Option<u8>,
-    // A live Begin derives this from the catalog. A pending snapshot retains
-    // the address even if the Begin that first allocated it was compacted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disk_id: Option<DiskId>,
-}
-
-/// Domain records contain no physical journal framing or checkpoint generation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Record {
-    WholeStore { path: String, page_size: u32 },
-    PagedStore { path: String, page_size: u32 },
-    Begin { intent: Intent },
-    Complete { transaction: u64, allocated: u64 },
-    Resolve { transaction: u64 },
 }
 
 #[derive(Default)]
@@ -358,10 +338,6 @@ struct SnapshotRestore {
     last_transaction: u64,
 }
 
-pub(super) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
-}
-
 fn restore_block(
     rows: &mut BlockRows,
     store: (StoreKind, u32),
@@ -547,7 +523,20 @@ impl Machine for State {
     }
 
     fn snapshot(&self) -> io::Result<Self::Snapshot> {
-        Ok(snapshot::Snapshot::new(self))
+        let pending = self.live.pending.read().unwrap();
+        let directory = self.live.directory.read().unwrap();
+        let mut slabs: Vec<_> = directory.rows.slabs().collect();
+        let overlap: Slab = directory.rows.overlap().map(Some).collect();
+        if !overlap.is_empty() {
+            slabs.push(overlap);
+        }
+        let intents = pending.snapshot();
+        Ok(snapshot::Snapshot::new(
+            self.stores.contains_key("whole"),
+            self.stores.get("paged").map_or(0, |store| store.page_size),
+            slabs,
+            intents,
+        ))
     }
 
     fn decode_snapshot(bytes: &[u8]) -> io::Result<SnapshotRecord> {

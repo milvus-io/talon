@@ -32,16 +32,8 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Default)]
 pub(super) struct TestControl {
     pub fail: std::sync::atomic::AtomicBool,
-    pub fail_access_sync: std::sync::atomic::AtomicBool,
-    pub fail_delta_group: std::sync::atomic::AtomicUsize,
+    pub access: super::access::TestControl,
     pub check_relocation_drop: std::sync::atomic::AtomicBool,
-    pub access_pause: std::sync::Mutex<Option<Arc<super::tests::AppendPause>>>,
-}
-#[cfg(test)]
-impl TestControl {
-    pub(super) async fn pause_access_flush(&self) {
-        super::SegmentStore::pause_compaction(&self.access_pause).await;
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,7 +107,7 @@ impl ActiveRelocation<'_> {
                 self.source,
                 copy,
                 #[cfg(test)]
-                &journal.control,
+                &journal.control.access,
             )
             .await
     }
@@ -135,7 +127,7 @@ impl FullCheckpoint<'_> {
                 budget,
                 flush,
                 #[cfg(test)]
-                &self.journal.control,
+                &self.journal.control.access,
             )
             .await
     }
@@ -238,7 +230,7 @@ impl Journal {
                     budget,
                     flush,
                     #[cfg(test)]
-                    &self.control,
+                    &self.control.access,
                 )
                 .await
         }
