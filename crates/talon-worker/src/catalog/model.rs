@@ -5,7 +5,7 @@ use super::{
 };
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::{
-    index::{BlockRows, Directory, Geometry, Slab, StoredBlock, StoredMeta},
+    index::{Directory, StoredBlock, StoredMeta},
     residency::page_table::PageMap,
 };
 use bytes::Bytes;
@@ -259,14 +259,7 @@ impl State {
         };
         let directory = self.live.directory.read().unwrap();
         let kind = StoreKind::from_path(path).expect("registered store");
-        let blocks: Vec<_> = directory
-            .rows
-            .iter()
-            .filter_map(|(handle, b)| {
-                let geometry = directory.rows.geometry(handle, kind)?;
-                geometry.is_persisted().then_some((&b.id, geometry))
-            })
-            .collect();
+        let blocks: Vec<_> = directory.persisted_entries(kind).collect();
         Ok(Some(crate::recovery::map(blocks, threads, |(id, b)| {
             if store.page_size == 0 {
                 return StoredBlock {
@@ -334,51 +327,8 @@ pub(super) enum SnapshotRecord {
 struct SnapshotRestore {
     blocks: u64,
     pending: u64,
-    previous: Option<(u32, StoreKind)>,
+    previous: Option<(usize, StoreKind)>,
     last_transaction: u64,
-}
-
-fn restore_block(
-    rows: &mut BlockRows,
-    store: (StoreKind, u32),
-    id: BlockKey,
-    extent: (Option<DiskId>, u64),
-    continuation: bool,
-    mut pages: impl Iterator<Item = (u32, u64)>,
-) -> io::Result<u32> {
-    let (kind, page_size) = store;
-    let (disk_id, len) = extent;
-    let (first, bytes) = pages
-        .next()
-        .ok_or_else(|| invalid("empty snapshot block"))?;
-    if disk_id.and_then(|id| DiskId::from_raw(id.raw())).is_none()
-        || len > u64::from(id.view().block_size)
-        || (page_size == 0 && continuation)
-    {
-        return Err(invalid("invalid snapshot block"));
-    }
-    let handle = rows.handle(&id);
-    let geometry = handle.and_then(|handle| rows.geometry_mut(handle, kind));
-    if continuation {
-        let previous = geometry.ok_or_else(|| invalid("snapshot continuation without block"))?;
-        if previous.len() != len || previous.disk_id() != disk_id || previous.last_page() >= first {
-            return Err(invalid("invalid/duplicate snapshot page chunk"));
-        }
-        for (page, bytes) in std::iter::once((first, bytes)).chain(pages) {
-            previous.put(len, page, bytes, None);
-        }
-        return Ok(handle.unwrap());
-    }
-    if geometry.is_some() {
-        return Err(invalid("duplicate snapshot block"));
-    }
-    let mut geometry = Geometry::new(kind, disk_id, len, first, bytes);
-    for (page, bytes) in pages {
-        geometry.put(len, page, bytes, None);
-    }
-    let handle = handle.unwrap_or_else(|| rows.get_or_insert(id));
-    rows.put(handle, geometry);
-    Ok(handle)
 }
 
 impl State {
@@ -408,7 +358,6 @@ impl State {
                     .directory
                     .write()
                     .unwrap()
-                    .rows
                     .reserve(header.blocks.min(1 << 20) as usize);
                 self.snapshot_restore = Some(SnapshotRestore {
                     blocks: header.blocks,
@@ -426,7 +375,6 @@ impl State {
                     return Err(invalid("catalog snapshot rows after pending intents"));
                 }
                 let mut directory = self.live.directory.write().unwrap();
-                let rows = &mut directory.rows;
                 for row in batch {
                     let page_size = self
                         .stores
@@ -434,11 +382,8 @@ impl State {
                         .ok_or_else(|| invalid("unknown snapshot store"))?
                         .page_size;
                     if row.continuation {
-                        if !restore.previous.is_some_and(|(handle, kind)| {
-                            kind == row.kind
-                                && rows
-                                    .at(handle as usize - 1)
-                                    .is_some_and(|previous| previous.id == row.id)
+                        if !restore.previous.is_some_and(|(slot, kind)| {
+                            kind == row.kind && directory.key_at(slot) == Some(&row.id)
                         }) {
                             return Err(invalid("catalog snapshot continuation order"));
                         }
@@ -456,15 +401,14 @@ impl State {
                         return Err(invalid("invalid snapshot block page geometry"));
                     }
                     let kind = row.kind;
-                    let handle = restore_block(
-                        rows,
+                    let slot = directory.restore_snapshot_block(
                         (kind, page_size),
                         row.id,
                         (Some(row.disk_id), row.len),
                         row.continuation,
                         row.pages.into_iter(),
                     )?;
-                    restore.previous = Some((handle, kind));
+                    restore.previous = Some((slot, kind));
                 }
                 Ok(())
             }
@@ -525,11 +469,7 @@ impl Machine for State {
     fn snapshot(&self) -> io::Result<Self::Snapshot> {
         let pending = self.live.pending.read().unwrap();
         let directory = self.live.directory.read().unwrap();
-        let mut slabs: Vec<_> = directory.rows.slabs().collect();
-        let overlap: Slab = directory.rows.overlap().map(Some).collect();
-        if !overlap.is_empty() {
-            slabs.push(overlap);
-        }
+        let slabs = directory.snapshot_slabs();
         let intents = pending.snapshot();
         Ok(snapshot::Snapshot::new(
             self.stores.contains_key("whole"),
@@ -592,15 +532,15 @@ impl Machine for State {
                 }
                 let kind = StoreKind::from_path(&path).expect("registered store");
                 let mut directory = self.live.directory.write().unwrap();
-                restore_block(
-                    &mut directory.rows,
-                    (kind, page_size),
-                    block.id,
-                    (block.disk_id, block.len),
-                    continuation,
-                    block.pages.into_iter(),
-                )
-                .map(|_| ())
+                directory
+                    .restore_snapshot_block(
+                        (kind, page_size),
+                        block.id,
+                        (block.disk_id, block.len),
+                        continuation,
+                        block.pages.into_iter(),
+                    )
+                    .map(|_| ())
             }
             SnapshotRecord::Pending {
                 transaction,

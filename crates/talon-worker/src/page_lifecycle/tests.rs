@@ -116,7 +116,8 @@ fn packed_keys_preserve_on_disk_shards() {
 
 #[test]
 fn fill_clears_an_aborted_claim_without_regressing_access_age() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let block = life.block(&id());
     let page = PageIndex(0);
     block.register_fixture(page, Some(20), 20, true);
@@ -126,15 +127,10 @@ fn fill_clears_an_aborted_claim_without_regressing_access_age() {
 
     block.register(page, Some(10), 41, true);
     assert_eq!(block.last_access(page.0), Some(20));
-    block
-        .index
+    index
         .with_pages(&block.id, false, |slot, rows| {
             assert!(!rows.get(page.0).unwrap().retry_pending());
-            assert!(block
-                .index
-                .page_work()
-                .next_pending(slot..slot + 1)
-                .is_none());
+            assert_eq!(index.pending_pages(slot, Some(0), 1), (false, vec![]));
         })
         .unwrap();
     assert!(!block.claim(&candidate, 42, None));
@@ -143,7 +139,8 @@ fn fill_clears_an_aborted_claim_without_regressing_access_age() {
 
 #[test]
 fn read_pin_and_delete_claim_have_one_winner() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let block = life.block(&id);
     for _ in 0..128 {
@@ -167,7 +164,7 @@ fn read_pin_and_delete_claim_have_one_winner() {
                 assert!(block.claim(&candidate, 100, Some(10)));
             }
             assert!(block.acquire(PageIndex(0)).is_none());
-            assert!(life.index.clear_page(&id, PageIndex(0)));
+            assert!(index.clear_page(&id, PageIndex(0)));
             assert!(block.acquire(PageIndex(0)).is_none());
         });
     }
@@ -175,28 +172,29 @@ fn read_pin_and_delete_claim_have_one_winner() {
 
 #[test]
 fn sparse_pin_survives_row_moves_and_does_not_touch_reused_slots() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let block = life.block(&id);
     let page = PageIndex(100_000);
     block.register_fixture(page, Some(10), 10, false);
     let stale = block.candidate(page).unwrap();
     let old_read = block.acquire(page).unwrap();
-    for index in 0..700 {
-        block.register_fixture(PageIndex(index), Some(10), 10, false);
+    for page_number in 0..700 {
+        block.register_fixture(PageIndex(page_number), Some(10), 10, false);
     }
     assert!(!block.claim(&stale, 100, None));
-    for index in 0..700 {
-        assert!(life.index.clear_page(&id, PageIndex(index)));
+    for page_number in 0..700 {
+        assert!(index.clear_page(&id, PageIndex(page_number)));
     }
     assert!(!block.claim(&stale, 100, None));
-    assert!(life.index.clear_page(&id, page));
+    assert!(index.clear_page(&id, page));
     block.register_fixture(page, Some(20), 20, false);
     let reincarnated = block.acquire(page).unwrap();
     old_read.record_access_and_release(Some(99));
     assert_eq!(block.last_access(page.0), Some(20));
     assert!(block.claim_all_pages().is_none());
-    life.index.remove(&id);
+    index.remove(&id);
     block.register_fixture(page, Some(30), 30, false);
     reincarnated.record_access_and_release(Some(98));
     assert_eq!(block.last_access(page.0), Some(30));
@@ -275,7 +273,8 @@ fn checkpoint_recovers_access_completed_after_slot_selection() {
 async fn full_checkpoint_replays_after_a_block_moves_into_a_later_slot() {
     use crate::page_access_shard::{self, JournalState};
 
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let first = id();
     let shard = disk_shard(&first);
     let mut siblings = (1..).map(|offset| BlockId { offset, ..id() });
@@ -305,8 +304,8 @@ async fn full_checkpoint_replays_after_a_block_moves_into_a_later_slot() {
         .unwrap()
     };
     let before = sample(slots[0]);
-    life.index.remove(&first).unwrap();
-    life.index.remove(&removed).unwrap();
+    index.remove(&first).unwrap();
+    index.remove(&removed).unwrap();
     block.register_fixture(page, Some(30), 30, true);
     let after = sample(slots[1]);
     assert_eq!(after.address, before.address);
@@ -488,7 +487,8 @@ fn catalog_delta_sampling_allows_independent_reads_between_batches() {
 
 #[test]
 fn checkpoint_never_combines_pages_from_reused_slot_incarnations() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let block = life.block(&id);
     let shard = disk_shard(&id);
@@ -509,7 +509,7 @@ fn checkpoint_never_combines_pages_from_reused_slot_incarnations() {
             CheckpointLock::Wait,
             &mut { MAX_BYTES },
             || {
-                life.index.remove(&id).unwrap();
+                index.remove(&id).unwrap();
                 block.register_fixture(last, Some(30), 30, true);
             },
         )
@@ -790,7 +790,8 @@ fn failed_snapshot_retries_sampled_ages_without_regressing_a_new_touch() {
 
 #[test]
 fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let shard = disk_shard(&id);
     let block = life.block(&id);
@@ -806,7 +807,7 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
             ..Default::default()
         },
     );
-    life.index.remove(&id);
+    index.remove(&id);
     block.register_fixture(page, Some(30), 30, true);
     let concurrent = sample(&life, &id, old_membership, false);
     assert_eq!(concurrent.records, vec![(0, 30)]);
@@ -833,7 +834,8 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
 
 #[test]
 fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let shard = disk_shard(&id);
     let block = life.block(&id);
@@ -849,11 +851,11 @@ fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
             ..Default::default()
         },
     );
-    life.index.clear_page(&id, page);
+    index.clear_page(&id, page);
     let empty = sample(&life, &id, membership, false);
     assert!(empty.replace);
     assert!(!empty.resident);
-    life.index.remove(&id);
+    index.remove(&id);
     drop(empty);
     let (_, next, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
@@ -868,7 +870,8 @@ fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
 
 #[test]
 fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
-    let life = PageLifecycle::new();
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), true);
     let id = id();
     let shard = disk_shard(&id);
     let block = life.block(&id);
@@ -876,7 +879,7 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
     block.register_fixture(page, None, 1, false);
     let (_, old, _) = life.checkpoint_start(shard);
     let in_flight = sample(&life, &id, old, true);
-    life.index.remove(&id);
+    index.remove(&id);
     life.checkpoint_work().set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
@@ -898,7 +901,7 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
     );
     for _ in 0..9000 {
         block.register_fixture(page, None, 1, false);
-        life.index.remove(&id);
+        index.remove(&id);
     }
     let (_, flushed, _) = life.checkpoint_start(shard);
     assert!(
@@ -908,10 +911,10 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
             .0
             .full
     );
-    assert!(life.index.page_work().removal_count(shard) <= 8192);
+    assert!(life.checkpoint_work().removal_count(shard) <= 8192);
     life.checkpoint_work().checkpoint_finished(shard, flushed);
     block.register_fixture(page, None, 1, false);
-    life.index.remove(&id);
+    index.remove(&id);
     life.checkpoint_work().checkpoint_finished(shard, flushed);
     let (_, latest, dirty) = life.checkpoint_start(shard);
     assert!(dirty);
@@ -925,7 +928,8 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
 
 #[test]
 fn untracked_pages_scan_only_retries_and_pending_cleanup() {
-    let life = PageLifecycle::with_index(Arc::new(crate::BlockIndex::new()), false);
+    let index = Arc::new(crate::BlockIndex::new());
+    let life = PageLifecycle::with_index(index.clone(), false);
     let id = id();
     let block = life.block(&id);
     for page in (0..10_000).map(PageIndex) {
@@ -950,11 +954,11 @@ fn untracked_pages_scan_only_retries_and_pending_cleanup() {
     assert!(batch.is_empty());
     assert_eq!(clean.checked, 0);
     for page in (0..10_000).map(PageIndex) {
-        assert!(life.index.clear_page(&id, page));
+        assert!(index.clear_page(&id, page));
     }
     let (_, cleanup) = life.scan(&mut ScanCursor::default(), 10, 100, None, 10);
     assert_eq!(cleanup.empty.len(), 1);
-    life.index.remove(&id);
+    index.remove(&id);
     let (_, clean) = life.scan(&mut ScanCursor::default(), 10, 100, None, 10);
     assert!(clean.empty.is_empty());
     assert_eq!(life.checkpoint_work().dirty_summary(), (0, None));
@@ -975,6 +979,35 @@ fn saturated_reader_count_never_produces_an_uncounted_guard() {
     readers.push(block.acquire(page).unwrap());
     drop(readers);
     assert!(block.candidate(page).is_some());
+}
+
+#[test]
+fn idle_scan_resumes_at_the_next_page_and_refreshes_the_ceiling_each_round() {
+    let life = PageLifecycle::new();
+    let first = life.block(&id());
+    for page in [PageIndex(0), PageIndex(1)] {
+        first.register_fixture(page, Some(1), 1, false);
+    }
+    let mut cursor = ScanCursor::default();
+    let (batch, report) = life.scan(&mut cursor, 1, 100, Some(10), 4);
+    assert_eq!(batch[0].page, PageIndex(0));
+    assert_eq!(report.checked, 1);
+    assert!(!report.completed);
+    drop(batch);
+
+    let added = life.block(&BlockId { offset: 1, ..id() });
+    added.register_fixture(PageIndex(0), Some(1), 1, false);
+    let (batch, report) = life.scan(&mut cursor, 4, 100, Some(10), 4);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].page, PageIndex(1));
+    assert_eq!(report.checked, 1);
+    assert!(report.completed);
+    drop(batch);
+
+    let (batch, report) = life.scan(&mut cursor, 4, 100, Some(10), 4);
+    assert_eq!(report.checked, 3);
+    assert!(report.completed);
+    assert!(batch.iter().any(|candidate| candidate.block.id == added.id));
 }
 
 #[test]

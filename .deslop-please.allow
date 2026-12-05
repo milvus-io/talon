@@ -22,8 +22,6 @@ field-leak talon_journal::lifecycle::Life::done
 field-leak talon_telemetry::Operation::recording
 field-leak talon_worker::background::BackgroundBudget::io
 field-leak talon_worker::background::Rate::per_second
-field-leak talon_worker::index::BlockIndex::page_work
-field-leak talon_worker::index::directory::Directory::rows
 field-leak talon_worker::index::pages::PageRows::ages
 field-leak talon_worker::observability::WorkerObservability::config_reload
 field-leak talon_worker::observability::WorkerObservability::metrics
@@ -32,10 +30,6 @@ field-leak talon_worker::observability::WorkerObservability::shutdown
 field-leak talon_worker::observability::WorkerReadiness::shutting_down
 field-leak talon_worker::observability::WorkerReadiness::store_ready
 field-leak talon_worker::page_access_store::CacheRootLock::root
-field-leak talon_worker::page_lifecycle::PageLifecycle::index
-field-leak talon_worker::page_lifecycle::ScanCursor::ceiling
-field-leak talon_worker::page_lifecycle::ScanCursor::page
-field-leak talon_worker::page_lifecycle::ScanCursor::slot
 field-leak talon_worker::rate_limit::NamespaceRateLimiter::policy
 field-leak talon_worker::residency::packed::catalog::Catalog::model
 field-leak talon_worker::residency::packed::catalog::SmallGcCandidate::ticket
@@ -61,7 +55,6 @@ long-file crates/talon-cache-client/src/worker_client.rs
 long-file crates/talon-fuse/src/mount.rs
 long-file crates/talon-fuse/tests/mount_e2e.rs
 long-file crates/talon-gateway/src/main.rs
-long-file crates/talon-worker/src/index.rs
 long-file crates/talon-worker/src/main.rs
 long-file crates/talon-worker/src/runtime/namespaces.rs
 long-file crates/talon-worker/src/runtime/ownership_gc.rs

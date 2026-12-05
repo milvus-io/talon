@@ -83,7 +83,7 @@ impl Directory {
 
 MODULES = {
     "block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
-    "index.rs": {
+    "index/mod.rs": {
         "types": [
             "LegacyPolicy", "Entry", "IndexedUnits", "Option<PolicyState>",
             "Option<AccessHandle>", "RwLock<UnitSlot>",

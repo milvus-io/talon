@@ -97,9 +97,7 @@ impl PagedMutation {
     }
 
     pub fn cleanup_finished(&self) {
-        self.index.with_pages(&self.id, true, |slot, _| {
-            self.index.page_work().clear_pending(slot)
-        });
+        self.index.finish_page_cleanup(&self.id);
     }
 
     #[cfg(test)]
@@ -127,53 +125,18 @@ impl PagedMutation {
             .unwrap_or_default()
     }
 
-    /// A fill preserves any newer read age recorded after the durable row
-    /// became visible. Startup restores the age before serving reads.
     pub fn register(&self, page: PageIndex, access: Option<u64>, now: u64, fill: bool) {
-        self.index.with_pages(&self.id, true, |slot, rows| {
-            let Some(row) = rows.get(page.0) else { return };
-            if fill {
-                self.index
-                    .page_work()
-                    .record_fill(&self.id, slot, page, row, access, now);
-            } else {
-                row.restore(access);
-            }
-        });
+        self.index
+            .register_page_access(&self.id, page, access, now, fill);
     }
 
-    /// Under the fill gate, register the published page and pin it for both
-    /// lifecycle and capacity eviction with a single directory lookup.
     pub(crate) fn pin_catalog_fill(
         &self,
         page: PageIndex,
         now: Option<u64>,
     ) -> (Option<PageReadGuard>, Option<crate::eviction::LruPin>) {
-        self.index
-            .with_pages(&self.id, false, |slot, rows| {
-                let row = rows.get(page.0)?;
-                self.index.page_work().record_fill(
-                    &self.id,
-                    slot,
-                    page,
-                    row,
-                    now,
-                    now.unwrap_or_default(),
-                );
-                let read = PageReadGuard::acquire(
-                    &self.index,
-                    slot,
-                    page.0,
-                    std::iter::once((row.state, ())),
-                    |_, ()| {},
-                );
-                let pin = row.state.admitted().then(|| {
-                    crate::eviction::LruPin::compact(self.index.pin_catalog_page(slot, page))
-                });
-                Some((read, pin))
-            })
-            .flatten()
-            .unwrap_or_default()
+        let (read, pin) = self.index.pin_catalog_fill(&self.id, page, now);
+        (read, pin.map(crate::eviction::LruPin::compact))
     }
 
     #[cfg(test)]
@@ -214,10 +177,7 @@ impl PagedMutation {
         reason: usize,
         flags: u32,
     ) -> Option<GcCandidate> {
-        let lease = self
-            .index
-            .page_work()
-            .select_page(slot, page, state, flags)?;
+        let lease = self.index.select_page(slot, page, state, flags)?;
         Some(GcCandidate {
             block: self.clone(),
             page: PageIndex(page),
@@ -227,53 +187,22 @@ impl PagedMutation {
     }
 
     pub fn claim(&self, c: &GcCandidate, now: u64, tti: Option<u64>) -> bool {
-        let work = self.index.page_work();
-        if !c.lease.belongs_to(work) {
-            return false;
-        }
-        self.index
-            .with_pages(&self.id, false, |slot, rows| {
-                let Some(row) = rows.get(c.page.0) else {
-                    return false;
-                };
-                work.claim_page(slot, row, &c.lease, now, tti)
-            })
-            .unwrap_or(false)
+        self.index.claim_page(&self.id, c.page, &c.lease, now, tti)
     }
 
     pub fn abort(&self, c: &GcCandidate, reason: usize) {
-        let work = self.index.page_work();
-        if !c.lease.belongs_to(work) {
-            return;
-        }
-        self.index.with_pages(&self.id, true, |slot, rows| {
-            let Some(row) = rows.get(c.page.0) else {
-                return;
-            };
-            work.abort_page(slot, row, &c.lease, reason);
-        });
+        self.index.abort_page(&self.id, c.page, &c.lease, reason);
     }
 
     pub fn claim_all_pages(&self) -> Option<BlockPageClaim> {
-        let mut claim = BlockPageClaim::new(self.index.page_work().clone());
-        // The exclusive directory (standalone: page table) borrow serializes
-        // this check with complete range pin and release, while the stripe
-        // separates pending GC selections from reads and claimed deletions.
-        let valid = self.index.with_pages(&self.id, true, |slot, rows| {
-            claim.acquire(slot, rows.len(), false).is_some()
-        });
-        valid.unwrap_or(true).then_some(claim)
+        self.index.claim_all_pages(&self.id)
     }
 
     pub(crate) fn try_claim_catalog_ownership(
         &self,
         candidate: &crate::eviction::StaleBlockCandidate,
     ) -> Option<(BlockPageClaim, u64)> {
-        let mut claim = BlockPageClaim::new(self.index.page_work().clone());
-        let bytes = self
-            .index
-            .try_claim_catalog_ownership(candidate, |slot, len| claim.acquire(slot, len, true))?;
-        Some((claim, bytes))
+        self.index.try_claim_catalog_ownership(candidate)
     }
 
     #[cfg(test)]
@@ -286,7 +215,7 @@ impl PagedMutation {
     pub fn dirty(&self) -> Option<(u64, bool)> {
         self.index.with_pages(&self.id, false, |slot, _| {
             self.index
-                .page_work()
+                .page_checkpoints()
                 .slot_dirty(disk_shard_key(&self.id), slot)
         })?
     }

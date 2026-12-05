@@ -1232,7 +1232,7 @@ mod tests {
             .catalog_dir_for(&id)
             .unwrap()
             .join("0.page");
-        let (dropping, resume) = worker.index.page_work().pause_next_block_claim_drop();
+        let (dropping, resume) = worker.index.pause_next_block_claim_drop();
         let handle = tokio::runtime::Handle::current();
         let unlinked = tokio::task::block_in_place(|| {
             // Force rejection at the last membership check, after acquisition

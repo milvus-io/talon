@@ -61,7 +61,7 @@ PagedBlockStore 自身的 104 B 是共享 store 对象，不按 block 复制。
 
 源码：[identity](../../crates/talon-worker/src/block_key.rs)、
 [directory](../../crates/talon-worker/src/index/directory.rs)、
-[index](../../crates/talon-worker/src/index.rs)、
+[index](../../crates/talon-worker/src/index/mod.rs)、
 [catalog](../../crates/talon-worker/src/catalog/model.rs)。
 
 ## Page 侧元数据

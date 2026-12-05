@@ -1,5 +1,5 @@
 use super::pages::{PageWork, SHARDS};
-use super::rows::{BlockRow, BlockRows, Geometry, Operation};
+use super::rows::{BlockRow, BlockRows, Geometry, Operation, Slab};
 use super::DirectoryEntry;
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::clock::access_millis;
@@ -7,6 +7,7 @@ use crate::residency::page_state::PageAge;
 use crate::residency::{compact::CompactPolicy, unit::UnitKind};
 use crate::storage_address::{DiskId, StoreKind};
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
@@ -20,7 +21,7 @@ static EMPTY_RUNTIME_ROW: LazyLock<DirectoryEntry> = LazyLock::new(DirectoryEntr
 /// are attached by slot, and may keep an identity alive without any files.
 #[derive(Default)]
 pub(crate) struct Directory {
-    pub(crate) rows: BlockRows,
+    rows: BlockRows,
     // Legacy and external policy only allocate an entry while they use a slot.
     runtime: BTreeMap<usize, DirectoryEntry>,
     clocks: Option<Vec<AtomicU64>>,
@@ -54,7 +55,6 @@ impl Directory {
         self.len() == 0
     }
 
-    #[cfg(test)]
     pub fn reserve(&mut self, additional: usize) {
         self.rows.reserve(additional);
     }
@@ -94,8 +94,15 @@ impl Directory {
     }
 
     pub fn at(&self, cursor: usize) -> Option<(&BlockKey, &DirectoryEntry)> {
-        let row = self.rows.at(cursor)?;
-        Some((&row.id, self.runtime_at(cursor)))
+        Some((self.key_at(cursor)?, self.runtime_at(cursor)))
+    }
+
+    pub fn key_at(&self, slot: usize) -> Option<&BlockKey> {
+        Some(&self.rows.at(slot)?.id)
+    }
+
+    pub(super) fn next_occupied_slot(&self, start: usize) -> Option<usize> {
+        self.rows.at_or_after(start).map(|(slot, _)| slot)
     }
 
     pub(super) fn at_or_after(&self, start: usize) -> Option<(usize, &BlockKey, &DirectoryEntry)> {
@@ -423,6 +430,75 @@ impl Directory {
         self.rows
             .geometry(self.rows.handle(id)?, kind)
             .filter(|geometry| geometry.is_persisted())
+    }
+
+    pub(crate) fn persisted_entries(
+        &self,
+        kind: StoreKind,
+    ) -> impl Iterator<Item = (&BlockKey, &Geometry)> {
+        self.rows.iter().filter_map(move |(handle, row)| {
+            let geometry = self.rows.geometry(handle, kind)?;
+            geometry.is_persisted().then_some((&row.id, geometry))
+        })
+    }
+
+    /// Freeze the primary slabs and append any whole blocks shadowed by paged rows.
+    pub(crate) fn snapshot_slabs(&self) -> Vec<Slab> {
+        let mut slabs: Vec<_> = self.rows.slabs().collect();
+        let overlap: Slab = self.rows.overlap().map(Some).collect();
+        if !overlap.is_empty() {
+            slabs.push(overlap);
+        }
+        slabs
+    }
+
+    /// Restore snapshot geometry before runtime policy or page ages are attached.
+    pub(crate) fn restore_snapshot_block(
+        &mut self,
+        store: (StoreKind, u32),
+        id: BlockKey,
+        extent: (Option<DiskId>, u64),
+        continuation: bool,
+        mut pages: impl Iterator<Item = (u32, u64)>,
+    ) -> io::Result<usize> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        let (kind, page_size) = store;
+        let (disk_id, len) = extent;
+        let (first, bytes) = pages
+            .next()
+            .ok_or_else(|| invalid("empty snapshot block"))?;
+        if disk_id.and_then(|id| DiskId::from_raw(id.raw())).is_none()
+            || len > u64::from(id.view().block_size)
+            || (page_size == 0 && continuation)
+        {
+            return Err(invalid("invalid snapshot block"));
+        }
+        let handle = self.rows.handle(&id);
+        let geometry = handle.and_then(|handle| self.rows.geometry_mut(handle, kind));
+        if continuation {
+            let previous =
+                geometry.ok_or_else(|| invalid("snapshot continuation without block"))?;
+            if previous.len() != len
+                || previous.disk_id() != disk_id
+                || previous.last_page() >= first
+            {
+                return Err(invalid("invalid/duplicate snapshot page chunk"));
+            }
+            for (page, bytes) in std::iter::once((first, bytes)).chain(pages) {
+                previous.put(len, page, bytes, None);
+            }
+            return Ok(handle.unwrap() as usize - 1);
+        }
+        if geometry.is_some() {
+            return Err(invalid("duplicate snapshot block"));
+        }
+        let mut geometry = Geometry::new(kind, disk_id, len, first, bytes);
+        for (page, bytes) in pages {
+            geometry.put(len, page, bytes, None);
+        }
+        let handle = handle.unwrap_or_else(|| self.rows.get_or_insert(id));
+        self.rows.put(handle, geometry);
+        Ok(handle as usize - 1)
     }
 
     pub(super) fn publish_sidecar_page(

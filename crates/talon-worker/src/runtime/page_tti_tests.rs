@@ -1940,7 +1940,7 @@ async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
     worker.evict_page_candidate(candidate, 2).await.unwrap();
     put(&first, 20_000).await;
     put(&second, 30_000).await;
-    let work = worker.index.page_work();
+    let work = worker.index.page_checkpoints();
     let dirty = work.dirty_summary();
     assert_eq!(dirty, (2, Some(20_000)));
     assert_eq!(work.checkpoint_backlog(), (1, 0));
@@ -2159,7 +2159,7 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
     assert!(budget.can_start());
     drop(lock);
     let (_, membership, _) = workers[0].page_lifecycle.checkpoint_start(shard);
-    let work = workers[0].index.page_work();
+    let work = workers[0].index.page_checkpoints();
     let (journal, _) = work
         .checkpoint_journal(shard, membership, CheckpointLock::Wait)
         .unwrap();
