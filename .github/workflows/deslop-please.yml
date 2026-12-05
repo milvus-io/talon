@@ -1,0 +1,42 @@
+name: deslop-please
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  architecture:
+    name: Rust architecture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install deslop-please v0.2.0
+        shell: bash
+        run: |
+          install_dir="$(mktemp -d "$RUNNER_TEMP/deslop-please.XXXXXX")"
+          asset=deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          cd "$install_dir"
+          curl --fail --silent --show-error --location --retry 3 --output "$asset" \
+            "https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/$asset"
+          printf '%s  %s\n' af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d "$asset" \
+            | sha256sum --check --strict
+          # Stream the verified binary without letting tar create any paths.
+          tar -xOzf "$asset" deslop-please > deslop-please
+          chmod +x deslop-please
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - name: Test the architecture check
+        run: python3 scripts/test_check_deslop.py
+      - name: Check new Rust architecture findings
+        run: python3 scripts/check_deslop.py

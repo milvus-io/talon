@@ -103,6 +103,14 @@ cargo doc --workspace --no-deps             # doc build (RUSTDOCFLAGS=-D warning
 CI denies all warnings (`RUSTFLAGS=-D warnings`), so a clean local `just ci` is
 required for a green PR. Run `just fmt` to auto-format.
 
+### Rust architecture check
+
+Install [deslop-please v0.2.0](https://github.com/deterministic-machines/deslop-please/releases/tag/v0.2.0)
+and run `python3 scripts/check_deslop.py` from the repository root. The check
+uses `.deslop-please.allow` for existing findings. New module cycles fail the
+check, and other new findings appear as warnings. Remove baseline entries as
+their findings are fixed.
+
 ### Documentation checks
 
 Docs are gated too. If you touch documentation, mirror the CI docs checks
