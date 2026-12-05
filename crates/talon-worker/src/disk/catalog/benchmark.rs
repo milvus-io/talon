@@ -1,6 +1,6 @@
 //! Manual benchmark of the shared engine with the real paged adapter.
 use super::*;
-use crate::block_key::BlockKey;
+use crate::residency::block_key::BlockKey;
 use std::time::Instant;
 use talon_core::{Backend, ObjectId, Version};
 use talon_journal::Machine;
@@ -105,7 +105,7 @@ fn restart_replay_and_index() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "catalog::benchmark::restart_replay_and_index",
+                    "disk::catalog::benchmark::restart_replay_and_index",
                     "--ignored",
                     "--nocapture",
                 ])

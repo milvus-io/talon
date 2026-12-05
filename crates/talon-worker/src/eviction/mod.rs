@@ -28,14 +28,14 @@ use talon_core::PageIndex;
 #[cfg(test)]
 use talon_core::Version;
 
-use crate::clock::access_millis;
+use crate::residency::clock::access_millis;
 use crate::residency::compact;
 mod recovery;
 pub(crate) use recovery::RecoveredUnit;
 
 #[cfg(test)]
-use crate::block_key::BlockKey;
-use crate::block_key::{BlockIdentity, ObjectRef};
+use crate::residency::block_key::BlockKey;
+use crate::residency::block_key::{BlockIdentity, ObjectRef};
 pub use crate::residency::unit::CacheUnit;
 use crate::residency::unit::{LegacyBlockActivity, SharedUnit, UnitKey, UnitKind};
 

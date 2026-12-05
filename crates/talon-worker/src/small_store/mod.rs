@@ -15,7 +15,7 @@ pub(crate) use rings::SmallStoreOptions;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::lock::read_for_unlink;
+use crate::residency::lock::read_for_unlink;
 pub use crate::residency::packed::key::SmallStoreKey;
 use crate::residency::packed::key::{SmallIdentity, SmallKey};
 use crate::residency::packed::{
@@ -190,7 +190,7 @@ impl AppendRecord {
         }
         let block = index
             .and_then(|index| index.indexed_identity(&view.block))
-            .unwrap_or_else(|| crate::block_key::BlockKey::new(&view.block));
+            .unwrap_or_else(|| crate::residency::block_key::BlockKey::new(&view.block));
         Ok(Self {
             key: SmallKey(SharedUnit {
                 block,
@@ -714,7 +714,7 @@ impl SegmentStore {
         format::validate_key(&id.view())?;
         // A tombstone must be either included in the sealing fsync or synced
         // after publication. Serialize logical publication with seal/relocation.
-        use crate::clock::before_deadline;
+        use crate::residency::clock::before_deadline;
         let Some(_publication) = before_deadline(deadline, self.publication.lock()).await else {
             return Ok(None);
         };

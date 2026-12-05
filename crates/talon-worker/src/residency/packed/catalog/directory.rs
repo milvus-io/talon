@@ -4,8 +4,8 @@ use super::{
     AccessHandle, Address, Catalog, LiveCatalog, Location, PolicyEntry, PolicyState, SmallAccess,
     SmallEvictionScan,
 };
-use crate::lock::read_for_unlink;
-use crate::lookup::VISIBLE;
+use crate::residency::lock::read_for_unlink;
+use crate::residency::lookup::VISIBLE;
 use crate::residency::unit::CacheUnit;
 use std::sync::{Arc, RwLock};
 
@@ -839,7 +839,7 @@ mod tests {
             Version::new("v"),
         );
         let unit = SharedUnit {
-            block: crate::block_key::BlockKey::new(&id),
+            block: crate::residency::block_key::BlockKey::new(&id),
             kind: crate::residency::unit::UnitKind::Whole,
         };
         let directory = Arc::new(RwLock::new(LiveCatalog::default().directory(0)));

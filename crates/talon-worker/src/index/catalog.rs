@@ -125,7 +125,7 @@ impl BlockIndex {
         candidate: &crate::residency::unit::StaleBlockCandidate,
     ) -> Option<(pages::BlockPageClaim, u64)> {
         let mut claim = pages::BlockPageClaim::new(self.page_work.clone());
-        let entries = crate::lock::uncontended(self.entries.try_write())?;
+        let entries = crate::residency::lock::uncontended(self.entries.try_write())?;
         let slot = entries.slot(&candidate.block)?;
         let (_, geometry, entry) = entries.resident_at(slot)?;
         let pins = self.compact.try_block_pins(slot)?;

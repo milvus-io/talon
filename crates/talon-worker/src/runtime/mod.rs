@@ -32,8 +32,8 @@ const TEST_PAGE_GC: PageGcConfig = PageGcConfig {
     delete_batch_size: 256,
     io_concurrency: 4,
 };
-use crate::clock::AccessClock;
 use crate::page_lifecycle::{PageLifecycle, ScanCursor};
+use crate::residency::clock::AccessClock;
 use crate::small_store::{IdleRecencyCursor, OwnershipLimit, SmallObjectStore};
 
 use futures::stream::FuturesUnordered;
@@ -46,8 +46,8 @@ use talon_transport::data::{CachedBlockPutRequest, CachedRangeRequest, RangeRequ
 use talon_transport::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
 use talon_transport::{codec, ControlMessage, ObjectEntry, MAX_CONTROL_PAYLOAD_LEN};
 
-use crate::data_error::{origin_result, CacheMiss};
-use crate::{catalog::DiskId, index::BlockShape, worker_metrics::WorkerMetrics};
+use crate::disk::data_error::{origin_result, CacheMiss};
+use crate::{disk::catalog::DiskId, index::BlockShape, worker_metrics::WorkerMetrics};
 use crate::{
     miss::touched_pages, BlockIndex, CacheUnit, InFlightLoads, LoadKey, Lru, MemoryInsert,
     MemoryStore, NamespaceRateLimiter, PagedBlockStore, WholeBlockStore,
@@ -160,7 +160,7 @@ pub struct WorkerRuntime {
     page_checkpoint: Arc<tokio::sync::Mutex<page_maintenance::CheckpointCursor>>,
     small_idle_cursor: Arc<tokio::sync::Mutex<SmallIdleCursor>>,
     small_capacity_eviction: Arc<tokio::sync::Mutex<async_eviction::SmallCapacityPhase>>,
-    page_cleanup: Arc<tokio::sync::Mutex<crate::page_cleanup::CleanupCursor>>,
+    page_cleanup: Arc<tokio::sync::Mutex<crate::page_lifecycle::page_cleanup::CleanupCursor>>,
 }
 
 #[derive(Default)]
@@ -323,7 +323,7 @@ impl WorkerRuntime {
             namespace_parent: std::sync::Weak::new(),
             l1,
             page_cleanup: Arc::new(tokio::sync::Mutex::new(
-                crate::page_cleanup::CleanupCursor::new(cleanup_root),
+                crate::page_lifecycle::page_cleanup::CleanupCursor::new(cleanup_root),
             )),
             store: Arc::new(store),
             small,

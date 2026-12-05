@@ -45,12 +45,12 @@ use talon_transport::frame::{FrameHeader, MsgType, HEADER_LEN};
 use talon_transport::uring::{write_all, write_all_buf, BufferedFrameReader};
 use talon_transport::DataErrorCode;
 
-use crate::data_error::{
+use super::observability::WorkerObservability;
+use crate::disk::data_error::{
     classify, control_operation, encode_data_failure, encode_legacy_failure, encode_runtime_error,
     failure_diagnostic, log_control_failure, log_request_failure, origin_diagnostic, range_error,
     runtime_failure_reason,
 };
-use crate::observability::WorkerObservability;
 use crate::runtime::{ServeOutcome, Worker, WorkerRuntime};
 use monoio::io::splice::splice_file_to_pipe;
 use monoio::net::unix::{new_pipe, Pipe};
@@ -149,7 +149,7 @@ async fn handle_request(
 ) -> anyhow::Result<Option<TcpStream>> {
     let response_version = header.version;
     if !observability.is_ready() {
-        let reply = crate::data_error::encode_request_error(
+        let reply = crate::disk::data_error::encode_request_error(
             header,
             payload,
             talon_transport::DataPlaneError {
@@ -175,7 +175,7 @@ async fn handle_request(
             observability
                 .metrics()
                 .record_request_error(request_started.elapsed());
-            let error = crate::data_error::encode_request_error(header, payload, error)?;
+            let error = crate::disk::data_error::encode_request_error(header, payload, error)?;
             write_all(&mut stream, error).await?;
             // Raw PUT bodies may follow; close instead of interpreting them as a frame.
             return Ok(None);
@@ -945,7 +945,7 @@ async fn handle_control_frame(
                     Err(error) => {
                         diagnostic = origin_diagnostic(&error).map(str::to_owned);
                         talon_transport::ControlMessage::ControlFailure {
-                            code: crate::data_error::classify(&error),
+                            code: crate::disk::data_error::classify(&error),
                             message: error.to_string(),
                         }
                     }
@@ -962,7 +962,7 @@ async fn handle_control_frame(
                     Err(error) => {
                         diagnostic = origin_diagnostic(&error).map(str::to_owned);
                         talon_transport::ControlMessage::ControlFailure {
-                            code: crate::data_error::classify(&error),
+                            code: crate::disk::data_error::classify(&error),
                             message: error.to_string(),
                         }
                     }

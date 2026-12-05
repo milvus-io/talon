@@ -1,5 +1,5 @@
 use super::*;
-use crate::block_key::BlockKey;
+use crate::residency::block_key::BlockKey;
 use crate::PagedBlockStore;
 use bytes::Bytes;
 use talon_core::{Backend, ObjectId, PageIndex, Version};
@@ -946,7 +946,7 @@ fn many_pending_intents_reconcile_inside_tokio_startup() {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "catalog::tests::many_pending_intents_reconcile_inside_tokio_startup",
+            "disk::catalog::tests::many_pending_intents_reconcile_inside_tokio_startup",
         ])
         .env(CHILD, "1")
         .spawn()
@@ -1131,7 +1131,7 @@ async fn shared_slots_keep_store_addresses_and_reused_generations_distinct() {
     let catalog = open(root.path());
     let whole = WholeBlockStore::open_with_catalog(
         root.path(),
-        Arc::new(crate::fd_cache::FdCache::new(8)),
+        Arc::new(crate::filesystem::fd_cache::FdCache::new(8)),
         catalog.clone(),
     )
     .unwrap();
@@ -1205,7 +1205,7 @@ async fn shared_slots_keep_store_addresses_and_reused_generations_distinct() {
     let recovered_slot = catalog.live.directory.read().unwrap().slot(&id).unwrap();
     let whole = WholeBlockStore::open_with_catalog(
         root.path(),
-        Arc::new(crate::fd_cache::FdCache::new(8)),
+        Arc::new(crate::filesystem::fd_cache::FdCache::new(8)),
         catalog.clone(),
     )
     .unwrap();
@@ -1280,8 +1280,8 @@ async fn pending_put_is_cleaned_by_exact_path_including_replaced_page() {
 
 #[tokio::test]
 async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
+    use crate::filesystem::storage_address::disk_shard;
     use crate::page_lifecycle::PageLifecycle;
-    use crate::storage_address::disk_shard;
 
     let root = tempfile::tempdir().unwrap();
     let catalog = open(root.path());
@@ -1300,7 +1300,7 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     // An existing access base requires a delta tombstone.
     lifecycle.checkpoint_work().set_checkpoint_journal(
         shard,
-        crate::page_access_shard::JournalState {
+        crate::filesystem::page_access_shard::JournalState {
             generation: 1,
             full: false,
             ..Default::default()
@@ -1340,7 +1340,7 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
             .checkpoint_journal(shard, membership, crate::index::CheckpointLock::Wait)
             .unwrap()
             .1,
-        vec![crate::page_access_shard::Address::Catalog(disk)]
+        vec![crate::filesystem::page_access_shard::Address::Catalog(disk)]
     );
     paged
         .commit_page(&id, PageIndex(2), 16, body)
@@ -1662,7 +1662,7 @@ async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint(
     let scope = root.path();
     let catalog_path = scope.join(DIRECTORY);
     let id = block(0);
-    let shard = crate::storage_address::disk_shard(&id) as u8;
+    let shard = crate::filesystem::storage_address::disk_shard(&id) as u8;
     let disk_id = DiskId::new(2, shard).unwrap();
     let page_path = paged_paths::disk_dir(&scope.join("paged"), disk_id);
     std::fs::create_dir_all(&page_path).unwrap();

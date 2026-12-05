@@ -1,4 +1,4 @@
-use crate::block_key::{BlockIdentity, BlockKey, BlockRef};
+use crate::residency::block_key::{BlockIdentity, BlockKey, BlockRef};
 use crate::residency::unit::{CacheUnit, SharedUnit, UnitKey, UnitKind};
 use std::borrow::Borrow;
 use std::hash::Hash;

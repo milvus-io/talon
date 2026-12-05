@@ -3,7 +3,7 @@
 
 use super::segments::Model;
 use super::Address;
-use crate::clock::access_millis;
+use crate::residency::clock::access_millis;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{
     AtomicU64,

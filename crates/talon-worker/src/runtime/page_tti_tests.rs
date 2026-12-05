@@ -1,5 +1,5 @@
 use super::*;
-use crate::page_access_shard::Address;
+use crate::filesystem::page_access_shard::Address;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use talon_core::ObjectStat;
@@ -198,13 +198,13 @@ fn checkpoint_block(shard: usize) -> BlockId {
             block_size: 4096,
             ..id()
         })
-        .find(|block| crate::storage_address::disk_shard(block) == shard)
+        .find(|block| crate::filesystem::storage_address::disk_shard(block) == shard)
         .unwrap()
 }
 
 #[tokio::test]
 async fn checkpoint_membership_scheduled_full_ticks_share_sparse_inventory() {
-    use crate::catalog::{Operation, StoreKind};
+    use crate::disk::catalog::{Operation, StoreKind};
 
     const HISTORICAL_SLOTS: u64 = 8192;
     let root = tempfile::tempdir().unwrap();
@@ -284,7 +284,8 @@ async fn checkpoint_membership_scheduled_full_ticks_share_sparse_inventory() {
     assert_eq!(first_work, (65, 2));
     assert_eq!(second_work, first_work);
     let dir = r.paged.as_ref().unwrap().dir_for(&later);
-    let shard = crate::page_access_shard::load(dir.parent().unwrap(), 1, 16, 20_000).unwrap();
+    let shard =
+        crate::filesystem::page_access_shard::load(dir.parent().unwrap(), 1, 16, 20_000).unwrap();
     assert_eq!(
         shard.records[&Address::standalone(&later)].records,
         [(0, 20_000)].into()
@@ -335,7 +336,7 @@ async fn scheduled_checkpoint_keeps_inventory_across_shard_failures() {
         let path = dir
             .parent()
             .unwrap()
-            .join(crate::page_access_shard::FILE_NAME);
+            .join(crate::filesystem::page_access_shard::FILE_NAME);
         std::fs::create_dir(&path).unwrap();
         path
     });
@@ -458,7 +459,7 @@ async fn access_only_checkpoint_failure_retries_without_structural_changes() {
     let path = dir
         .parent()
         .unwrap()
-        .join(crate::page_access_shard::LOG_NAME);
+        .join(crate::filesystem::page_access_shard::LOG_NAME);
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert_eq!(r.checkpoint_access_times().await.failures, 1);
@@ -466,9 +467,9 @@ async fn access_only_checkpoint_failure_retries_without_structural_changes() {
     std::fs::remove_dir(&path).unwrap();
     assert_eq!(r.checkpoint_access_times().await.blocks, 1);
     assert_eq!(block.dirty().map(|(since, _)| since), None);
-    let recovered = crate::page_access_shard::load(
+    let recovered = crate::filesystem::page_access_shard::load(
         dir.parent().unwrap(),
-        crate::storage_address::disk_shard(&id()),
+        crate::filesystem::storage_address::disk_shard(&id()),
         16,
         10100,
     )
@@ -754,8 +755,10 @@ async fn background_service_collects_without_requests_and_shutdown_checkpoints()
     r.serve_range(&request(16, 16)).await.unwrap();
     service.shutdown().await;
     let dir = r.paged.as_ref().unwrap().dir_for(&id());
-    let shard = crate::storage_address::disk_shard(&id());
-    let recovery = crate::page_access_shard::load(dir.parent().unwrap(), shard, 16, 10101).unwrap();
+    let shard = crate::filesystem::storage_address::disk_shard(&id());
+    let recovery =
+        crate::filesystem::page_access_shard::load(dir.parent().unwrap(), shard, 16, 10101)
+            .unwrap();
     assert_eq!(
         recovery.records[&Address::standalone(&id())].records,
         [(1, 10101)].into()
@@ -1399,9 +1402,9 @@ fn orphan_cleanup_recovers_sigkill_at_checkpoint_boundaries() {
                     .file_name()
                     .to_string_lossy()
                     .starts_with("access.shard.tmp.")));
-                let mut recovery = crate::page_access_shard::load(
+                let mut recovery = crate::filesystem::page_access_shard::load(
                     dir.parent().unwrap(),
-                    crate::storage_address::disk_shard(&id()),
+                    crate::filesystem::storage_address::disk_shard(&id()),
                     16,
                     r.page_clock.now(),
                 )
@@ -1442,7 +1445,10 @@ async fn shard_checkpoint_preserves_clean_blocks_migrates_legacy_and_drops_delet
                 Version::new("v1"),
             )
         })
-        .find(|b| crate::storage_address::disk_shard(b) == crate::storage_address::disk_shard(&a))
+        .find(|b| {
+            crate::filesystem::storage_address::disk_shard(b)
+                == crate::filesystem::storage_address::disk_shard(&a)
+        })
         .unwrap();
     for block in [&a, &b] {
         r.commit_fetched_page(block, PageIndex(0), 256, Bytes::from(vec![1; 16]))
@@ -1482,9 +1488,9 @@ async fn shard_checkpoint_preserves_clean_blocks_migrates_legacy_and_drops_delet
     assert_eq!(report.expect("dirty flush must skip cold blocks").blocks, 1);
     let dir = r.paged.as_ref().unwrap().dir_for(&a);
     let load = || {
-        crate::page_access_shard::load(
+        crate::filesystem::page_access_shard::load(
             dir.parent().unwrap(),
-            crate::storage_address::disk_shard(&a),
+            crate::filesystem::storage_address::disk_shard(&a),
             16,
             20000,
         )
@@ -1551,7 +1557,7 @@ async fn cancelled_shard_checkpoint_keeps_publication_owned_and_serialized() {
     r.serve_range(&request(0, 16)).await.unwrap();
     let gate = r
         .page_lifecycle
-        .checkpoint_gate(crate::storage_address::disk_shard(&id()));
+        .checkpoint_gate(crate::filesystem::storage_address::disk_shard(&id()));
     // Hold the async gate until the caller has been cancelled.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -1576,9 +1582,9 @@ async fn cancelled_shard_checkpoint_keeps_publication_owned_and_serialized() {
     holder.await.unwrap();
     r.drain_page_mutations().await;
     let dir = r.paged.as_ref().unwrap().dir_for(&id());
-    let recovered = crate::page_access_shard::load(
+    let recovered = crate::filesystem::page_access_shard::load(
         dir.parent().unwrap(),
-        crate::storage_address::disk_shard(&id()),
+        crate::filesystem::storage_address::disk_shard(&id()),
         16,
         r.page_clock.now(),
     )
@@ -1596,7 +1602,7 @@ async fn recovery_prunes_snapshot_without_pages_and_cleanup_protects_active_shar
     let r = runtime(root.path(), false, 0, 100);
     r.serve_range(&request(0, 16)).await.unwrap();
     r.checkpoint_access_times().await;
-    let shard = crate::storage_address::disk_shard(&id());
+    let shard = crate::filesystem::storage_address::disk_shard(&id());
     let dir = r.paged.as_ref().unwrap().dir_for(&id());
     // Model a crash after the final file disappeared but before checkpoint.
     r.paged
@@ -1608,9 +1614,13 @@ async fn recovery_prunes_snapshot_without_pages_and_cleanup_protects_active_shar
     drop(r);
     let r = runtime(root.path(), false, 0, 100);
     assert!(r.checkpoint_access_times().await.bytes > 0);
-    let recovered =
-        crate::page_access_shard::load(dir.parent().unwrap(), shard, 16, r.page_clock.now())
-            .unwrap();
+    let recovered = crate::filesystem::page_access_shard::load(
+        dir.parent().unwrap(),
+        shard,
+        16,
+        r.page_clock.now(),
+    )
+    .unwrap();
     assert!(recovered.records.is_empty());
     drop(r);
     let r = runtime(root.path(), false, 0, 0);
@@ -1684,12 +1694,9 @@ fn maintenance_rate_waits_release_blocking_threads_and_survive_caller_cancellati
                             std::fs::read_dir(dir.parent().unwrap())
                                 .unwrap()
                                 .any(|entry| {
-                                    entry
-                                        .unwrap()
-                                        .file_name()
-                                        .to_str()
-                                        .unwrap()
-                                        .starts_with(crate::page_access_shard::TEMP_PREFIX)
+                                    entry.unwrap().file_name().to_str().unwrap().starts_with(
+                                        crate::filesystem::page_access_shard::TEMP_PREFIX,
+                                    )
                                 })
                         } else {
                             worker.page_mutations.active_count() > 0
@@ -1735,9 +1742,9 @@ fn maintenance_rate_waits_release_blocking_threads_and_survive_caller_cancellati
                 assert_eq!(budget.available_io(), 1);
                 assert!(dir.join("0.page").exists());
                 if checkpoint {
-                    let recovered = crate::page_access_shard::load(
+                    let recovered = crate::filesystem::page_access_shard::load(
                         dir.parent().unwrap(),
-                        crate::storage_address::disk_shard(&id()),
+                        crate::filesystem::storage_address::disk_shard(&id()),
                         16,
                         worker.page_clock.now(),
                     )
@@ -1896,18 +1903,18 @@ async fn paged_constructor_checkpoints_and_restores_access() {
 #[tokio::test]
 async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
     use super::page_maintenance::ShutdownCheckpoint;
-    use crate::page_access_shard::{self, CheckpointTooLarge};
+    use crate::filesystem::page_access_shard::{self, CheckpointTooLarge};
 
     let root = tempfile::tempdir().unwrap();
     let worker = runtime(root.path(), false, 0, 1000);
     let retired = id();
-    let shard = crate::storage_address::disk_shard(&retired);
+    let shard = crate::filesystem::storage_address::disk_shard(&retired);
     let mut replacements = (1..)
         .map(|n| BlockId {
             offset: n * 256,
             ..id()
         })
-        .filter(|block| crate::storage_address::disk_shard(block) == shard);
+        .filter(|block| crate::filesystem::storage_address::disk_shard(block) == shard);
     let first = replacements.next().unwrap();
     let second = replacements.next().unwrap();
     let put = |block, age| {
@@ -1995,7 +2002,7 @@ async fn oversized_periodic_delta_rebuilds_on_the_next_quiet_tick() {
 /// Baseline TLNSHR01 contains a PageAccessStore record. TLNSHR02 wraps that
 /// snapshot with a generation shared by the TLNPAL01 log.
 fn write_legacy_shard(dir: &Path, block: &BlockId, with_log: bool) {
-    use crate::page_access_shard::{FILE_NAME, LOG_NAME};
+    use crate::filesystem::page_access_shard::{FILE_NAME, LOG_NAME};
     use crate::page_access_store::{AccessSnapshot, PageAccessStore};
     use xxhash_rust::xxh3::xxh3_64;
 
@@ -2077,7 +2084,7 @@ async fn legacy_shards_reset_ages_and_rebuild_without_refetching_cached_payload(
             .catalog_dir_for(&block)
             .unwrap();
         let shard = disk.parent().unwrap();
-        let snapshot = shard.join(crate::page_access_shard::FILE_NAME);
+        let snapshot = shard.join(crate::filesystem::page_access_shard::FILE_NAME);
         worker.drain_page_mutations().await;
         drop(worker);
         write_legacy_shard(shard, &block, with_log);
@@ -2100,7 +2107,7 @@ async fn legacy_shards_reset_ages_and_rebuild_without_refetching_cached_payload(
         assert_eq!(worker.checkpoint_access_times().await.blocks, 1);
         assert!(std::fs::read(snapshot).unwrap().starts_with(b"TLNSHR04"));
         assert!(
-            std::fs::read(shard.join(crate::page_access_shard::LOG_NAME))
+            std::fs::read(shard.join(crate::filesystem::page_access_shard::LOG_NAME))
                 .unwrap()
                 .starts_with(b"TLNPAL03")
         );
@@ -2121,8 +2128,10 @@ async fn legacy_shards_reset_ages_and_rebuild_without_refetching_cached_payload(
 #[allow(clippy::await_holding_lock)] // Deliberately hold the row lock to exercise shutdown admission.
 async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appends() {
     use super::page_maintenance::ShutdownCheckpoint;
+    use crate::filesystem::page_access_shard::{
+        FRAME_HEADER, LOG_NAME, MAX_BYTES, PAGE_BYTES, RECORD_HEADER,
+    };
     use crate::index::CheckpointLock;
-    use crate::page_access_shard::{FRAME_HEADER, LOG_NAME, MAX_BYTES, PAGE_BYTES, RECORD_HEADER};
     let roots = [
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
@@ -2140,7 +2149,7 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
             worker.serve_range(&request(0, 16)).await.unwrap();
         }
     }
-    let shard = crate::storage_address::disk_shard(&id());
+    let shard = crate::filesystem::storage_address::disk_shard(&id());
     let gate = workers[0].page_lifecycle.checkpoint_gate(shard);
     let lock = gate.lock().await;
     let bytes = FRAME_HEADER + RECORD_HEADER + PAGE_BYTES;
@@ -2233,7 +2242,7 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
 
     work.set_checkpoint_journal(
         shard,
-        crate::page_access_shard::JournalState {
+        crate::filesystem::page_access_shard::JournalState {
             log_bytes: 1 << 20,
             ..journal
         },
@@ -2292,7 +2301,8 @@ async fn shutdown_skips_locked_and_uninitialized_shards_and_charges_failed_appen
         bytes as u64
     );
     let persisted =
-        crate::page_access_shard::load(log.parent().unwrap(), shard, 16, 20_000).unwrap();
+        crate::filesystem::page_access_shard::load(log.parent().unwrap(), shard, 16, 20_000)
+            .unwrap();
     assert_eq!(
         persisted.records[&Address::standalone(&id())].records[&0],
         20_000

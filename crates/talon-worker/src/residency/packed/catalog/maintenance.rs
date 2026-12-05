@@ -2,10 +2,10 @@ use super::super::recency::IdleRecencyCursor;
 use super::gc::{OwnershipLimit, OwnershipRetries, PublishedCursor, SmallStaleCursor};
 use super::SmallAccess;
 use super::{Address, LiveCatalog, SmallGcCandidate};
-use crate::block_key::ObjectRef;
-use crate::lock::read_for_unlink;
+use crate::residency::block_key::ObjectRef;
+use crate::residency::lock::read_for_unlink;
 #[cfg(test)]
-use crate::lookup::VISIBLE;
+use crate::residency::lookup::VISIBLE;
 use crate::residency::packed::key::SmallIdentity;
 use crate::residency::unit::CacheUnit;
 use std::io;

@@ -1,8 +1,8 @@
 //! Advisory shard snapshots and append-only access deltas.
 mod journal;
 
-use crate::block_key::BlockKey;
-use crate::storage_address::DiskId;
+use crate::filesystem::storage_address::DiskId;
+use crate::residency::block_key::BlockKey;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};

@@ -454,7 +454,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "uring_serve::tests::accept_stop_checks_preserve_pending_accept_and_close_racing_fds",
+                    "server::uring_serve::tests::accept_stop_checks_preserve_pending_accept_and_close_racing_fds",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")

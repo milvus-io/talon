@@ -8,7 +8,7 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "crates/talon-worker/src"
 OUTPUT = ROOT / "target/memory-analysis/current"
-TEST_SOURCE = "catalog/model.rs"
+TEST_SOURCE = "disk/catalog/model.rs"
 
 # The probe accesses private counters from the defining modules.
 ROW_COMPONENTS = """
@@ -82,7 +82,7 @@ impl Directory {
 """
 
 MODULES = {
-    "block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
+    "residency/block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
     "index/mod.rs": {
         "types": [
             "LegacyPolicy", "Entry", "IndexedUnits", "Option<PolicyState>",
@@ -111,7 +111,7 @@ MODULES = {
         ],
         "components": ROW_COMPONENTS,
     },
-    "eviction.rs": {"types": ["Inner"]},
+    "eviction/mod.rs": {"types": ["Inner"]},
     "residency/packed/catalog.rs": {
         "types": ["AccessHandle", "Access"],
         "fields": {"PolicyState": "independent bytes revision pins"},
@@ -122,8 +122,8 @@ MODULES = {
     },
     "residency/page_state.rs": {"types": ["PageWord", "PageAge"]},
     "page_lifecycle/mod.rs": {"types": ["PageMutationGate", "talon_core::BlockId", "talon_core::ObjectId"]},
-    "fd_cache.rs": {"types": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"]},
-    "runtime.rs": {
+    "filesystem/fd_cache.rs": {"types": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"]},
+    "runtime/mod.rs": {
         "types": [
             "CachedVersion", "(ObjectId, CachedVersion)", "crate::WholeBlockStore",
             "crate::PagedBlockStore",

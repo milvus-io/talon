@@ -1,7 +1,7 @@
 //! Policy state for ordinary resident units. The catalog guards row identity;
 //! the sparse table contains only outstanding selections and pins.
 use super::unit::UnitKind;
-use crate::clock::access_millis;
+use crate::residency::clock::access_millis;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -220,7 +220,7 @@ impl CompactPolicy {
     }
 
     pub fn try_block_pins(&self, slot: usize) -> Option<usize> {
-        let active = crate::lock::uncontended(self.active.try_lock())?;
+        let active = crate::residency::lock::uncontended(self.active.try_lock())?;
         Some(count_block_pins(&active, slot))
     }
 

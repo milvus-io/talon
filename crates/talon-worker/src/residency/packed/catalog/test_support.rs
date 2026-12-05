@@ -1,5 +1,5 @@
 use super::{Address, LiveCatalog, VISIBLE};
-use crate::lookup::REFERENCED;
+use crate::residency::lookup::REFERENCED;
 use crate::residency::packed::key::SmallIdentity;
 use std::sync::atomic::Ordering::Relaxed;
 

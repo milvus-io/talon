@@ -1,11 +1,11 @@
 use super::pages::{PageWork, SHARDS};
 use super::rows::{BlockRow, BlockRows, Geometry, Operation, Slab};
 use super::DirectoryEntry;
-use crate::block_key::{BlockIdentity, BlockKey};
-use crate::clock::access_millis;
+use crate::filesystem::storage_address::{DiskId, StoreKind};
+use crate::residency::block_key::{BlockIdentity, BlockKey};
+use crate::residency::clock::access_millis;
 use crate::residency::page_state::PageAge;
 use crate::residency::{compact::CompactPolicy, unit::UnitKind};
-use crate::storage_address::{DiskId, StoreKind};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;

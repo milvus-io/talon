@@ -1,5 +1,5 @@
 //! Versioned cache metadata. Payloads are raw bytes in a separate segment file.
-use crate::block_key::{BlockRef, ObjectRef};
+use crate::residency::block_key::{BlockRef, ObjectRef};
 use crate::residency::packed::key::{SmallIdentity, SmallRef};
 use crate::residency::unit::{CacheUnit, UnitKind};
 use std::io::{self, Read};

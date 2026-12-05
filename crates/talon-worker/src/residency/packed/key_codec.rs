@@ -1,5 +1,5 @@
 use super::key::{SmallIdentity, SmallKey, SmallRef};
-use crate::block_key::{BlockRef, ObjectRef};
+use crate::residency::block_key::{BlockRef, ObjectRef};
 use crate::residency::unit::UnitKind;
 use talon_core::Backend;
 

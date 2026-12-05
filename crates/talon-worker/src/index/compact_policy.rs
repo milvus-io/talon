@@ -98,7 +98,10 @@ impl BlockIndex {
 
     pub(super) fn record_admission(&self, clock: Option<&AtomicU64>) -> u64 {
         if let Some(clock) = clock {
-            clock.fetch_max(crate::clock::access_millis().max(1), Ordering::Relaxed);
+            clock.fetch_max(
+                crate::residency::clock::access_millis().max(1),
+                Ordering::Relaxed,
+            );
         }
         let revision = self.compact.next_revision();
         self.compact.admitted_at(revision);

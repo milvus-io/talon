@@ -1,8 +1,8 @@
 //! Reclaim cold local cache entries only after an authoritative backend NotFound.
 use super::WorkerRuntime;
-use crate::block_key::ObjectRef;
-use crate::clock::access_millis;
 use crate::eviction::StaleBlockCandidate;
+use crate::residency::block_key::ObjectRef;
+use crate::residency::clock::access_millis;
 use crate::small_store::{SmallGcCandidate, SmallStaleCursor};
 use futures::StreamExt;
 use std::{

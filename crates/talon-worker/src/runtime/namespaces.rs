@@ -1,7 +1,7 @@
 //! Cache namespaces own their cache state; placement continues to hash BlockId.
 use super::*;
 use crate::cache_reset::incompatible;
-use crate::fd_cache::FdCache;
+use crate::filesystem::fd_cache::FdCache;
 use crate::page_access_store::CacheRootLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, path::Path, sync::RwLock};
@@ -172,7 +172,7 @@ impl NamespaceRuntimes {
             Some(&self.journal_service),
             Some(self.background_budget.clone()),
         )?;
-        let catalog = crate::catalog::Catalog::open_deferred(
+        let catalog = crate::disk::catalog::Catalog::open_deferred(
             &self.journal_service,
             &root,
             self.catalog_admission.clone(),
@@ -501,11 +501,11 @@ impl Worker {
         uring: bool,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        let journal_service = crate::catalog::service(root_lock.clone())?;
+        let journal_service = crate::disk::catalog::service(root_lock.clone())?;
         anyhow::ensure!(
             !journal_service
                 .root()
-                .join(crate::catalog::DIRECTORY)
+                .join(crate::disk::catalog::DIRECTORY)
                 .try_exists()?,
             incompatible(
                 "root-level cache catalog is unsupported; use a new empty cache directory"
@@ -527,7 +527,7 @@ impl Worker {
             config: config.clone(),
             root_lock,
             journal_service,
-            catalog_admission: crate::catalog::transaction_budget(),
+            catalog_admission: crate::disk::catalog::transaction_budget(),
             backend,
             background_heads: uring
                 .then(|| origin_head::OriginHeads::new(config.stale_gc_head_concurrency)),
@@ -764,7 +764,7 @@ impl Worker {
             }
             .await;
             return result.map_err(|error| DataPlaneError {
-                code: crate::data_error::classify(&error),
+                code: crate::disk::data_error::classify(&error),
                 message: error.to_string(),
             });
         }
@@ -994,9 +994,9 @@ mod tests {
         let relative = scope
             .strip_prefix(root)
             .unwrap()
-            .join(crate::catalog::DIRECTORY);
+            .join(crate::disk::catalog::DIRECTORY);
         let lock = Arc::new(CacheRootLock::acquire(root).unwrap());
-        let service = crate::catalog::service(lock).unwrap();
+        let service = crate::disk::catalog::service(lock).unwrap();
         let writer = service
             .open_stream(relative, LegacyCatalog, Default::default())
             .unwrap();
@@ -1060,10 +1060,10 @@ mod tests {
                 }
                 "flat-layout" => std::fs::create_dir_all(dir.path().join("ab/old")).unwrap(),
                 "root-catalog" => {
-                    std::fs::create_dir(dir.path().join(crate::catalog::DIRECTORY)).unwrap()
+                    std::fs::create_dir(dir.path().join(crate::disk::catalog::DIRECTORY)).unwrap()
                 }
                 "whole-without-journal" | "paged-without-journal" => {
-                    std::fs::remove_dir_all(shared.join(crate::catalog::DIRECTORY)).unwrap();
+                    std::fs::remove_dir_all(shared.join(crate::disk::catalog::DIRECTORY)).unwrap();
                     if case == "paged-without-journal" {
                         std::fs::remove_dir_all(shared.join("whole")).unwrap();
                     }
@@ -1073,7 +1073,7 @@ mod tests {
                         .unwrap()
                 }
                 "hash-addressed-catalog" => {
-                    std::fs::remove_dir_all(shared.join(crate::catalog::DIRECTORY)).unwrap();
+                    std::fs::remove_dir_all(shared.join(crate::disk::catalog::DIRECTORY)).unwrap();
                     std::fs::remove_dir(shared.join("whole")).unwrap();
                     std::fs::remove_dir(shared.join("paged")).unwrap();
                     write_hash_addressed_catalog(dir.path(), &shared).await;
@@ -2910,20 +2910,23 @@ page_tti_hours = 2
                 None,
             )
             .unwrap();
-            let service =
-                crate::catalog::service(Arc::new(CacheRootLock::acquire(dir.path()).unwrap()))
-                    .unwrap();
-            let catalog = crate::catalog::Catalog::with_service(
+            let service = crate::disk::catalog::service(Arc::new(
+                CacheRootLock::acquire(dir.path()).unwrap(),
+            ))
+            .unwrap();
+            let catalog = crate::disk::catalog::Catalog::with_service(
                 &service,
                 &scope,
-                crate::catalog::transaction_budget(),
+                crate::disk::catalog::transaction_budget(),
                 None,
             )
             .unwrap();
             drop(service);
             let whole = WholeBlockStore::open_with_catalog(
                 &scope,
-                Arc::new(crate::fd_cache::FdCache::new(cfg.whole_fd_cache_capacity)),
+                Arc::new(crate::filesystem::fd_cache::FdCache::new(
+                    cfg.whole_fd_cache_capacity,
+                )),
                 catalog.clone(),
             )
             .unwrap();
@@ -3686,11 +3689,11 @@ page_tti_hours = 2
             assert!(dir
                 .path()
                 .join(path)
-                .join(crate::catalog::DIRECTORY)
+                .join(crate::disk::catalog::DIRECTORY)
                 .join("CURRENT")
                 .is_file());
         }
-        assert!(!dir.path().join(crate::catalog::DIRECTORY).exists());
+        assert!(!dir.path().join(crate::disk::catalog::DIRECTORY).exists());
         assert!(!Arc::ptr_eq(&identities[0].1.index, &identities[1].1.index));
         assert!(!Arc::ptr_eq(&identities[1].1.index, &identities[2].1.index));
         let read_current = || {
@@ -3699,7 +3702,7 @@ page_tti_hours = 2
                     worker
                         .store
                         .root()
-                        .join(crate::catalog::DIRECTORY)
+                        .join(crate::disk::catalog::DIRECTORY)
                         .join("CURRENT"),
                 )
                 .unwrap()
@@ -3824,8 +3827,8 @@ page_tti_hours = 2
 
     #[tokio::test]
     async fn catalog_recovery_counts_only_final_ages_for_resident_pages() {
+        use crate::filesystem::page_access_shard::{self, Address};
         use crate::index::CheckpointLock;
-        use crate::page_access_shard::{self, Address};
 
         let dir = tempfile::tempdir().unwrap();
         let cfg = config();
@@ -3843,7 +3846,7 @@ page_tti_hours = 2
         let paged = worker.paged.as_ref().unwrap();
         let block_dir = paged.dir_for(&block);
         let shard_dir = block_dir.parent().unwrap();
-        let shard = crate::storage_address::disk_shard(&block);
+        let shard = crate::filesystem::storage_address::disk_shard(&block);
         let slot = worker.index.with_pages(&block, false, |slot, _| slot);
         let (address, _) = worker.page_lifecycle.recovery_entry(slot.unwrap()).unwrap();
         assert!(matches!(address, Address::Catalog(_)));
@@ -3886,7 +3889,7 @@ page_tti_hours = 2
     #[tokio::test]
     async fn root_level_catalog_is_rejected_without_modifying_old_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join(crate::catalog::DIRECTORY);
+        let legacy = dir.path().join(crate::disk::catalog::DIRECTORY);
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join("CURRENT"), b"old root-level metadata").unwrap();
         let error = Worker::open_namespaces(

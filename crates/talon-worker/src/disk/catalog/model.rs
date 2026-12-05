@@ -3,7 +3,7 @@ use super::{
     codec::{self, invalid, Intent, Record},
     snapshot, DiskId, Operation, StoreKind,
 };
-use crate::block_key::{BlockIdentity, BlockKey};
+use crate::residency::block_key::{BlockIdentity, BlockKey};
 use crate::{
     index::{Directory, StoredBlock, StoredMeta},
     residency::page_table::PageMap,
@@ -246,7 +246,7 @@ impl State {
     }
 
     pub(super) fn entries(&self, path: &str) -> anyhow::Result<Option<Vec<StoredBlock>>> {
-        self.entries_with_threads(path, crate::recovery::workers())
+        self.entries_with_threads(path, crate::filesystem::recovery::workers())
     }
 
     pub(super) fn entries_with_threads(
@@ -260,37 +260,41 @@ impl State {
         let directory = self.live.directory.read().unwrap();
         let kind = StoreKind::from_path(path).expect("registered store");
         let blocks: Vec<_> = directory.persisted_entries(kind).collect();
-        Ok(Some(crate::recovery::map(blocks, threads, |(id, b)| {
-            if store.page_size == 0 {
-                return StoredBlock {
+        Ok(Some(crate::filesystem::recovery::map(
+            blocks,
+            threads,
+            |(id, b)| {
+                if store.page_size == 0 {
+                    return StoredBlock {
+                        meta: StoredMeta {
+                            id: id.clone(),
+                            disk_id: b.disk_id(),
+                            len: b.len(),
+                            form: BlockForm::Whole,
+                        },
+                        allocated: vec![(None, b.pages_after(None).next().unwrap().1)],
+                    };
+                }
+                let mut present = PresentBitmap::new(id.view().page_count(store.page_size));
+                let mut allocated = Vec::with_capacity(b.page_count());
+                for (page, bytes) in b.pages_after(None) {
+                    present.set(PageIndex(page));
+                    allocated.push((Some(PageIndex(page)), bytes));
+                }
+                StoredBlock {
                     meta: StoredMeta {
                         id: id.clone(),
                         disk_id: b.disk_id(),
                         len: b.len(),
-                        form: BlockForm::Whole,
+                        form: BlockForm::Paged {
+                            page_size: store.page_size,
+                            present,
+                        },
                     },
-                    allocated: vec![(None, b.pages_after(None).next().unwrap().1)],
-                };
-            }
-            let mut present = PresentBitmap::new(id.view().page_count(store.page_size));
-            let mut allocated = Vec::with_capacity(b.page_count());
-            for (page, bytes) in b.pages_after(None) {
-                present.set(PageIndex(page));
-                allocated.push((Some(PageIndex(page)), bytes));
-            }
-            StoredBlock {
-                meta: StoredMeta {
-                    id: id.clone(),
-                    disk_id: b.disk_id(),
-                    len: b.len(),
-                    form: BlockForm::Paged {
-                        page_size: store.page_size,
-                        present,
-                    },
-                },
-                allocated,
-            }
-        })))
+                    allocated,
+                }
+            },
+        )))
     }
 }
 

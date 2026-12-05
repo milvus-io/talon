@@ -12,8 +12,8 @@
 //! directory read lock. Writers retain an Arc and release the directory before
 //! locking the entry. Removal/replacement retires the old entry under its write
 //! lock, so writers racing with retirement retry their lookup.
-use crate::block_key::{BlockIdentity, BlockKey};
-use crate::storage_address::{DiskId, StoreKind};
+use crate::filesystem::storage_address::{DiskId, StoreKind};
+use crate::residency::block_key::{BlockIdentity, BlockKey};
 
 mod catalog;
 mod compact_policy;
@@ -400,7 +400,7 @@ impl CheckpointLock {
     ) -> Result<T, CheckpointContended> {
         match self {
             Self::Wait => Ok(wait().unwrap()),
-            Self::Try => crate::lock::uncontended(try_lock()).ok_or(CheckpointContended),
+            Self::Try => crate::residency::lock::uncontended(try_lock()).ok_or(CheckpointContended),
         }
     }
 }
@@ -669,7 +669,7 @@ impl BlockIndex {
     where
         A: IntoIterator<Item = (Option<PageIndex>, u64)>,
     {
-        let built = crate::recovery::map(input, threads, |item| {
+        let built = crate::filesystem::recovery::map(input, threads, |item| {
             let (meta, allocated) = decode(item)?;
             let id = meta.id.clone();
             let entry = IndexedBlock::allocated(meta, allocated);
@@ -1020,8 +1020,8 @@ impl BlockIndex {
         for entry in entries.values().filter_map(|entry| entry.resident.as_ref()) {
             let guard = entry.block.read().unwrap();
             let entry = guard.as_ref().expect("live directory entry");
-            let clock =
-                track_clock.then(|| Arc::new(AtomicU64::new(crate::clock::access_millis())));
+            let clock = track_clock
+                .then(|| Arc::new(AtomicU64::new(crate::residency::clock::access_millis())));
             let mut add = |page: Option<PageIndex>, bytes, access| {
                 units.push(RecoveredUnit {
                     independent: false,

@@ -62,7 +62,7 @@ impl WorkerRuntime {
         let diagnostic = failures
             .values()
             .next()
-            .and_then(crate::data_error::failure_diagnostic);
+            .and_then(crate::disk::data_error::failure_diagnostic);
         let failures = failures
             .into_iter()
             .map(|(index, error)| {
@@ -1206,7 +1206,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn single_page_load_does_not_walk_the_catalog_block() {
-        use crate::catalog::{take_page_rows_visited, Operation, StoreKind};
+        use crate::disk::catalog::{take_page_rows_visited, Operation, StoreKind};
         use crate::index::Directory;
         use std::sync::RwLock;
 

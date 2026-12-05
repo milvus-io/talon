@@ -1,16 +1,18 @@
 //! Page residency and idle age. Disk operations never run under these locks.
-use crate::block_key::BlockKey;
+use crate::filesystem::page_access_shard::{
+    Address, CheckpointTooLarge, PAGE_BYTES, RECORD_HEADER,
+};
+use crate::filesystem::storage_address::DiskId;
 #[cfg(test)]
 use crate::index::pages::PageTable;
 use crate::index::pages::{
     disk_shard_key, BlockPageClaim, PageReadGuard, PageRows, PageSelection, PageSet, SHARDS,
 };
 use crate::index::{CheckpointContended, CheckpointLock};
-use crate::page_access_shard::{Address, CheckpointTooLarge, PAGE_BYTES, RECORD_HEADER};
+use crate::residency::block_key::BlockKey;
 use crate::residency::page_state::{
     expired, PageRow, PageWord, CLOSED, DIRTY, PINNED, RETRY, RETRY_SHIFT,
 };
-use crate::storage_address::DiskId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::Ordering;
@@ -21,6 +23,8 @@ const DIRECTORY_SHARDS: usize = 256;
 
 mod checkpoint;
 mod mutation;
+pub(crate) mod page_cleanup;
+pub mod page_gc;
 #[cfg(test)]
 mod tests;
 

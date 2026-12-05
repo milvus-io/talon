@@ -37,7 +37,7 @@ impl WorkerBackground {
             async move {
                 for namespace in w.namespace_runtimes() {
                     namespace
-                        .gc_small_idle_at(crate::clock::access_millis())
+                        .gc_small_idle_at(crate::residency::clock::access_millis())
                         .await;
                     namespace.maintain_small_background().await;
                 }

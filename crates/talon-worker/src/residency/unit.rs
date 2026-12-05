@@ -1,4 +1,4 @@
-use crate::block_key::{BlockIdentity, BlockKey};
+use crate::residency::block_key::{BlockIdentity, BlockKey};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,

@@ -11,10 +11,10 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use crate::filesystem::storage_address::{DiskId, StoreKind};
 #[cfg(test)]
 pub(crate) use crate::index::take_page_rows_visited;
 pub(crate) use crate::index::Operation;
-pub(crate) use crate::storage_address::{DiskId, StoreKind};
 use crate::{index::StoredBlock, page_access_store::CacheRootLock};
 use codec::{Intent, Record};
 use model::{valid_store, LiveModel, State};
@@ -172,7 +172,7 @@ impl Catalog {
                         store: store.into(),
                         block: block.clone(),
                         operation,
-                        shard: Some(crate::storage_address::disk_shard(block) as u8),
+                        shard: Some(crate::filesystem::storage_address::disk_shard(block) as u8),
                         disk_id: None,
                     },
                 },

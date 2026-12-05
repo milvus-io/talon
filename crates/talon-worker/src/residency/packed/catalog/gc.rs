@@ -2,7 +2,7 @@
 use super::super::key::SmallIdentity;
 use super::super::recency::Recency;
 use super::{Address, Catalog, SmallAccess, SmallGcCandidate};
-use crate::lookup::{POLICY, VISIBLE};
+use crate::residency::lookup::{POLICY, VISIBLE};
 use crate::residency::unit::CacheUnit;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{

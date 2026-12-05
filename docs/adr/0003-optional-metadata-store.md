@@ -193,7 +193,7 @@ write-back gains, while adding a hard availability dependency to the write path
 that §6 explicitly refuses for reads.
 
 The 256 MiB default block size does not rescue this. Dirty records are
-per-object rather than per-block (`write_cache.rs` already tracks at object
+per-object rather than per-block ([`write_cache.rs`](../../crates/talon-worker/src/write_back/write_cache.rs) already tracks at object
 granularity), which is a constant factor; the proportionality to write rate is
 unchanged.
 

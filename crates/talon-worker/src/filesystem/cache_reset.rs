@@ -2,7 +2,7 @@
 use std::{fs::File, future::Future, io, sync::Arc};
 use talon_core::WorkerConfig;
 
-use crate::{
+use super::{
     identity::{WorkerIdentity, IDENTITY_FILE, RESET_MARKER},
     page_access_store::CacheRootLock,
 };
@@ -365,7 +365,7 @@ mod tests {
                 .args([
                     "--ignored",
                     "--exact",
-                    "cache_reset::tests::reset_crash_child",
+                    "filesystem::cache_reset::tests::reset_crash_child",
                 ])
                 .env("TALON_RESET_TEST_ROOT", root.path())
                 .env("TALON_CHECKPOINT_CRASH_STAGE", stage)

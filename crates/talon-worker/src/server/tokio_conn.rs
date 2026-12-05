@@ -30,7 +30,7 @@ use talon_transport::{codec, ControlMessage, DataErrorCode, FrameHeader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::data_error::{
+use crate::disk::data_error::{
     classify, control_operation, encode_data_failure, encode_legacy_failure, encode_runtime_error,
     failure_diagnostic, log_control_failure, log_request_failure, origin_diagnostic, range_error,
     runtime_failure_reason,
@@ -203,7 +203,7 @@ async fn handle_request(
 ) -> anyhow::Result<Option<TcpStream>> {
     let response_version = header.version;
     if !observability.is_ready() {
-        let reply = crate::data_error::encode_request_error(
+        let reply = crate::disk::data_error::encode_request_error(
             header,
             payload,
             talon_transport::DataPlaneError {
@@ -230,7 +230,7 @@ async fn handle_request(
             observability
                 .metrics()
                 .record_request_error(request_started.elapsed());
-            let error = crate::data_error::encode_request_error(header, payload, error)?;
+            let error = crate::disk::data_error::encode_request_error(header, payload, error)?;
             stream.write_all(&error).await?;
             stream.flush().await?;
             // Raw PUT bodies may follow; close instead of interpreting them as a frame.
@@ -842,7 +842,7 @@ async fn handle_control_frame(
                     Err(error) => {
                         diagnostic = origin_diagnostic(&error).map(str::to_owned);
                         talon_transport::ControlMessage::ControlFailure {
-                            code: crate::data_error::classify(&error),
+                            code: crate::disk::data_error::classify(&error),
                             message: error.to_string(),
                         }
                     }
@@ -859,7 +859,7 @@ async fn handle_control_frame(
                     Err(error) => {
                         diagnostic = origin_diagnostic(&error).map(str::to_owned);
                         talon_transport::ControlMessage::ControlFailure {
-                            code: crate::data_error::classify(&error),
+                            code: crate::disk::data_error::classify(&error),
                             message: error.to_string(),
                         }
                     }

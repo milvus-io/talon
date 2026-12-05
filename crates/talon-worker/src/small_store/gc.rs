@@ -1,5 +1,5 @@
 use super::*;
-use crate::block_key::ObjectRef;
+use crate::residency::block_key::ObjectRef;
 use crate::residency::packed::catalog::gc::OwnershipRetries;
 
 impl SmallObjectStore {
@@ -142,7 +142,7 @@ mod tests {
         store.init_ownership();
         create_compaction_work(&store, 3).await;
         let limit = store.ownership_limit(true).unwrap();
-        let now = crate::clock::access_millis() + 1000;
+        let now = crate::residency::clock::access_millis() + 1000;
 
         let mut ownership = PublishedCursor::default();
         let first = (0..8)
@@ -288,7 +288,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = compact_store(root.path());
         create_compaction_work(&store, 256).await;
-        let now = crate::clock::access_millis() + 1000;
+        let now = crate::residency::clock::access_millis() + 1000;
         let (_, selected) =
             store.stale_candidates(&mut SmallStaleCursor::default(), now, 1, 4096, 1, |_| true);
         let (candidate, revision) = &selected[0];
@@ -326,7 +326,7 @@ mod tests {
         create_compaction_work(&store, 3).await;
 
         let mut cursor = SmallStaleCursor::default();
-        let now = crate::clock::access_millis() + 1000;
+        let now = crate::residency::clock::access_millis() + 1000;
         let (done, selected) = store.stale_candidates(&mut cursor, now, 1, 8, 1, |_| true);
         assert!(!done);
         assert_eq!(selected[0].0.unit, CacheUnit::Whole(block(1)));
@@ -384,7 +384,7 @@ mod tests {
                 .all(|id| catalog.segment_slots(id) == 0));
         }
 
-        let now = crate::clock::access_millis() + 2;
+        let now = crate::residency::clock::access_millis() + 2;
         let mut cursor = SmallStaleCursor::default();
         for _ in 0..EMPTY_SEGMENTS {
             let (done, candidates) = store.stale_candidates(&mut cursor, now, 1, 1, 1, |_| true);

@@ -1,9 +1,9 @@
 //! Snapshot-friendly slabs for durable file residency.
-use crate::block_key::{BlockIdentity, BlockKey};
-use crate::lookup::Lookup;
+use crate::filesystem::storage_address::{DiskId, StoreKind};
+use crate::residency::block_key::{BlockIdentity, BlockKey};
+use crate::residency::lookup::Lookup;
 use crate::residency::page_state::{PageAge, PageRow, PageWord};
 use crate::residency::unit::UnitKind;
-use crate::storage_address::{DiskId, StoreKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};

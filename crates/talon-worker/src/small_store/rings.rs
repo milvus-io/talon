@@ -545,8 +545,9 @@ impl SmallObjectStore {
         let shared_access = units
             .iter()
             .filter(|unit| {
-                u64::from(crate::block_key::BlockIdentity::view(&unit.unit.block).block_size)
-                    <= talon_core::MAX_EXACT_READ_LEN
+                u64::from(
+                    crate::residency::block_key::BlockIdentity::view(&unit.unit.block).block_size,
+                ) <= talon_core::MAX_EXACT_READ_LEN
             })
             .map(|unit| (unit.unit.block.materialize(), unit.access.clone()))
             .collect();

@@ -341,7 +341,7 @@ impl CleanupCursor {
                         report.checked += 1;
                         let path = entry.path();
                         if entry.file_name().to_str().is_some_and(|name| {
-                            name.starts_with(crate::page_access_shard::TEMP_PREFIX)
+                            name.starts_with(crate::filesystem::page_access_shard::TEMP_PREFIX)
                         }) {
                             let shard = path
                                 .parent()

@@ -21,12 +21,12 @@
 //! the `(block, page)` context so the caller can trigger a page-level miss.
 //!
 
-use crate::catalog::{
+use crate::disk::catalog::{
     paged_paths::{disk_dir, page_file, remove_empty_disk_dir, staged_file},
     DiskId, StoreKind,
 };
-use crate::directory_sync::DirectorySync;
-use crate::fd_cache::{CachedFd, FdCache};
+use crate::filesystem::directory_sync::DirectorySync;
+use crate::filesystem::fd_cache::{CachedFd, FdCache};
 use bytes::Bytes;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -112,7 +112,7 @@ pub struct PagedBlockStore {
     /// to a 64 GiB hot set. Entries are shared across namespaces and scopes.
     fd_cache: Arc<FdCache>,
     root_lock: Option<Arc<crate::page_access_store::CacheRootLock>>,
-    catalog: Option<(Arc<crate::catalog::Catalog>, String)>,
+    catalog: Option<(Arc<crate::disk::catalog::Catalog>, String)>,
     directory_sync: Arc<DirectorySync>,
 }
 
@@ -139,7 +139,7 @@ impl PagedBlockStore {
             .begin(
                 store,
                 id,
-                crate::catalog::Operation::Put { page: page.0, len },
+                crate::disk::catalog::Operation::Put { page: page.0, len },
             )
             .await
             .map_err(catalog_error)?;
@@ -197,10 +197,10 @@ impl PagedBlockStore {
     async fn delete_catalog(
         &self,
         id: &BlockId,
-        operation: crate::catalog::Operation,
+        operation: crate::disk::catalog::Operation,
     ) -> Result<()> {
         let (catalog, store) = self.catalog.as_ref().unwrap();
-        let pages = if matches!(operation, crate::catalog::Operation::DeleteBlock) {
+        let pages = if matches!(operation, crate::disk::catalog::Operation::DeleteBlock) {
             let pages = catalog.pages(store, id).await.map_err(catalog_error)?;
             // The last page unlink already retired the block and its directory.
             if pages.is_empty() {
@@ -220,10 +220,10 @@ impl PagedBlockStore {
         self.fd_cache.invalidate_prefix(&dir);
         let result = spawn_blocking_io(move || {
             let (result, parent) = match operation {
-                crate::catalog::Operation::DeletePage { page } => {
+                crate::disk::catalog::Operation::DeletePage { page } => {
                     (std::fs::remove_file(page_file(&dir, page)), dir.clone())
                 }
-                crate::catalog::Operation::DeleteBlock => {
+                crate::disk::catalog::Operation::DeleteBlock => {
                     for page in pages {
                         match std::fs::remove_file(page_file(&dir, page)) {
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -247,7 +247,10 @@ impl PagedBlockStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 file => file?.sync_all()?,
             }
-            if matches!(operation, crate::catalog::Operation::DeletePage { .. }) {
+            if matches!(
+                operation,
+                crate::disk::catalog::Operation::DeletePage { .. }
+            ) {
                 let removed = remove_empty_disk_dir(&dir);
                 if !matches!(removed, Ok(false)) {
                     directories.forget_block(disk_id);
@@ -271,7 +274,7 @@ impl PagedBlockStore {
 
     pub(crate) fn with_catalog(
         mut self,
-        catalog: Arc<crate::catalog::Catalog>,
+        catalog: Arc<crate::disk::catalog::Catalog>,
         path: String,
     ) -> Self {
         self.catalog = Some((catalog, path));
@@ -792,7 +795,7 @@ impl PagedBlockStore {
             return talon_uring::spawn_cancellable(async move {
                 talon_uring::read_file(&path, Some((0, len)))
                     .await
-                    .map_err(|error| crate::data_error::cache_read_error(error, label))
+                    .map_err(|error| crate::disk::data_error::cache_read_error(error, label))
             })
             .await
             .map_err(|e| std::io::Error::other(format!("ring read task stopped: {e}")))?;
@@ -815,7 +818,10 @@ impl PagedBlockStore {
     pub async fn evict_page_async(&self, id: &BlockId, page: PageIndex) -> Result<()> {
         if self.catalog.is_some() {
             return self
-                .delete_catalog(id, crate::catalog::Operation::DeletePage { page: page.0 })
+                .delete_catalog(
+                    id,
+                    crate::disk::catalog::Operation::DeletePage { page: page.0 },
+                )
                 .await;
         }
         let path = self.page_path(id, page);
@@ -836,7 +842,7 @@ impl PagedBlockStore {
     pub async fn delete_block_async(&self, id: &BlockId) -> Result<()> {
         if self.catalog.is_some() {
             return self
-                .delete_catalog(id, crate::catalog::Operation::DeleteBlock)
+                .delete_catalog(id, crate::disk::catalog::Operation::DeleteBlock)
                 .await;
         }
         let dir = self.dir_for(id);
@@ -982,7 +988,10 @@ impl PagedBlockStore {
                 .open_native(page_file(&dir, page.0))
                 .await
                 .map_err(|error| {
-                    crate::data_error::cache_read_error(error, format!("{id} page {}", page.0))
+                    crate::disk::data_error::cache_read_error(
+                        error,
+                        format!("{id} page {}", page.0),
+                    )
                 })?;
             let from = offset.max(p * ps) - p * ps;
             let requested = end.min((p + 1) * ps) - p * ps - from;

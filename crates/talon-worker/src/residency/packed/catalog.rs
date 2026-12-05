@@ -13,8 +13,10 @@ use super::{
     records::Record,
     segments::{Event, Model, SegmentMeta},
 };
-use crate::lookup::{Lookup, POLICY, REFERENCED, VISIBLE};
-use crate::{clock::access_millis, lock::read_for_unlink, residency::unit::CacheUnit};
+use crate::residency::lookup::{Lookup, POLICY, REFERENCED, VISIBLE};
+use crate::{
+    residency::clock::access_millis, residency::lock::read_for_unlink, residency::unit::CacheUnit,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{
@@ -354,7 +356,7 @@ impl SmallAccess {
             return false;
         }
         let state = if nonblocking {
-            crate::lock::uncontended(self.state.try_lock())
+            crate::residency::lock::uncontended(self.state.try_lock())
         } else {
             Some(self.state.lock().unwrap())
         };
@@ -395,7 +397,7 @@ impl SmallAccess {
             self.position.load(Ordering::Relaxed)
         } else {
             let address = if nonblocking {
-                *crate::lock::uncontended(self.address.try_lock())?
+                *crate::residency::lock::uncontended(self.address.try_lock())?
             } else {
                 *self.address.lock().unwrap()
             };

@@ -1,7 +1,7 @@
 use super::checkpoint::CHECKPOINT_BATCH;
 use super::*;
-use crate::page_access_shard::MAX_BYTES;
-use crate::{clock::AccessClock, storage_address::disk_shard};
+use crate::filesystem::page_access_shard::MAX_BYTES;
+use crate::{filesystem::storage_address::disk_shard, residency::clock::AccessClock};
 use std::collections::BTreeSet;
 use std::sync::Barrier;
 use talon_core::{Backend, ObjectId, Version};
@@ -271,7 +271,7 @@ fn checkpoint_recovers_access_completed_after_slot_selection() {
 
 #[tokio::test]
 async fn full_checkpoint_replays_after_a_block_moves_into_a_later_slot() {
-    use crate::page_access_shard::{self, JournalState};
+    use crate::filesystem::page_access_shard::{self, JournalState};
 
     let index = Arc::new(crate::BlockIndex::new());
     let life = PageLifecycle::with_index(index.clone(), true);
@@ -386,7 +386,7 @@ fn full_checkpoint_round_visits_the_directory_once() {
 
 #[test]
 fn catalog_delta_sampling_allows_independent_reads_between_batches() {
-    use crate::catalog::{Operation, StoreKind};
+    use crate::disk::catalog::{Operation, StoreKind};
 
     const PAGES: u32 = 65_536;
     const PAGE_SIZE: u32 = 4096;
@@ -526,8 +526,8 @@ fn checkpoint_never_combines_pages_from_reused_slot_incarnations() {
 
 #[tokio::test]
 async fn checkpoint_never_combines_catalog_disk_ids_in_a_reused_slot() {
-    use crate::catalog::Catalog;
-    use crate::page_access_shard::{self, JournalState};
+    use crate::disk::catalog::Catalog;
+    use crate::filesystem::page_access_shard::{self, JournalState};
     use crate::page_access_store::CacheRootLock;
     use bytes::Bytes;
 
@@ -801,7 +801,7 @@ fn late_tombstone_does_not_erase_a_recreated_blocks_checkpoint() {
     sample(&life, &id, old_membership, true).commit();
     life.checkpoint_work().set_checkpoint_journal(
         shard,
-        crate::page_access_shard::JournalState {
+        crate::filesystem::page_access_shard::JournalState {
             generation: 1,
             full: false,
             ..Default::default()
@@ -845,7 +845,7 @@ fn failed_empty_snapshot_and_detach_leave_a_tombstone() {
     sample(&life, &id, membership, true).commit();
     life.checkpoint_work().set_checkpoint_journal(
         shard,
-        crate::page_access_shard::JournalState {
+        crate::filesystem::page_access_shard::JournalState {
             generation: 1,
             full: false,
             ..Default::default()
@@ -882,7 +882,7 @@ fn first_checkpoint_removal_and_bounded_tombstones_preserve_later_changes() {
     index.remove(&id);
     life.checkpoint_work().set_checkpoint_journal(
         shard,
-        crate::page_access_shard::JournalState {
+        crate::filesystem::page_access_shard::JournalState {
             generation: 1,
             full: false,
             ..Default::default()

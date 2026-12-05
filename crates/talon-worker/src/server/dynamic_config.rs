@@ -1,5 +1,5 @@
 //! ConfigMap-projected file loading, validation, and last-good runtime state.
-pub use crate::observability::ConfigReloadStatus;
+pub use super::observability::ConfigReloadStatus;
 use crate::{Worker, WorkerObservability, WorkerRuntime};
 use sha2::{Digest, Sha256};
 use std::{

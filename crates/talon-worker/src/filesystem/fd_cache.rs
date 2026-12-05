@@ -354,7 +354,7 @@ mod tests {
         use talon_core::{Backend, BlockId, ObjectId, ObjectStore, PageIndex, Version};
 
         let root = tempfile::tempdir().unwrap();
-        let service = crate::catalog::service(Arc::new(
+        let service = crate::disk::catalog::service(Arc::new(
             crate::page_access_store::CacheRootLock::acquire(root.path()).unwrap(),
         ))
         .unwrap();
@@ -370,10 +370,10 @@ mod tests {
         for n in 0..64 {
             let path = root.path().join(n.to_string());
             std::fs::create_dir_all(&path).unwrap();
-            let catalog = crate::catalog::Catalog::with_service(
+            let catalog = crate::disk::catalog::Catalog::with_service(
                 &service,
                 &path,
-                crate::catalog::transaction_budget(),
+                crate::disk::catalog::transaction_budget(),
                 None,
             )
             .unwrap();

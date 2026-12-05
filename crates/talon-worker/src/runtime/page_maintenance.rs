@@ -1,16 +1,16 @@
 //! Page mutations are owned worker tasks: cancellation never splits disk and index updates.
 use super::*;
-use crate::block_key::BlockKey;
-use crate::clock::before_deadline;
-use crate::index::pages::SHARDS;
-use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
-use crate::lock::uncontended;
-use crate::page_access_shard::{
+use crate::filesystem::page_access_shard::{
     self, Address, CheckpointTooLarge, JournalState, FRAME_HEADER, MAX_BYTES, RECORD_HEADER,
 };
+use crate::index::pages::SHARDS;
+use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
 use crate::page_lifecycle::{CheckpointInventory, GcCandidate, PageSnapshot, PagedMutation};
+use crate::residency::block_key::BlockKey;
+use crate::residency::clock::before_deadline;
+use crate::residency::lock::uncontended;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -158,7 +158,7 @@ impl WorkerRuntime {
         for (shard, slots) in slots.into_iter().enumerate() {
             let dir = paged.root().join(format!("{shard:02x}"));
             let mut recovered_shard =
-                crate::page_access_shard::load(&dir, shard, paged.page_size(), now);
+                crate::filesystem::page_access_shard::load(&dir, shard, paged.page_size(), now);
             if let Some(recovered) = &recovered_shard {
                 self.page_lifecycle
                     .checkpoint_work()
@@ -532,7 +532,7 @@ impl WorkerRuntime {
                     match small
                         .delete_idle(unit, ticket, move || {
                             (
-                                now.max(crate::clock::access_millis()),
+                                now.max(crate::residency::clock::access_millis()),
                                 settings.current_tti_ms(),
                             )
                         })
@@ -628,7 +628,7 @@ impl WorkerRuntime {
             };
             {
                 let Some(_gate) = before_deadline(ownership_deadline, state.lock()).await else { return false; };
-                if idle_at.is_some_and(|now| !candidate.is_idle(now.max(crate::clock::access_millis()), runtime.current_tti_ms())) { return false; }
+                if idle_at.is_some_and(|now| !candidate.is_idle(now.max(crate::residency::clock::access_millis()), runtime.current_tti_ms())) { return false; }
                 let id = &candidate.block;
                 let claim;
                 // Claim cleanup can wait for the operation stripe. Return the
@@ -1117,7 +1117,7 @@ fn ownership_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::Catalog;
+    use crate::disk::catalog::Catalog;
     use crate::page_access_store::CacheRootLock;
     use bytes::Bytes;
     use talon_core::{ObjectStat, WorkerConfig};
@@ -1148,10 +1148,14 @@ mod tests {
         let lock = Arc::new(CacheRootLock::acquire(root).unwrap());
         let scope = root.join("default/shared");
         std::fs::create_dir_all(&scope).unwrap();
-        let service = crate::catalog::service(lock.clone()).unwrap();
-        let catalog =
-            Catalog::with_service(&service, &scope, crate::catalog::transaction_budget(), None)
-                .unwrap();
+        let service = crate::disk::catalog::service(lock.clone()).unwrap();
+        let catalog = Catalog::with_service(
+            &service,
+            &scope,
+            crate::disk::catalog::transaction_budget(),
+            None,
+        )
+        .unwrap();
         let path = "paged";
         catalog
             .register(path, config.l2_page_size_bytes as u32)
@@ -1163,7 +1167,7 @@ mod tests {
         let worker = WorkerRuntime::new_with_l1(
             WholeBlockStore::open_with_catalog(
                 &scope,
-                Arc::new(crate::fd_cache::FdCache::new(
+                Arc::new(crate::filesystem::fd_cache::FdCache::new(
                     config.whole_fd_cache_capacity,
                 )),
                 catalog.clone(),
@@ -1197,7 +1201,7 @@ mod tests {
         if stale {
             let candidates = worker.lru.idle_candidates(
                 &mut (0, 0),
-                crate::clock::access_millis() + 1,
+                crate::residency::clock::access_millis() + 1,
                 0,
                 16,
                 16,
@@ -1440,10 +1444,11 @@ mod tests {
         assert!(worker.evict_page_candidate(candidate, 2).await.is_some());
         worker.checkpoint_access_times().await;
         let paged = worker.paged.as_ref().unwrap();
-        let shard = crate::storage_address::disk_shard(&id);
+        let shard = crate::filesystem::storage_address::disk_shard(&id);
         let dir = paged.root().join(format!("{shard:02x}"));
         let snapshot =
-            crate::page_access_shard::load(&dir, shard, paged.page_size(), now + 1).unwrap();
+            crate::filesystem::page_access_shard::load(&dir, shard, paged.page_size(), now + 1)
+                .unwrap();
         assert!(!snapshot
             .records
             .contains_key(&page_access_shard::Address::Catalog(disk)));

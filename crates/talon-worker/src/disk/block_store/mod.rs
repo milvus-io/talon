@@ -17,9 +17,9 @@
 #[cfg(test)]
 mod journal_tests;
 
-use crate::catalog::{DiskId, StoreKind};
-use crate::data_error::cache_read_error;
-use crate::fd_cache::FdCache;
+use crate::disk::catalog::{DiskId, StoreKind};
+use crate::disk::data_error::cache_read_error;
+use crate::filesystem::fd_cache::FdCache;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::hash_map::DefaultHasher;
@@ -87,9 +87,9 @@ pub struct WholeBlockStore {
     direct_alignment: Option<talon_uring::DirectIoAlignment>,
     root: PathBuf,
     fd_cache: Arc<FdCache>,
-    catalog: Arc<crate::catalog::Catalog>,
+    catalog: Arc<crate::disk::catalog::Catalog>,
     catalog_path: String,
-    directory_sync: Arc<crate::directory_sync::DirectorySync>,
+    directory_sync: Arc<crate::filesystem::directory_sync::DirectorySync>,
     standalone: bool,
     mutations: Arc<crate::page_gc::Mutations>,
     gates: Arc<[tokio::sync::RwLock<()>; 64]>,
@@ -136,7 +136,7 @@ impl WholeBlockStore {
                     .begin(
                         &store.catalog_path,
                         &id,
-                        crate::catalog::Operation::PutWhole { len },
+                        crate::disk::catalog::Operation::PutWhole { len },
                     )
                     .await
                     .map_err(catalog_error)?;
@@ -247,11 +247,11 @@ impl WholeBlockStore {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         let root = std::fs::canonicalize(root)?;
-        let service = crate::catalog::service(lock).map_err(catalog_error)?;
-        let catalog = crate::catalog::Catalog::open_deferred(
+        let service = crate::disk::catalog::service(lock).map_err(catalog_error)?;
+        let catalog = crate::disk::catalog::Catalog::open_deferred(
             &service,
             &root,
-            crate::catalog::transaction_budget(),
+            crate::disk::catalog::transaction_budget(),
             None,
         )
         .map_err(catalog_error)?;
@@ -270,7 +270,7 @@ impl WholeBlockStore {
     pub(crate) fn open_with_catalog(
         root: impl Into<PathBuf>,
         fd_cache: Arc<FdCache>,
-        catalog: Arc<crate::catalog::Catalog>,
+        catalog: Arc<crate::disk::catalog::Catalog>,
     ) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
@@ -350,7 +350,7 @@ impl WholeBlockStore {
             .begin(
                 &self.catalog_path,
                 id,
-                crate::catalog::Operation::DeleteBlock,
+                crate::disk::catalog::Operation::DeleteBlock,
             )
             .await
             .map_err(catalog_error)?;
@@ -758,10 +758,10 @@ mod tests {
         let root = tmp_root();
         let store = WholeBlockStore::open(&root).unwrap();
         let first = block(1);
-        let shard = crate::storage_address::disk_shard(&first);
+        let shard = crate::filesystem::storage_address::disk_shard(&first);
         let sibling = (4..)
             .map(block)
-            .find(|id| crate::storage_address::disk_shard(id) == shard)
+            .find(|id| crate::filesystem::storage_address::disk_shard(id) == shard)
             .unwrap();
         let committed = [
             (first, Bytes::from_static(b"one")),

@@ -1,13 +1,13 @@
 //! Page rows, read pins, and pending work attached to directory slots.
 use super::{BlockIndex, CheckpointContended, CheckpointLock, Geometry, PageUnit};
-use crate::block_key::BlockKey;
-use crate::page_access_shard::{Address, JournalState};
+use crate::filesystem::page_access_shard::{Address, JournalState};
+use crate::filesystem::storage_address::DiskId;
+use crate::residency::block_key::BlockKey;
 use crate::residency::compact::Pin;
 use crate::residency::page_state::{
     expired, PageAge, PageRow, PageWord, ACCESSED, CLOSED, ONE_READER, PINNED, RETRY, RETRY_SHIFT,
 };
 use crate::residency::page_table::PageMap;
-use crate::storage_address::DiskId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -996,7 +996,7 @@ impl PageWork {
 
     pub(crate) fn mark_structural(&self, id: &BlockKey, slot: usize) {
         if self.tracking() {
-            self.mark(id, slot, crate::clock::access_millis(), true);
+            self.mark(id, slot, crate::residency::clock::access_millis(), true);
         }
     }
 
@@ -1105,7 +1105,7 @@ impl BlockPageClaim {
     pub(super) fn acquire(&mut self, slot: usize, len: usize, nonblocking: bool) -> Option<()> {
         let operations = self.work.operations(slot);
         let mut active = if nonblocking {
-            crate::lock::uncontended(operations.try_lock())?
+            crate::residency::lock::uncontended(operations.try_lock())?
         } else {
             operations.lock().unwrap()
         };

@@ -4,8 +4,8 @@ use super::{
     codec::{invalid, put_text, Input, Intent},
     DiskId, StoreKind,
 };
-use crate::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
 use crate::index::Slab;
+use crate::residency::block_key::{BlockIdentity, BlockKey, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};
 use std::collections::{hash_map::Entry, HashMap};
 use std::io;
@@ -327,7 +327,7 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{codec, model::State, Operation};
+    use crate::disk::catalog::{codec, model::State, Operation};
     use talon_core::{Backend, BlockId, ObjectId, Version};
     use talon_journal::Machine;
 

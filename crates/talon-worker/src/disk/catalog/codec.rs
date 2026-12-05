@@ -1,6 +1,6 @@
 //! Catalog payloads. The journal supplies checksums, framing and ordering.
 use super::{DiskId, Operation};
-use crate::block_key::{BlockIdentity, BlockRef, ObjectRef};
+use crate::residency::block_key::{BlockIdentity, BlockRef, ObjectRef};
 use bytes::{BufMut, Bytes};
 use serde::{Deserialize, Serialize};
 use std::{io, str};

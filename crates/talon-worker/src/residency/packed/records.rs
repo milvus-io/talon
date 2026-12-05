@@ -1,6 +1,6 @@
 use super::key::{SmallIdentity, SmallKey};
 use super::{checksum_len, format, key_codec, keys::Keys};
-use crate::block_key::ObjectRef;
+use crate::residency::block_key::ObjectRef;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;

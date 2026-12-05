@@ -3,7 +3,7 @@ use super::super::{
     SmallObjectStore,
 };
 use super::*;
-use crate::clock::access_millis;
+use crate::residency::clock::access_millis;
 use std::path::Path;
 use std::time::Duration;
 use talon_core::{Backend, ObjectId, Version};

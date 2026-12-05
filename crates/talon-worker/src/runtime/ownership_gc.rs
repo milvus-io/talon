@@ -604,7 +604,7 @@ mod tests {
 
     async fn check_sparse_maintenance(historical: u64) {
         use crate::{
-            catalog::{Operation, StoreKind},
+            disk::catalog::{Operation, StoreKind},
             index::Directory,
             page_lifecycle::ScanCursor,
         };
@@ -915,8 +915,8 @@ mod tests {
             let put = |directory: &mut crate::index::Directory, id: &BlockId| {
                 directory.apply(
                     id,
-                    crate::catalog::StoreKind::Paged,
-                    &crate::catalog::Operation::Put { page: 0, len: 32 },
+                    crate::disk::catalog::StoreKind::Paged,
+                    &crate::disk::catalog::Operation::Put { page: 0, len: 32 },
                     None,
                     Some(16),
                 );
@@ -938,8 +938,8 @@ mod tests {
         worker.index.with_directory_writer(|directory| {
             directory.apply(
                 &refill,
-                crate::catalog::StoreKind::Paged,
-                &crate::catalog::Operation::Put { page: 1, len: 32 },
+                crate::disk::catalog::StoreKind::Paged,
+                &crate::disk::catalog::Operation::Put { page: 1, len: 32 },
                 None,
                 Some(16),
             );
