@@ -256,18 +256,7 @@ async fn compact_journal_preserves_live_and_recovered_identity() {
         let journal_key = stream
             .journal
             .handle
-            .query_blocking(|m| {
-                Ok(m.0
-                    .read()
-                    .unwrap()
-                    .journal_segments(0..=u64::MAX)
-                    .map(|(_, segment)| segment)
-                    .flat_map(|s| s.records.values())
-                    .next()
-                    .unwrap()
-                    .to_owned()
-                    .key)
-            })
+            .query_blocking(|catalog| Ok(catalog.first_journal_key()))
             .unwrap();
         let locator_key = stream
             .entries

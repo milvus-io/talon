@@ -1,5 +1,5 @@
 use super::*;
-use crate::small_store::catalog::Address;
+use crate::small_store::catalog::{Address, LiveCatalog};
 use std::io::{BufReader, Read};
 
 const ROWS_PER_BATCH: usize = 512;
@@ -13,26 +13,19 @@ const PERIODIC_DELTA_BATCHES: usize = 4;
 impl SmallObjectStore {
     #[cfg(test)]
     pub(crate) fn compact_access_age(&self, key: &talon_core::BlockId) -> u64 {
-        let catalog = self.journal.catalog().0.read().unwrap();
-        let slot = catalog
-            .find(&key.view(), super::super::lookup::VISIBLE)
-            .unwrap();
-        let (recency, time) = catalog.recency_at(slot).unwrap();
-        recency.time(time.load(Ordering::Relaxed))
+        self.catalog.packed_access_time(&key.view(), None)
     }
 
     pub(crate) fn init_recency(&self) {
-        let mut catalog = self.journal.catalog().0.write().unwrap();
-        catalog.init_recency();
+        self.catalog.init_recency();
     }
 
     pub(crate) fn has_recency(&self) -> bool {
-        self.journal.catalog().0.read().unwrap().has_recency()
+        self.catalog.has_recency()
     }
 
     pub(crate) fn recency_for_unlink(&self, nonblocking: bool) -> Option<bool> {
-        let catalog = crate::small_store::read_for_unlink(&self.journal.catalog().0, nonblocking)?;
-        Some(catalog.has_recency())
+        self.catalog.recency_for_unlink(nonblocking)
     }
 
     pub(crate) fn idle_recency_candidates(
@@ -43,52 +36,26 @@ impl SmallObjectStore {
         scan: usize,
         deletes: usize,
     ) -> Vec<(CacheUnit, Arc<crate::small_store::policy::SmallAccess>)> {
-        let catalog = self.journal.catalog().0.read().unwrap();
-        let Some(end) = cursor.end.or_else(|| catalog.recency_ceiling()) else {
-            return Vec::new();
-        };
-        // Freeze the active segment's extent as well as its ID. Otherwise a
-        // busy stream can keep the sweep from returning to older rows.
-        cursor.end = Some(end);
-        let mut candidates = Vec::new();
-        let done = catalog.visit_recency(&mut cursor.next, end, scan, |slot, id, row| {
-            let (recency, value) = catalog.recency_at(slot).unwrap();
-            if now.saturating_sub(recency.time(value.load(Ordering::Relaxed))) > age {
-                let records = &catalog.segment(id).unwrap().records;
-                let (offset, record) = records
-                    .metadata(row)
-                    .map(|record| (record.offset, record))
-                    .unwrap();
-                let ticket = catalog.compact_access(slot, (id, offset), record.stored_len());
-                let ticket = ticket.small().unwrap();
-                if ticket.policy_state().pins == 0 {
-                    let (_, record) = records.get(row).unwrap();
-                    candidates.push((record.key.view().cache_unit(), ticket.clone()));
-                }
-            }
-            candidates.len() < deletes
-        });
-        if done {
-            *cursor = IdleRecencyCursor::default();
-        }
-        candidates
+        self.catalog
+            .idle_recency_candidates(cursor, now, age, scan, deletes)
     }
 
     pub(super) fn restore_compact_access(&self) {
-        self.restore_compact_access_with_log(open_access);
+        self.journal.restore_compact_access(open_access);
     }
+}
 
-    pub(super) fn restore_compact_access_with_log<R: Read>(
+impl Persistence {
+    pub(in crate::small_store) fn restore_compact_access<R: Read>(
         &self,
+        catalog: &LiveCatalog,
         open_log: impl FnOnce(&std::path::Path) -> io::Result<Option<R>>,
     ) {
         let started = Instant::now();
-        let persistence = self.journal.access();
-        let root = &persistence.root;
-        let catalog = self.journal.catalog().0.read().unwrap();
-        let result = (|| -> io::Result<(DiskState, usize)> {
+        let root = &self.root;
+        let result = catalog.restore_recency(|restore| {
             let Some(mut snapshot) = open_access(&root.join(FILE))? else {
-                return Ok((DiskState::default(), 0));
+                return Ok(DiskState::default());
             };
             let mut state = DiskState {
                 generation: read_header(&mut snapshot, SNAPSHOT_MAGIC)?.ok_or_else(|| {
@@ -98,13 +65,7 @@ impl SmallObjectStore {
                 ..Default::default()
             };
 
-            let mut matched = 0;
-            let mut repaired = false;
-            let mut apply = |id, entries: &[u8]| {
-                let (count, repair) = catalog.restore_recency_rows(id, decode_entries(entries));
-                matched += count;
-                repaired |= repair;
-            };
+            let mut apply = |id, entries: &[u8]| restore(id, &mut decode_entries(entries));
             replay_access(&mut snapshot, false, &mut apply)?;
             if let Some(mut log) = open_log(&root.join(LOG))? {
                 match read_header(&mut log, DELTA_MAGIC)? {
@@ -126,129 +87,102 @@ impl SmallObjectStore {
                     }
                 }
             }
-            state.full |= repaired || matched < catalog.live.values().sum();
-            Ok((state, matched))
-        })();
+            Ok(state)
+        });
         match result {
-            Ok((state, matched)) => {
-                persistence.record_checkpoint(state);
+            Ok((mut state, matched, needs_repair)) => {
+                state.full |= needs_repair;
+                self.record_checkpoint(state);
                 tracing::info!(root = %self.root.display(), matched,
                     access_ms = started.elapsed().as_secs_f64() * 1000.0,
                     snapshot_bytes = state.snapshot_bytes, log_bytes = ?state.log_bytes,
                     "small compact access restored");
             }
             Err(error) => {
-                // Startup publishes no readers until the replay is complete.
-                catalog.reset_recency();
-                persistence.record_checkpoint(DiskState::default());
+                self.record_checkpoint(DiskState::default());
                 tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
             }
         }
         match allocated(root) {
-            Ok(size) => persistence.bytes.store(size, Ordering::Relaxed),
+            Ok(size) => self.bytes.store(size, Ordering::Relaxed),
             Err(error) => {
-                persistence.mark_allocation_dirty();
+                self.mark_allocation_dirty();
                 tracing::warn!(%error, root = %root.display(), "refreshing small access allocation failed")
             }
         }
     }
 
-    pub(super) async fn checkpoint_compact_access(
+    pub(in crate::small_store) async fn checkpoint_compact_snapshot(
         &self,
+        catalog: &LiveCatalog,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
+        #[cfg(test)] control: &journal::TestControl,
     ) -> io::Result<()> {
-        let persistence = self.journal.access();
-        let full = persistence.state().needs_full();
-        let _relocation = if full && flush.allows_full() {
-            Some(flush.wait(persistence.relocation.write()).await?)
-        } else {
-            None
-        };
-        // A stopped or failed flush may already have sampled dirty rows.
-        // Retry from all live ages, keeping the durable log end for relocation.
-        persistence.checkpoint_interrupted();
-        if full && !flush.allows_full() {
-            return Ok(());
-        }
-        let mut scan = AccessScan {
-            cursor: (0, 0),
-            ceiling: self
-                .journal
-                .catalog()
-                .0
-                .read()
-                .unwrap()
-                .recency_ceiling()
-                .unwrap_or_default(),
-            full,
-        };
-        let root = &persistence.root;
-        if full {
-            let mut state = persistence.state();
-            let generation = state.generation;
-            let log_path = root.join(LOG);
-            let _io = flush.grant(budget, 0).await?;
-            state.generation =
-                tokio::task::spawn_blocking(move || next_generation(&log_path, generation))
-                    .await
-                    .map_err(io::Error::other)??;
-            drop(_io);
-            persistence.mark_allocation_dirty();
-            let open_io = flush.grant(budget, HEADER as usize).await?;
-            let (offset, _io) =
-                publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
-                    disk_io::write(
-                        fd.clone(),
-                        header(SNAPSHOT_MAGIC, state.generation).into(),
-                        0,
-                    )
-                    .await?;
-                    drop(open_io);
-                    #[cfg(test)]
-                    self.pause_access_flush().await;
-                    let mut offset = HEADER;
-                    loop {
-                        let (bytes, done) = scan.next_batch(self.journal.catalog(), flush).await?;
-                        if !bytes.is_empty() {
-                            let _io = flush.grant(budget, bytes.len()).await?;
-                            let len = bytes.len() as u64;
-                            disk_io::write(fd.clone(), bytes.into(), offset).await?;
-                            offset += len;
-                        }
-                        if done {
-                            break;
-                        }
-                    }
-                    let mut footer = Vec::new();
-                    format::frame(&mut footer, &[])?;
-                    let _io = flush.grant(budget, footer.len()).await?;
-                    let len = footer.len() as u64;
-                    disk_io::write(fd.clone(), footer.into(), offset).await?;
-                    offset += len;
-                    disk_io::sync(fd).await?;
-                    drop(_io);
-                    // Once rename starts, finish both directory updates with this grant.
-                    let _io = flush.grant(budget, HEADER as usize).await?;
-                    Ok((offset, _io))
-                })
+        let mut scan = AccessScan::new(catalog, true);
+        let root = &self.root;
+        let mut state = self.state();
+        let generation = state.generation;
+        let log_path = root.join(LOG);
+        let _io = flush.grant(budget, 0).await?;
+        state.generation =
+            tokio::task::spawn_blocking(move || next_generation(&log_path, generation))
+                .await
+                .map_err(io::Error::other)??;
+        drop(_io);
+        self.mark_allocation_dirty();
+        let open_io = flush.grant(budget, HEADER as usize).await?;
+        let (offset, _io) =
+            publish_temporary(root.join(SNAPSHOT_TEMP), root.join(FILE), async move |fd| {
+                disk_io::write(
+                    fd.clone(),
+                    header(SNAPSHOT_MAGIC, state.generation).into(),
+                    0,
+                )
                 .await?;
-            state.snapshot_bytes = offset;
-            return persistence.reset_snapshot_log(state, DELTA_MAGIC).await;
-        }
-
-        #[cfg(test)]
-        self.pause_access_flush().await;
-        self.append_access_delta(scan, budget, flush).await
+                drop(open_io);
+                #[cfg(test)]
+                control.pause_access_flush().await;
+                let mut offset = HEADER;
+                loop {
+                    let (bytes, done) = scan.next_batch(catalog, flush).await?;
+                    if !bytes.is_empty() {
+                        let _io = flush.grant(budget, bytes.len()).await?;
+                        let len = bytes.len() as u64;
+                        disk_io::write(fd.clone(), bytes.into(), offset).await?;
+                        offset += len;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                let mut footer = Vec::new();
+                format::frame(&mut footer, &[])?;
+                let _io = flush.grant(budget, footer.len()).await?;
+                let len = footer.len() as u64;
+                disk_io::write(fd.clone(), footer.into(), offset).await?;
+                offset += len;
+                disk_io::sync(fd).await?;
+                drop(_io);
+                // Once rename starts, finish both directory updates with this grant.
+                let _io = flush.grant(budget, HEADER as usize).await?;
+                Ok((offset, _io))
+            })
+            .await?;
+        state.snapshot_bytes = offset;
+        self.reset_snapshot_log(state, DELTA_MAGIC).await
     }
 
-    async fn append_access_delta(
+    pub(in crate::small_store) async fn checkpoint_compact_delta(
         &self,
-        mut scan: AccessScan,
+        catalog: &LiveCatalog,
         budget: Option<&crate::background::BackgroundBudget>,
         flush: Flush<'_>,
+        #[cfg(test)] control: &journal::TestControl,
     ) -> io::Result<()> {
-        let persistence = self.journal.access();
+        let mut scan = AccessScan::new(catalog, false);
+        #[cfg(test)]
+        control.pause_access_flush().await;
         // Amortize periodic syncs while keeping shutdown admissions short.
         let batch_limit = match flush {
             Flush::Periodic(_) => PERIODIC_DELTA_BATCHES,
@@ -260,7 +194,7 @@ impl SmallObjectStore {
         while !done {
             let mut group_bytes = 0;
             while group.len() < batch_limit && !done {
-                let (bytes, finished) = scan.next_batch(self.journal.catalog(), flush).await?;
+                let (bytes, finished) = scan.next_batch(catalog, flush).await?;
                 done = finished;
                 if !bytes.is_empty() {
                     group_bytes += bytes.len();
@@ -270,7 +204,7 @@ impl SmallObjectStore {
             if group.is_empty() {
                 break;
             }
-            if persistence.state().log_bytes == Some(0) {
+            if self.state().log_bytes == Some(0) {
                 group_bytes += HEADER as usize;
             }
             remaining = remaining
@@ -280,28 +214,27 @@ impl SmallObjectStore {
             // A group admits I/O only after byte pacing, then uses the latest
             // synced append offset. Relocation can write between groups.
             let _io = flush.grant(budget, group_bytes).await?;
-            persistence
-                .append_checkpoint_group(flush, _io, async |file, mut offset| {
-                    for bytes in group.drain(..) {
-                        let len = bytes.len() as u64;
-                        disk_io::write(file.clone(), bytes, offset).await?;
-                        offset += len;
-                    }
-                    #[cfg(test)]
-                    if self.journal.control.fail_delta_group.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |left| left.checked_sub(1),
-                    ) == Ok(1)
-                    {
-                        return Err(io::Error::other("injected access delta group sync failure"));
-                    }
-                    Ok(offset)
-                })
-                .await?;
+            self.append_checkpoint_group(flush, _io, async |file, mut offset| {
+                for bytes in group.drain(..) {
+                    let len = bytes.len() as u64;
+                    disk_io::write(file.clone(), bytes, offset).await?;
+                    offset += len;
+                }
+                #[cfg(test)]
+                if control.fail_delta_group.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |left| left.checked_sub(1),
+                ) == Ok(1)
+                {
+                    return Err(io::Error::other("injected access delta group sync failure"));
+                }
+                Ok(offset)
+            })
+            .await?;
         }
         flush.check()?;
-        persistence.finish_delta_checkpoint();
+        self.finish_delta_checkpoint();
         Ok(())
     }
 }
@@ -313,24 +246,29 @@ struct AccessScan {
 }
 
 impl AccessScan {
+    fn new(catalog: &LiveCatalog, full: bool) -> Self {
+        Self {
+            cursor: (0, 0),
+            ceiling: catalog.recency_ceiling(),
+            full,
+        }
+    }
+
     async fn next_batch(
         &mut self,
-        model: &super::super::catalog::LiveModel,
+        model: &LiveCatalog,
         flush: Flush<'_>,
     ) -> io::Result<(Vec<u8>, bool)> {
         let mut batch = AgeBatch::default();
         loop {
             flush.check()?;
-            let done = {
-                let catalog = model.0.read().unwrap();
-                catalog.sample_recency(
-                    &mut self.cursor,
-                    self.ceiling,
-                    ROWS_PER_BATCH,
-                    self.full,
-                    |id, offset, time| batch.push(id, offset as u32, time),
-                )
-            };
+            let done = model.sample_recency(
+                &mut self.cursor,
+                self.ceiling,
+                ROWS_PER_BATCH,
+                self.full,
+                |id, offset, time| batch.push(id, offset as u32, time),
+            );
             // Keep each on-disk frame bounded independently of the write size.
             batch.flush();
             if done || batch.bytes.len() >= WRITE_BYTES {
@@ -577,9 +515,10 @@ impl Persistence {
     /// durable file or WAL record prevents allocator reuse after a crash.
     pub(in crate::small_store) async fn persist_relocation(
         &self,
-        journal: &journal::Journal,
+        catalog: &LiveCatalog,
         old: u64,
         copy: &StagedSegment,
+        #[cfg(test)] control: &journal::TestControl,
     ) -> io::Result<bool> {
         let _writer = self.log_write.lock().await;
         if !self.has_base() {
@@ -595,12 +534,9 @@ impl Persistence {
                 translations.sort_unstable();
                 let mut batch = AgeBatch::default();
                 for rows in translations.chunks(ROWS_PER_BATCH) {
-                    {
-                        let catalog = journal.catalog().0.read().unwrap();
-                        catalog.visit_relocation_ages(old, rows, |offset, time| {
-                            batch.push(copy.id, offset as u32, time);
-                        });
-                    }
+                    catalog.visit_relocation_ages(old, rows, |offset, time| {
+                        batch.push(copy.id, offset as u32, time);
+                    });
                     batch.flush();
                     if batch.bytes.len() >= WRITE_BYTES {
                         let bytes = std::mem::take(&mut batch.bytes);
@@ -615,11 +551,7 @@ impl Persistence {
                     offset += len;
                 }
                 #[cfg(test)]
-                if journal
-                    .control
-                    .fail_access_sync
-                    .swap(false, Ordering::Relaxed)
-                {
+                if control.fail_access_sync.swap(false, Ordering::Relaxed) {
                     return Err(io::Error::other("injected access relocation sync failure"));
                 }
                 Ok(offset)

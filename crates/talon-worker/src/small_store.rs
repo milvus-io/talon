@@ -10,7 +10,7 @@ use crate::lookup;
 pub(crate) mod policy;
 mod recency;
 pub(crate) use access::DirtyAccess;
-pub(crate) mod directory;
+pub(crate) use catalog::directory;
 mod disk_io;
 mod flush;
 mod gc;
@@ -520,10 +520,7 @@ impl SegmentStore {
             pipeline_changed: tokio::sync::Notify::new(),
             appends_drained: tokio::sync::Notify::new(),
             append_slots: tokio::sync::Semaphore::new(32),
-            entries: Arc::new(RwLock::new(directory::Directory::new(
-                journal.catalog().clone(),
-                slot,
-            ))),
+            entries: Arc::new(RwLock::new(journal.directory(slot))),
             readers: journal.readers.clone(),
             tasks: Arc::new(crate::page_gc::Mutations::new(true)),
             cached_stats: Mutex::default(),
@@ -968,7 +965,7 @@ impl SegmentStore {
         pressure: bool,
         budget: Option<&crate::background::BackgroundBudget>,
     ) -> io::Result<bool> {
-        let relocation = access::Relocation::for_journal(&self.journal);
+        let relocation = self.journal.relocation();
         let (old, entries, cost) = {
             let mut state = self.state.lock().await;
             self.healthy(&state)?;
@@ -992,10 +989,9 @@ impl SegmentStore {
             }
             (old, entries, cost)
         };
-        let tracks_access = !entries.is_empty() && relocation == access::Relocation::Tracked;
-        let access = self.journal.access();
+        let tracks_access = !entries.is_empty() && relocation == journal::Relocation::Tracked;
         let access_bytes = if tracks_access {
-            access.relocation_bytes(entries.len())
+            self.journal.relocation_bytes(entries.len())
         } else {
             0
         };
@@ -1006,14 +1002,15 @@ impl SegmentStore {
         // Keep the generation stable through Replace, pacing again if the
         // first base was published while waiting for admission.
         let access_relocation = if tracks_access {
-            let generation = access
-                .hold_relocation_generation(access_bytes, entries.len(), budget)
+            let permit = self
+                .journal
+                .admit_relocation(access_bytes, entries.len(), budget)
                 .await;
-            if !access.relocation_appendable() {
+            if !permit.is_appendable() {
                 self.state.lock().await.compaction_deletes = None;
                 return Ok(false);
-            }
-            Some(generation)
+            };
+            Some(permit)
         } else {
             None
         };
@@ -1032,12 +1029,10 @@ impl SegmentStore {
         #[cfg(test)]
         tests::crash("compact_copy");
 
-        let age_source = staged
-            .as_ref()
-            .filter(|_| tracks_access)
-            .map(|_| recency::Relocating::new(self.journal.catalog(), old));
-        let access_persisted = if let Some(copy) = staged.as_ref().filter(|_| tracks_access) {
-            match access.persist_relocation(&self.journal, old, copy).await {
+        let access_relocation = access_relocation.map(|permit| permit.activate(old));
+        let access_persisted = if let (Some(relocation), Some(copy)) = (&access_relocation, &staged)
+        {
+            match relocation.persist(copy).await {
                 Ok(persisted) => persisted,
                 Err(error) => {
                     // If access persistence fails, retire just the staged copy.
@@ -1053,8 +1048,9 @@ impl SegmentStore {
                             true,
                         )
                         .await?;
+                    #[cfg(test)]
+                    Self::pause_compaction(&self.relocation_pause).await;
                     drop(io);
-                    drop(age_source);
                     drop(access_relocation);
                     self.unlink_compacted_segment(copy.id, budget).await?;
                     self.cached_stats.lock().unwrap().staging_allocated = 0;
@@ -1104,7 +1100,6 @@ impl SegmentStore {
             self.reconcile_copy(copy, deleted).await?;
         };
         drop(io);
-        drop(age_source);
         drop(access_relocation);
 
         // A reader which resolved the old address must retain its fd before
@@ -1512,7 +1507,7 @@ impl SegmentStore {
         &mut self,
         id: u64,
         meta: &journal::SegmentMeta,
-        catalog: &mut catalog::Catalog,
+        catalog: &mut catalog::Recovery<'_>,
         compact: bool,
     ) -> io::Result<()> {
         let file = OpenOptions::new()
@@ -1579,7 +1574,11 @@ impl SegmentStore {
     }
 }
 
-fn reclaim_candidate(state: &State, pressure: bool, relocation: access::Relocation) -> Option<u64> {
+fn reclaim_candidate(
+    state: &State,
+    pressure: bool,
+    relocation: journal::Relocation,
+) -> Option<u64> {
     state
         .segments
         .iter()

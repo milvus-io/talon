@@ -1,3 +1,8 @@
+#[path = "directory.rs"]
+pub(crate) mod directory;
+mod maintenance;
+#[cfg(test)]
+mod test_support;
 mod visibility;
 
 use super::journal::{Event, Model, SegmentMeta};
@@ -11,7 +16,7 @@ use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{Relaxed, Release},
 };
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, RwLock, RwLockWriteGuard, Weak};
 
 pub(super) type Address = (u64, u64);
 
@@ -66,9 +71,12 @@ pub(super) struct CatalogState {
 }
 
 #[derive(Clone)]
-pub(super) struct LiveModel(pub Arc<RwLock<Catalog>>, pub Arc<CatalogState>);
+pub(super) struct LiveCatalog {
+    catalog: Arc<RwLock<Catalog>>,
+    state: Arc<CatalogState>,
+}
 
-impl Default for LiveModel {
+impl Default for LiveCatalog {
     fn default() -> Self {
         let shared = Arc::new(CatalogState::default());
         let catalog = Arc::new_cyclic(|owner| {
@@ -78,36 +86,69 @@ impl Default for LiveModel {
                 ..Default::default()
             })
         });
-        Self(catalog, shared)
+        Self {
+            catalog,
+            state: shared,
+        }
     }
 }
 
-impl LiveModel {
+impl LiveCatalog {
     pub(super) fn for_replay() -> Self {
         let model = Self::default();
-        model.0.write().unwrap().model.next = 1;
+        model.catalog.write().unwrap().model.next = 1;
         model
     }
 
     pub(super) fn recovered_model(&self) -> Model {
-        self.0.read().unwrap().model.clone()
+        self.catalog.read().unwrap().model.clone()
+    }
+
+    pub(super) fn begin_recovery(&self) -> Recovery<'_> {
+        let mut catalog = self.catalog.write().unwrap();
+        catalog.reserve_recovery();
+        Recovery { catalog }
+    }
+
+    pub(super) fn enable_compact(&self, slots: impl IntoIterator<Item = usize>) {
+        self.catalog.write().unwrap().enable_compact(slots);
+    }
+
+    pub(super) fn mark_access_durable(&self, segment: u64, end: u64) {
+        self.catalog
+            .write()
+            .unwrap()
+            .mark_access_durable(segment, end);
+    }
+
+    pub(super) fn begin_relocation(&self, source: u64) -> RelocationActivity<'_> {
+        self.catalog.write().unwrap().register_relocation(source);
+        RelocationActivity {
+            catalog: self,
+            source,
+            #[cfg(test)]
+            after_drop: None,
+        }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.1.live_count.load(Relaxed)
+        self.state.live_count.load(Relaxed)
     }
 
     pub(super) fn lookup_append(&self, id: &dyn SmallIdentity) -> Option<(usize, Location)> {
         let hash = super::records::key_hash(id);
         let encoded = super::key_codec::encode(id);
-        let catalog = self.0.read().unwrap();
+        let catalog = self.catalog.read().unwrap();
         catalog.append_location(id, hash, &encoded)
     }
 
     pub fn lookup(&self, id: &dyn SmallIdentity) -> Option<Location> {
         let hash = super::records::key_hash(id);
         let encoded = super::key_codec::encode(id);
-        self.0.read().unwrap().lookup_location(id, hash, &encoded)
+        self.catalog
+            .read()
+            .unwrap()
+            .lookup_location(id, hash, &encoded)
     }
 
     pub fn lookup_read<T, E>(
@@ -117,8 +158,64 @@ impl LiveModel {
     ) -> Result<Option<(Location, T)>, E> {
         let hash = super::records::key_hash(id);
         let encoded = super::key_codec::encode(id);
-        let catalog = self.0.read().unwrap();
+        let catalog = self.catalog.read().unwrap();
         catalog.resolve_read(id, hash, &encoded, validate)
+    }
+}
+
+pub(super) struct Recovery<'a> {
+    catalog: RwLockWriteGuard<'a, Catalog>,
+}
+
+impl Recovery<'_> {
+    pub(super) fn restore_segment(
+        &mut self,
+        id: u64,
+        meta: &SegmentMeta,
+        file: Arc<SegmentFile>,
+        compact: bool,
+    ) -> io::Result<(u64, u64, usize)> {
+        self.catalog.restore_segment(id, meta, file, compact)
+    }
+
+    pub(super) fn activate(mut self, started: std::time::Instant, compact: bool) -> io::Result<()> {
+        self.catalog.activate()?;
+        tracing::info!(
+            catalog_ms = started.elapsed().as_secs_f64() * 1000.0,
+            slots = self.catalog.lookup_capacity(),
+            compact,
+            "small catalog activated"
+        );
+        Ok(())
+    }
+}
+
+// Dirty scans and visibility transfer use the same catalog lock as activity.
+pub(super) struct RelocationActivity<'a> {
+    catalog: &'a LiveCatalog,
+    source: u64,
+    #[cfg(test)]
+    after_drop: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
+}
+
+#[cfg(test)]
+impl<'a> RelocationActivity<'a> {
+    pub(super) fn observe_drop(&mut self, work: impl FnOnce() + Send + Sync + 'a) {
+        self.after_drop = Some(Box::new(work));
+    }
+}
+
+impl Drop for RelocationActivity<'_> {
+    fn drop(&mut self) {
+        self.catalog
+            .catalog
+            .write()
+            .unwrap()
+            .unregister_relocation(self.source);
+        #[cfg(test)]
+        if let Some(observe) = self.after_drop.take() {
+            observe();
+        }
     }
 }
 
@@ -130,6 +227,10 @@ struct ResolvedRecord {
 }
 
 impl Catalog {
+    fn has_unrestored_ages(&self, matched: usize) -> bool {
+        matched < self.live.values().sum()
+    }
+
     fn append_location(
         &self,
         id: &dyn SmallIdentity,
@@ -795,7 +896,7 @@ impl Catalog {
     }
 }
 
-impl talon_journal::Machine for LiveModel {
+impl talon_journal::Machine for LiveCatalog {
     type Record = Event;
     type SnapshotRecord = <Model as talon_journal::Machine>::SnapshotRecord;
     type Snapshot = <Model as talon_journal::Machine>::Snapshot;
@@ -809,7 +910,7 @@ impl talon_journal::Machine for LiveModel {
         Model::decode(bytes)
     }
     fn apply(&mut self, _lsn: u64, record: Event) -> io::Result<()> {
-        let mut catalog = self.0.write().unwrap();
+        let mut catalog = self.catalog.write().unwrap();
         catalog.apply(record)?;
         #[cfg(test)]
         {
@@ -818,16 +919,20 @@ impl talon_journal::Machine for LiveModel {
         Ok(())
     }
     fn snapshot(&self) -> io::Result<Self::Snapshot> {
-        self.0.read().unwrap().model.snapshot()
+        self.catalog.read().unwrap().model.snapshot()
     }
     fn decode_snapshot(bytes: &[u8]) -> io::Result<Self::SnapshotRecord> {
         Model::decode_snapshot(bytes)
     }
     fn restore(&mut self, record: Self::SnapshotRecord) -> io::Result<()> {
-        self.0.write().unwrap().model.restore(record)
+        self.catalog.write().unwrap().model.restore(record)
     }
     fn finish_snapshot_restore(&mut self) -> io::Result<()> {
-        self.0.write().unwrap().model.finish_snapshot_restore()
+        self.catalog
+            .write()
+            .unwrap()
+            .model
+            .finish_snapshot_restore()
     }
 }
 

@@ -1023,7 +1023,6 @@ fn open_compact_worker(root: &Path, config: &WorkerConfig) -> Arc<Worker> {
 #[tokio::test]
 async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail() {
     use std::io::Write;
-    use tokio::sync::Notify;
 
     let dir = tempfile::tempdir().unwrap();
     let config = WorkerConfig {
@@ -1083,11 +1082,10 @@ async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail
     let small = w.small.as_ref().unwrap();
     assert_eq!(small.compact_access_age(&log_key), log_age);
     let budget = w.background_budget.as_ref().unwrap();
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    *small.access_pause.lock().unwrap() = Some((entered.clone(), resume.clone()));
+    let pause = Arc::new(crate::small_store::tests::AppendPause::default());
+    small.pause_next_access_flush(pause.clone());
     let service = WorkerBackground::start(worker.clone(), &config);
-    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+    tokio::time::timeout(Duration::from_secs(3), pause.entered.notified())
         .await
         .unwrap();
     assert_eq!(std::fs::metadata(&tmp).unwrap().len(), 16);
@@ -1099,7 +1097,7 @@ async fn worker_shutdown_interrupts_throttled_compact_access_before_sealing_tail
         assert!(futures::poll!(reservation.as_mut()).is_pending());
     }
     let charged = budget.charged_bytes();
-    resume.notify_one();
+    pause.resume.notify_one();
     tokio::time::timeout(Duration::from_secs(3), async {
         while budget.charged_bytes() == charged {
             tokio::task::yield_now().await;

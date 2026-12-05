@@ -20,7 +20,7 @@ use talon_core::BlockId;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwnershipLimit {
     pub epoch: u64,
-    last_segment: u64,
+    pub(super) last_segment: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,7 +65,7 @@ impl OwnershipEpoch {
         self.0.fetch_or(DIRTY, AcqRel) & !DIRTY
     }
 
-    fn capture(&self, event: bool) -> Option<u64> {
+    pub(super) fn capture(&self, event: bool) -> Option<u64> {
         // Tagging an admission and marking it dirty are one operation. An
         // admission consumed here has already published its segment position.
         let previous = self
@@ -153,6 +153,11 @@ impl OwnershipRetries {
 }
 
 impl Ownership {
+    #[cfg(test)]
+    pub(super) fn retry_count(&self) -> usize {
+        self.retries.len()
+    }
+
     pub fn admit(&mut self, address: Address, epoch: u64, cutoff: Option<u64>) {
         let segment = self.segments.entry(address.0).or_default();
         if segment.epoch != epoch {
@@ -198,7 +203,7 @@ impl SmallGcCandidate {
 }
 
 impl Catalog {
-    fn init_ownership(&mut self) {
+    pub(super) fn init_ownership(&mut self) {
         self.ownership = Some(Ownership::default());
         // Recovered segments can need a supplement even without an event.
         let dirty = if self.shared.live_count.load(Relaxed) != 0 {
@@ -209,7 +214,10 @@ impl Catalog {
         self.shared.ownership.0.store(1 | dirty, Release);
     }
 
-    fn take_superseded_retries(&mut self, limit: OwnershipLimit) -> Option<OwnershipRetries> {
+    pub(super) fn take_superseded_retries(
+        &mut self,
+        limit: OwnershipLimit,
+    ) -> Option<OwnershipRetries> {
         let retries = &mut self.ownership.as_mut()?.retries;
         if self.shared.ownership.current() != limit.epoch || retries.epoch == limit.epoch {
             return None;
@@ -219,14 +227,14 @@ impl Catalog {
         Some(old)
     }
 
-    fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
+    pub(super) fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
         let retries = &self.ownership.as_ref().unwrap().retries;
         self.shared.ownership.current() == limit.epoch
             && retries.epoch == limit.epoch
             && !retries.is_empty()
     }
 
-    fn ownership_retry_candidates(
+    pub(super) fn ownership_retry_candidates(
         &self,
         cursor: &mut u64,
         limit: OwnershipLimit,
@@ -248,7 +256,7 @@ impl Catalog {
         (retries.next().is_none(), candidates)
     }
 
-    fn ownership_candidates(
+    pub(super) fn ownership_candidates(
         &self,
         cursor: &mut PublishedCursor,
         first_epoch: u64,
@@ -345,7 +353,7 @@ impl Catalog {
         ticket.watch_gc(self, slot?)
     }
 
-    fn gc_candidate(&self, slot: usize, unit: CacheUnit) -> SmallGcCandidate {
+    pub(super) fn gc_candidate(&self, slot: usize, unit: CacheUnit) -> SmallGcCandidate {
         let (address, record) = self.metadata(self.lookup.handle(slot)).unwrap();
         let access = self.compact_access(slot, address, record.stored_len());
         SmallGcCandidate {
@@ -398,7 +406,7 @@ impl SmallAccess {
             .filter(|&slot| catalog.lookup.flags(slot) & VISIBLE != 0)
     }
 
-    fn observe_idle(&self, now: u64, age: u64) -> Option<u64> {
+    pub(super) fn observe_idle(&self, now: u64, age: u64) -> Option<u64> {
         let catalog = self.catalog.upgrade()?;
         let catalog = catalog.write().unwrap();
         let slot = self.visible_gc_slot(&catalog)?;
@@ -430,92 +438,51 @@ impl SmallAccess {
 impl SmallObjectStore {
     #[cfg(test)]
     pub(crate) fn under_catalog_writer<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| {
-            let (send, receive) = std::sync::mpsc::channel();
-            let result = {
-                let _catalog = self.journal.catalog().0.write().unwrap();
-                scope.spawn(move || send.send(work()).ok());
-                receive.recv_timeout(std::time::Duration::from_secs(2))
-            };
-            result.expect("operation waited for catalog writer")
-        })
+        self.catalog.under_catalog_writer(work)
     }
 
     #[cfg(test)]
     pub(crate) fn packed_access_time(&self, key: &dyn SmallIdentity, set: Option<u64>) -> u64 {
-        let catalog = self.journal.catalog().0.write().unwrap();
-        let slot = catalog.find(key, VISIBLE).unwrap();
-        let (recency, value) = catalog.recency_at(slot).unwrap();
-        if let Some(timestamp) = set {
-            value.store(timestamp, Relaxed);
-        }
-        recency.time(value.load(Relaxed))
+        self.catalog.packed_access_time(key, set)
     }
 
     #[cfg(test)]
     pub(crate) fn ownership_retry_count(&self) -> usize {
-        let catalog = self.journal.catalog().0.read().unwrap();
-        catalog.ownership.as_ref().unwrap().retries.len()
+        self.catalog.ownership_retry_count()
     }
 
     #[cfg(test)]
     pub(crate) fn catalog_revision(&self) -> u64 {
-        self.journal
-            .catalog()
-            .0
-            .read()
-            .unwrap()
-            .revision
-            .load(Relaxed)
+        self.catalog.catalog_revision()
     }
 
     #[cfg(test)]
     pub(crate) fn live_ticket_count(&self) -> usize {
-        self.journal.catalog().0.read().unwrap().tickets.len()
+        self.catalog.live_ticket_count()
     }
 
     #[cfg(test)]
     pub(crate) fn assert_no_resident_policy_allocations(&self) {
-        let catalog = self.journal.catalog().0.read().unwrap();
-        assert_eq!(catalog.policy.capacity(), 0);
-        assert_eq!(catalog.access.capacity(), 0);
-        assert_eq!(catalog.tickets.capacity(), 0);
+        self.catalog.assert_no_resident_policy_allocations()
     }
 
     pub(crate) fn init_ownership(&self) {
-        self.journal.catalog().0.write().unwrap().init_ownership();
+        self.catalog.init_ownership()
     }
 
     pub(crate) fn ownership_limit(&self, event: bool) -> Option<OwnershipLimit> {
-        let shared = &self.journal.catalog().1;
-        let epoch = shared.ownership.capture(event)?;
-        Some(OwnershipLimit {
-            epoch,
-            last_segment: shared.last_publication.load(Acquire),
-        })
+        self.catalog.ownership_limit(event)
     }
 
-    // The collector takes ownership of old maps after leaving the membership
-    // lock. Return them so their destruction also happens outside the catalog.
     pub(crate) fn take_superseded_retries(
         &self,
         limit: OwnershipLimit,
     ) -> Option<OwnershipRetries> {
-        self.journal
-            .catalog()
-            .0
-            .write()
-            .unwrap()
-            .take_superseded_retries(limit)
+        self.catalog.take_superseded_retries(limit)
     }
 
     pub(crate) fn has_ownership_retries(&self, limit: OwnershipLimit) -> bool {
-        self.journal
-            .catalog()
-            .0
-            .read()
-            .unwrap()
-            .has_ownership_retries(limit)
+        self.catalog.has_ownership_retries(limit)
     }
 
     pub(crate) fn ownership_retry_candidates(
@@ -524,11 +491,7 @@ impl SmallObjectStore {
         limit: OwnershipLimit,
         budget: usize,
     ) -> (bool, Vec<SmallGcCandidate>) {
-        self.journal
-            .catalog()
-            .0
-            .read()
-            .unwrap()
+        self.catalog
             .ownership_retry_candidates(cursor, limit, budget)
     }
 
@@ -540,11 +503,7 @@ impl SmallObjectStore {
         budget: usize,
         owns: impl Fn(&BlockId) -> bool,
     ) -> (bool, Vec<SmallGcCandidate>) {
-        self.journal
-            .catalog()
-            .0
-            .read()
-            .unwrap()
+        self.catalog
             .ownership_candidates(cursor, first_epoch, limit, budget, owns)
     }
 
@@ -557,37 +516,13 @@ impl SmallObjectStore {
         deletes: usize,
         due: impl Fn(ObjectRef<'_>) -> bool,
     ) -> (bool, Vec<(SmallGcCandidate, u64)>) {
-        let catalog = self.journal.catalog().0.read().unwrap();
-        if !catalog.has_recency() {
-            return (true, Vec::new());
-        }
-        let mut candidates = Vec::new();
-        let mut key = std::array::from_fn(|_| Vec::new());
-        let done = cursor.visit(&catalog, scan, |slot, id, row| {
-            let (recency, value) = catalog.recency_at(slot).unwrap();
-            if now.saturating_sub(recency.time(value.load(Relaxed))) > age {
-                let records = &catalog.segment(id).unwrap().records;
-                if due(records.object(row, &mut key)) {
-                    let (_, record) = records.get(row).unwrap();
-                    candidates.push(catalog.gc_candidate(slot, record.key.view().cache_unit()));
-                }
-            }
-            candidates.len() < deletes
-        });
-        drop(catalog);
-        let candidates = candidates
-            .into_iter()
-            .filter_map(|candidate| {
-                let revision = candidate.ticket.observe_idle(now, age)?;
-                Some((candidate, revision))
-            })
-            .collect();
-        (done, candidates)
+        self.catalog
+            .stale_candidates(cursor, now, age, scan, deletes, due)
     }
 }
 
 impl SmallStaleCursor {
-    fn visit(
+    pub(super) fn visit(
         &mut self,
         catalog: &Catalog,
         mut budget: usize,
@@ -933,10 +868,7 @@ mod tests {
                 assert!(store
                     .journal
                     .catalog()
-                    .0
-                    .read()
-                    .unwrap()
-                    .active_segment(source)
+                    .segment_recovery_state(source)
                     .is_none());
                 let (done, selected) = store.stale_candidates(&mut cursor, now, 1, 8, 8, |_| true);
                 assert!(done);
@@ -968,16 +900,13 @@ mod tests {
             store.delete(&block(n)).await.unwrap();
         }
         {
-            let catalog = store.journal.catalog().0.read().unwrap();
-            assert_eq!(
-                catalog.journal_segments(0..=u64::MAX).count(),
-                EMPTY_SEGMENTS + 1
-            );
-            assert!(catalog
-                .journal_segments(0..=u64::MAX)
-                .map(|(_, segment)| segment)
+            let catalog = store.journal.catalog();
+            let segments = catalog.journaled_segment_ids();
+            assert_eq!(segments.len(), EMPTY_SEGMENTS + 1);
+            assert!(segments
+                .into_iter()
                 .take(EMPTY_SEGMENTS)
-                .all(|segment| segment.records.slots() == 0));
+                .all(|id| catalog.segment_slots(id) == 0));
         }
 
         let now = crate::eviction::access_millis() + 2;

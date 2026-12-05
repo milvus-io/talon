@@ -1,33 +1,44 @@
-use super::catalog::LiveModel;
-use super::lookup::VISIBLE;
-use super::policy::SmallAccess;
-use super::Location;
+use super::super::policy::SmallAccess;
+use super::super::{lookup::VISIBLE, Location, StagedSegment};
+use super::{Address, Catalog, LiveCatalog};
 use crate::eviction::{AccessHandle, CacheUnit, PolicyEntry, PolicyState, SmallEvictionScan};
 use crate::small_store::key::{SmallIdentity, SmallKey};
 use std::sync::{Arc, RwLock};
 
-#[derive(Default)]
 pub(crate) struct Directory {
-    pub(super) catalog: LiveModel,
+    catalog: Arc<RwLock<Catalog>>,
     slot: usize,
-    staged: Option<(super::catalog::Address, u64)>,
+    staged: Option<(Address, u64)>,
     clock: usize,
     #[cfg(test)]
     before_relocation_publish: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
+impl LiveCatalog {
+    pub(in crate::small_store) fn directory(&self, slot: usize) -> Directory {
+        Directory {
+            catalog: self.catalog.clone(),
+            slot,
+            staged: None,
+            clock: 0,
+            #[cfg(test)]
+            before_relocation_publish: None,
+        }
+    }
+}
+
 impl Directory {
     #[cfg(test)]
     pub(crate) fn enable_compact(&mut self) {
-        self.catalog.0.write().unwrap().enable_compact([self.slot]);
+        self.catalog.write().unwrap().enable_compact([self.slot]);
     }
 
     pub(crate) fn compact_totals(&self) -> (u64, usize) {
-        self.catalog.0.read().unwrap().compact_totals(self.slot)
+        self.catalog.read().unwrap().compact_totals(self.slot)
     }
 
     pub(crate) fn compact_capacity(&self) -> usize {
-        self.catalog.0.read().unwrap().compact_capacity(self.slot)
+        self.catalog.read().unwrap().compact_capacity(self.slot)
     }
 
     pub(crate) fn compact_admit(
@@ -36,7 +47,7 @@ impl Directory {
         bytes: u64,
         clock: bool,
     ) -> Option<AccessHandle> {
-        let mut catalog = self.catalog.0.write().unwrap();
+        let mut catalog = self.catalog.write().unwrap();
         let slot = catalog
             .pending(self.staged.map(|staged| staged.0), id)
             .or_else(|| catalog.find_in_stream(self.slot, id, VISIBLE))?;
@@ -44,7 +55,7 @@ impl Directory {
     }
 
     pub(crate) fn has_recency(&self) -> bool {
-        self.catalog.0.read().unwrap().has_recency()
+        self.catalog.read().unwrap().has_recency()
     }
 
     /// Collects one scan slice, releasing both write locks before yielding victims.
@@ -64,51 +75,39 @@ impl Directory {
                 ..
             } = &mut *directory;
             catalog
-                .0
                 .write()
                 .unwrap()
                 .collect_compact_victims(*slot, clock, scan, victims);
         }
         victims.drain(..)
     }
-    pub(super) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
-        self.catalog.0.read().unwrap().segment_entries(segment)
+    pub(in crate::small_store) fn segment_entries(
+        &self,
+        segment: u64,
+    ) -> Vec<(SmallKey, Location)> {
+        self.catalog.read().unwrap().segment_entries(segment)
     }
 
-    pub(super) fn new(catalog: LiveModel, slot: usize) -> Self {
-        Self {
-            catalog,
-            slot,
-            staged: None,
-            clock: 0,
-            #[cfg(test)]
-            before_relocation_publish: None,
-        }
-    }
     pub fn len(&self) -> usize {
-        self.catalog.0.read().unwrap().stream_len(self.slot)
+        self.catalog.read().unwrap().stream_len(self.slot)
     }
 
     pub fn identity(&self, id: &dyn SmallIdentity) -> Option<SmallKey> {
-        self.catalog.0.read().unwrap().stream_identity(
+        self.catalog.read().unwrap().stream_identity(
             self.slot,
             self.staged.map(|staged| staged.0),
             id,
         )
     }
     pub fn get(&self, id: &dyn SmallIdentity) -> Option<Location> {
-        self.catalog
-            .0
-            .read()
-            .unwrap()
-            .stream_location(self.slot, id)
+        self.catalog.read().unwrap().stream_location(self.slot, id)
     }
-    pub(super) fn get_for_unlink(
+    pub(in crate::small_store) fn get_for_unlink(
         &self,
         id: &dyn SmallIdentity,
         nonblocking: bool,
     ) -> Option<Option<Location>> {
-        let catalog = super::read_for_unlink(&self.catalog.0, nonblocking)?;
+        let catalog = super::super::read_for_unlink(&self.catalog, nonblocking)?;
         Some(catalog.stream_location(self.slot, id))
     }
     pub fn get_key_value(&self, id: &dyn SmallIdentity) -> Option<(SmallKey, Location)> {
@@ -118,15 +117,14 @@ impl Directory {
         self.get(id).is_some()
     }
     pub fn iter(&self) -> std::vec::IntoIter<(SmallKey, Location)> {
-        self.catalog.0.read().unwrap().stream_entries(self.slot)
+        self.catalog.read().unwrap().stream_entries(self.slot)
     }
     #[cfg(test)]
     pub fn values(&self) -> impl Iterator<Item = Location> + '_ {
         self.iter().map(|(_, location)| location)
     }
     pub fn insert(&mut self, key: SmallKey, location: Location) -> Option<Location> {
-        let model = self.catalog.clone();
-        let mut catalog = model.0.write().unwrap();
+        let mut catalog = self.catalog.write().unwrap();
         let address = (location.segment, location.offset);
         let stored_len = location.stored_len();
         let old = catalog.stage_row(self.slot, &key, location, true);
@@ -139,22 +137,20 @@ impl Directory {
         old
     }
 
-    pub(super) fn replace_segment(
+    pub(in crate::small_store) fn replace_segment(
         &mut self,
         old: u64,
-        replacement: Option<&super::StagedSegment>,
+        replacement: Option<&StagedSegment>,
         access_persisted: bool,
     ) {
         self.catalog
-            .0
             .write()
             .unwrap()
             .replace_segment(old, replacement, access_persisted);
     }
 
     pub fn stage(&mut self, key: SmallKey, location: Location) -> Option<Location> {
-        let model = self.catalog.clone();
-        let mut catalog = model.0.write().unwrap();
+        let mut catalog = self.catalog.write().unwrap();
         let staged = ((location.segment, location.offset), location.stored_len());
         let old = catalog.stage_row(self.slot, &key, location, false);
         self.staged = Some(staged);
@@ -163,20 +159,19 @@ impl Directory {
 
     pub(crate) fn publish_compact(&mut self, location: &Location) -> bool {
         self.catalog
-            .0
             .write()
             .unwrap()
             .publish_compact(self.slot, location)
     }
 
     pub(crate) fn finish_publish(&mut self, id: &dyn SmallIdentity, access: AccessHandle) {
-        let mut catalog = self.catalog.0.write().unwrap();
+        let mut catalog = self.catalog.write().unwrap();
         let staged = self.staged.take().expect("staged small address");
         catalog.publish_staged(self.slot, id, staged, Some(access), true);
     }
 
     pub fn attach_access(&mut self, id: &dyn SmallIdentity, access: AccessHandle) {
-        self.catalog.0.write().unwrap().attach_access(
+        self.catalog.write().unwrap().attach_access(
             self.slot,
             self.staged.map(|staged| staged.0),
             id,
@@ -185,17 +180,17 @@ impl Directory {
     }
 
     pub fn remove(&mut self, id: &dyn SmallIdentity) -> Option<Location> {
-        self.catalog.0.write().unwrap().remove_row(self.slot, id)
+        self.catalog.write().unwrap().remove_row(self.slot, id)
     }
     pub fn policy_get(&self, id: &dyn SmallIdentity) -> Option<PolicyEntry> {
-        self.catalog.0.read().unwrap().policy_get(self.slot, id)
+        self.catalog.read().unwrap().policy_get(self.slot, id)
     }
     pub fn policy_insert(
         &mut self,
         id: &dyn SmallIdentity,
         policy: PolicyEntry,
     ) -> Option<AccessHandle> {
-        self.catalog.0.write().unwrap().policy_insert(
+        self.catalog.write().unwrap().policy_insert(
             self.slot,
             self.staged.map(|staged| staged.0),
             id,
@@ -208,13 +203,12 @@ impl Directory {
         update: impl FnOnce(&mut PolicyState) -> T,
     ) -> Option<T> {
         self.catalog
-            .0
             .write()
             .unwrap()
             .policy_update(self.slot, id, update)
     }
     pub fn policy_remove(&mut self, id: &dyn SmallIdentity) -> Option<PolicyEntry> {
-        self.catalog.0.write().unwrap().policy_remove(self.slot, id)
+        self.catalog.write().unwrap().policy_remove(self.slot, id)
     }
 }
 
@@ -222,14 +216,22 @@ impl Directory {
 mod tests {
     use super::*;
     use crate::eviction::SharedUnit;
+    use crate::small_store::journal;
     use crate::{BlockIndex, Lru};
     use std::collections::HashMap;
     use std::sync::mpsc;
     use std::time::Duration;
     use talon_core::{Backend, BlockId, ObjectId, Version};
 
+    fn live_catalog(directory: &Directory) -> LiveCatalog {
+        LiveCatalog {
+            catalog: directory.catalog.clone(),
+            state: directory.catalog.read().unwrap().shared.clone(),
+        }
+    }
+
     fn fixture(count: u64) -> (Directory, impl Fn(u64) -> BlockId) {
-        let mut directory = Directory::default();
+        let mut directory = LiveCatalog::default().directory(0);
         let key = |n: u64| {
             BlockId::new(
                 ObjectId::new(Backend::S3, "b", n.to_string()),
@@ -265,11 +267,12 @@ mod tests {
         use std::time::Duration;
 
         let (directory, key) = fixture(2);
-        let model = directory.catalog.clone();
-        let held = model.0.read().unwrap();
+        let model = live_catalog(&directory);
+        let held = model.catalog.read().unwrap();
+        let worker_model = model.clone();
         let (done, completed) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let location = directory.catalog.lookup(&key(0)).unwrap();
+            let location = worker_model.lookup(&key(0)).unwrap();
             location.touch();
             assert!(location
                 .access
@@ -286,10 +289,10 @@ mod tests {
                 .is_some());
             let other = directory.get(&key(1)).unwrap();
             other.touch();
-            assert!(directory.catalog.lookup(&key(2)).is_none());
+            assert!(worker_model.lookup(&key(2)).is_none());
             drop(location);
             drop(other);
-            assert_eq!(directory.catalog.0.read().unwrap().tickets.len(), 0);
+            assert_eq!(directory.catalog.read().unwrap().tickets.len(), 0);
             done.send(()).unwrap();
         });
         let result = completed.recv_timeout(Duration::from_secs(5));
@@ -304,8 +307,8 @@ mod tests {
         use std::time::Duration;
 
         let (directory, key) = fixture(1);
-        let model = directory.catalog.clone();
-        let held = model.0.read().unwrap();
+        let model = live_catalog(&directory);
+        let held = model.catalog.read().unwrap();
         let start = Arc::new(Barrier::new(17));
         let (send, receive) = mpsc::channel();
         let workers: Vec<_> = (0..16)
@@ -347,14 +350,14 @@ mod tests {
         tokens[15].touch();
         assert!(!first.is_current(revision));
         drop(tokens);
-        assert_eq!(model.0.read().unwrap().tickets.len(), 0);
+        assert_eq!(model.catalog.read().unwrap().tickets.len(), 0);
     }
 
     #[test]
     fn concurrent_token_churn_preserves_other_live_tokens() {
         let (directory, key) = fixture(1025);
         let held = directory.get(&key(0)).unwrap().access.unwrap();
-        let model = directory.catalog.clone();
+        let model = live_catalog(&directory);
         let keys: Vec<_> = (1..1025).map(key).collect();
         std::thread::scope(|scope| {
             for batch in keys.chunks(64) {
@@ -377,16 +380,16 @@ mod tests {
             }
         });
         assert!(held.small().unwrap().referenced());
-        assert_eq!(model.0.read().unwrap().tickets.len(), 1);
+        assert_eq!(model.catalog.read().unwrap().tickets.len(), 1);
         drop(held);
-        assert_eq!(model.0.read().unwrap().tickets.len(), 0);
+        assert_eq!(model.catalog.read().unwrap().tickets.len(), 0);
     }
 
     #[test]
     fn last_reader_releases_its_token_while_the_catalog_is_write_locked() {
         let (directory, key) = fixture(1);
         let access = directory.get(&key(0)).unwrap().access.unwrap();
-        let catalog = directory.catalog.0.write().unwrap();
+        let catalog = directory.catalog.write().unwrap();
         assert_eq!(catalog.tickets.len(), 1);
         drop(access);
         assert_eq!(catalog.tickets.len(), 0);
@@ -401,7 +404,7 @@ mod tests {
         for _ in 0..512 {
             directory.get(&key(0)).unwrap().access.unwrap().touch();
         }
-        let catalog = directory.catalog.0.read().unwrap();
+        let catalog = directory.catalog.read().unwrap();
         assert_eq!(catalog.tickets.len(), 0);
         assert_eq!(catalog.tickets.capacity(), 0);
         assert!(catalog.policy.is_empty());
@@ -448,7 +451,7 @@ mod tests {
         directory
             .policy_update(&id, |state| state.pins -= 1)
             .unwrap();
-        assert!(directory.catalog.0.read().unwrap().pins.is_empty());
+        assert!(directory.catalog.read().unwrap().pins.is_empty());
         directory.policy_remove(&id).unwrap();
         let new = directory.compact_admit(&id, 1, false).unwrap();
         access.touch();
@@ -486,10 +489,9 @@ mod tests {
         for n in 0..6 {
             directory
                 .catalog
-                .0
                 .write()
                 .unwrap()
-                .apply(super::super::journal::Event::Delete {
+                .apply(journal::Event::Delete {
                     segment: 1,
                     offset: n,
                 })
@@ -525,14 +527,13 @@ mod tests {
         let token = old.access.clone().unwrap();
         directory
             .catalog
-            .0
             .write()
             .unwrap()
-            .apply(super::super::journal::Event::Insert {
+            .apply(journal::Event::Insert {
                 slot: 0,
                 segment: 2,
                 offset: 0,
-                record: super::super::journal::Record {
+                record: journal::Record {
                     key: SmallKey::new(&id),
                     len: 1,
                     checksum: Some(0),
@@ -559,7 +560,7 @@ mod tests {
         let (mut directory, key) = fixture(1);
         let id = key(0);
         let old = directory.get(&id).unwrap();
-        let model = directory.catalog.clone();
+        let model = live_catalog(&directory);
         let (entered, paused) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
         let resumed = std::sync::Mutex::new(resumed);
@@ -602,15 +603,15 @@ mod tests {
         for policy_first in [false, true] {
             let (mut directory, key) = fixture(1);
             let id = key(0);
-            let model = directory.catalog.clone();
+            let model = live_catalog(&directory);
             directory
                 .policy_update(&id, |state| state.pins += 1)
                 .unwrap();
             model
-                .0
+                .catalog
                 .write()
                 .unwrap()
-                .apply(super::super::journal::Event::Delete {
+                .apply(journal::Event::Delete {
                     segment: 1,
                     offset: 0,
                 })
@@ -636,7 +637,7 @@ mod tests {
                 directory.policy_remove(&id).unwrap();
             }
             assert!(directory.identity(&id).is_none());
-            assert!(model.0.read().unwrap().pins.is_empty());
+            assert!(model.catalog.read().unwrap().pins.is_empty());
         }
     }
 
@@ -726,7 +727,7 @@ mod tests {
         );
         // A consumer can read both stores while it grows its candidate list.
         let _directory_read = directory.try_read().expect("directory write lock released");
-        let _catalog_read = catalog.0.try_read().expect("catalog write lock released");
+        let _catalog_read = catalog.try_read().expect("catalog write lock released");
         assert_eq!(victims.len(), 1);
         let (unit, revision, selection, charge) = victims.next().unwrap();
         assert_eq!(unit, CacheUnit::Whole(key(0)));
@@ -785,7 +786,7 @@ mod tests {
 
     #[test]
     fn traversal_is_a_stable_cut_across_concurrent_rehash() {
-        let mut directory = Directory::default();
+        let mut directory = LiveCatalog::default().directory(0);
         let file = Arc::new(super::super::SegmentFile {
             path: "unused".into(),
             fd: tokio::sync::Mutex::default(),
@@ -814,13 +815,13 @@ mod tests {
         for n in 0..8 {
             insert(&mut directory, n);
         }
-        let capacity = directory.catalog.0.read().unwrap().lookup.capacity();
+        let capacity = directory.catalog.read().unwrap().lookup.capacity();
         let mut snapshot = directory.iter();
         let mut old = vec![snapshot.next().unwrap().0];
         for n in 8..200 {
             insert(&mut directory, n);
         }
-        assert!(directory.catalog.0.read().unwrap().lookup.capacity() > capacity);
+        assert!(directory.catalog.read().unwrap().lookup.capacity() > capacity);
         old.extend(snapshot.map(|(key, _)| key));
         assert_eq!(old.len(), 8);
         for n in 0..8 {
@@ -840,7 +841,7 @@ mod tests {
             block: crate::block_key::BlockKey::new(&id),
             kind: crate::eviction::UnitKind::Whole,
         };
-        let directory = Arc::new(RwLock::new(Directory::default()));
+        let directory = Arc::new(RwLock::new(LiveCatalog::default().directory(0)));
         let index = Arc::new(BlockIndex::new());
         index.register_small_directory(&directory);
         let lru = Arc::new(Lru::from_recovered(index.clone(), Vec::new(), 0, false));

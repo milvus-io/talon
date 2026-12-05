@@ -4,12 +4,16 @@ mod model;
 mod snapshot;
 #[cfg(test)]
 mod tests;
-use super::catalog::LiveModel;
+use super::access::{DiskState, Flush, Persistence};
+use super::catalog::{LiveCatalog, Recovery, RelocationActivity};
+use super::StagedSegment;
+use super::{directory::Directory, CacheUnit};
 use super::{format, invalid};
+use crate::background::BackgroundBudget;
 use bytes::Bytes;
 pub(super) use model::{Event, Model, Record, SegmentMeta};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -18,6 +22,7 @@ use std::{
     },
 };
 use talon_journal::{Ack, Handle, JournalService, Options, StreamOptions};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -25,35 +30,260 @@ pub(super) struct TestControl {
     pub fail: std::sync::atomic::AtomicBool,
     pub fail_access_sync: std::sync::atomic::AtomicBool,
     pub fail_delta_group: std::sync::atomic::AtomicUsize,
+    pub check_relocation_drop: std::sync::atomic::AtomicBool,
+    pub access_pause: std::sync::Mutex<Option<Arc<super::tests::AppendPause>>>,
 }
+#[cfg(test)]
+impl TestControl {
+    pub(super) async fn pause_access_flush(&self) {
+        super::SegmentStore::pause_compaction(&self.access_pause).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relocation {
+    Untracked,
+    Tracked,
+    AwaitingRepair,
+}
+
+impl Relocation {
+    pub(super) fn allows(self, records: usize) -> bool {
+        records == 0 || self != Self::AwaitingRepair
+    }
+}
+
+pub(super) struct RelocationPermit<'a> {
+    journal: &'a Journal,
+    _generation: RwLockReadGuard<'a, ()>,
+}
+
+impl<'a> RelocationPermit<'a> {
+    pub(super) fn is_appendable(&self) -> bool {
+        self.journal.access.relocation_appendable()
+    }
+
+    /// Activate only after the destination data and directory are durable.
+    pub(super) fn activate(self, source: u64) -> ActiveRelocation<'a> {
+        let activity = self.journal.catalog.begin_relocation(source);
+        #[cfg(test)]
+        let activity = {
+            let mut activity = activity;
+            let journal = self.journal;
+            if journal
+                .control
+                .check_relocation_drop
+                .load(Ordering::Relaxed)
+            {
+                activity.observe_drop(move || {
+                    assert!(!journal.catalog.is_relocating(source));
+                    assert!(!journal.access_generation_idle());
+                    journal
+                        .control
+                        .check_relocation_drop
+                        .store(false, Ordering::Relaxed);
+                });
+            }
+            activity
+        };
+        ActiveRelocation {
+            _activity: activity,
+            permit: self,
+            source,
+        }
+    }
+}
+
+pub(super) struct ActiveRelocation<'a> {
+    // Clear catalog activity before releasing the generation to full snapshots.
+    _activity: RelocationActivity<'a>,
+    permit: RelocationPermit<'a>,
+    source: u64,
+}
+
+impl ActiveRelocation<'_> {
+    pub(super) async fn persist(&self, copy: &StagedSegment) -> io::Result<bool> {
+        let journal = self.permit.journal;
+        journal
+            .access
+            .persist_relocation(
+                &journal.catalog,
+                self.source,
+                copy,
+                #[cfg(test)]
+                &journal.control,
+            )
+            .await
+    }
+}
+
+struct FullCheckpoint<'a> {
+    journal: &'a Journal,
+    _generation: RwLockWriteGuard<'a, ()>,
+}
+
+impl FullCheckpoint<'_> {
+    async fn publish(self, budget: Option<&BackgroundBudget>, flush: Flush<'_>) -> io::Result<()> {
+        self.journal
+            .access
+            .checkpoint_compact_snapshot(
+                &self.journal.catalog,
+                budget,
+                flush,
+                #[cfg(test)]
+                &self.journal.control,
+            )
+            .await
+    }
+}
+
 pub(super) struct Journal {
     root: PathBuf,
-    handle: Handle<LiveModel>,
-    model: LiveModel,
+    handle: Handle<LiveCatalog>,
+    catalog: LiveCatalog,
     pub(super) readers: Arc<tokio::sync::RwLock<()>>,
-    access: super::access::Persistence,
+    access: Persistence,
+    access_generation: RwLock<()>,
     pub(super) next: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) control: Arc<TestControl>,
 }
 impl Journal {
-    /// Shares the replay model with foreground lookups and checkpoint batches.
-    /// Those callers choose their guard lifetimes so a batch never holds the
-    /// catalog across I/O and nonblocking unlink can try the same lock.
-    pub(super) fn catalog(&self) -> &LiveModel {
-        &self.model
+    #[cfg(test)]
+    pub(super) fn catalog(&self) -> &LiveCatalog {
+        &self.catalog
+    }
+
+    pub(super) fn share_catalog(&self) -> LiveCatalog {
+        self.catalog.clone()
+    }
+
+    pub(super) fn directory(&self, slot: usize) -> Directory {
+        self.catalog.directory(slot)
+    }
+
+    pub(super) fn begin_catalog_recovery(&self) -> Recovery<'_> {
+        self.catalog.begin_recovery()
+    }
+
+    pub(super) fn metadata_allocated_bytes(&self) -> u64 {
+        self.allocated() + self.access.allocated_bytes()
+    }
+
+    pub(super) fn relocation(&self) -> Relocation {
+        if !self.catalog.has_recency() {
+            Relocation::Untracked
+        } else if self.access.relocation_appendable() {
+            Relocation::Tracked
+        } else {
+            Relocation::AwaitingRepair
+        }
+    }
+
+    pub(super) fn relocation_bytes(&self, rows: usize) -> usize {
+        self.access.relocation_bytes(rows)
     }
 
     /// All streams and checkpoints share the same access-log generation.
     /// When compaction relocates a nonempty source with tracked access times,
     /// it holds the read guard through Replace so the new addresses and their
     /// persisted access times belong to the same generation.
-    pub(super) fn access(&self) -> &super::access::Persistence {
-        &self.access
+    pub(super) async fn admit_relocation(
+        &self,
+        estimated_bytes: usize,
+        rows: usize,
+        budget: Option<&BackgroundBudget>,
+    ) -> RelocationPermit<'_> {
+        let mut generation = self.access_generation.read().await;
+        if let Some(budget) = budget.filter(|_| estimated_bytes == 0 && self.access.has_base()) {
+            let bytes = self.access.relocation_bytes(rows);
+            drop(generation);
+            budget.bytes(bytes).await;
+            generation = self.access_generation.read().await;
+        }
+        RelocationPermit {
+            journal: self,
+            _generation: generation,
+        }
     }
 
-    pub(super) fn metadata_allocated_bytes(&self) -> u64 {
-        self.allocated() + self.access.allocated_bytes()
+    pub(super) async fn checkpoint_compact_access(
+        &self,
+        budget: Option<&BackgroundBudget>,
+        flush: Flush<'_>,
+    ) -> io::Result<()> {
+        let full = self.access.state().needs_full();
+        let checkpoint = if full && flush.allows_full() {
+            Some(FullCheckpoint {
+                journal: self,
+                _generation: flush.wait(self.access_generation.write()).await?,
+            })
+        } else {
+            None
+        };
+        // Retain the durable log end if a flush stops after sampling dirty rows.
+        self.access.checkpoint_interrupted();
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.publish(budget, flush).await
+        } else if full {
+            Ok(())
+        } else {
+            self.access
+                .checkpoint_compact_delta(
+                    &self.catalog,
+                    budget,
+                    flush,
+                    #[cfg(test)]
+                    &self.control,
+                )
+                .await
+        }
+    }
+
+    pub(super) async fn finish_access_checkpoint(
+        &self,
+        flush: Flush<'_>,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
+        self.access.refresh_after_checkpoint(flush, result).await
+    }
+
+    pub(super) fn restore_compact_access<R: io::Read>(
+        &self,
+        open_log: impl FnOnce(&Path) -> io::Result<Option<R>>,
+    ) {
+        self.access.restore_compact_access(&self.catalog, open_log);
+    }
+
+    pub(super) fn restore_keyed_access(
+        &self,
+        apply_ages: impl FnOnce(HashMap<CacheUnit, u64>) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        self.access.restore_keyed_access(apply_ages)
+    }
+
+    pub(super) fn prepare_keyed_checkpoint(
+        &self,
+        take_overflow: impl FnOnce() -> bool,
+    ) -> (DiskState, bool) {
+        let state = self.access.state();
+        let full = take_overflow() || state.needs_full();
+        // An interrupted flush may have consumed dirty state.
+        self.access.checkpoint_interrupted();
+        (state, full)
+    }
+
+    pub(super) async fn write_keyed_checkpoint(
+        &self,
+        state: DiskState,
+        full: bool,
+        bytes: Bytes,
+        budget: Option<&BackgroundBudget>,
+        flush: Flush<'_>,
+    ) -> io::Result<()> {
+        self.access
+            .write_keyed_checkpoint(state, full, bytes, budget, flush)
+            .await
     }
 
     pub fn open(
@@ -95,7 +325,7 @@ impl Journal {
         std::fs::File::open(root.join("data"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
         let replay_started = std::time::Instant::now();
-        let shared = LiveModel::for_replay();
+        let shared = LiveCatalog::for_replay();
         let handle = service.open_stream_with_maintenance(
             relative_metadata,
             shared.clone(),
@@ -112,14 +342,15 @@ impl Journal {
         tracing::info!(root = %root.display(), segments = model.segments.len(),
             replay_ms, clone_ms, "small journal model restored");
         let next = Arc::new(AtomicU64::new(model.next.max(1)));
-        let access = super::access::Persistence::new(root.clone())?;
+        let access = Persistence::new(root.clone())?;
         Ok((
             Arc::new(Self {
                 root,
                 handle,
-                model: shared,
+                catalog: shared,
                 readers: Arc::default(),
                 access,
+                access_generation: Default::default(),
                 next,
                 #[cfg(test)]
                 control: Default::default(),
@@ -263,13 +494,55 @@ impl Journal {
     }
 
     pub(super) fn mark_access_durable(&self, segment: u64, end: u64) {
-        self.model
-            .0
-            .write()
-            .unwrap()
-            .mark_access_durable(segment, end);
+        self.catalog.mark_access_durable(segment, end);
     }
 }
+#[cfg(test)]
+impl Journal {
+    pub(super) fn record_access_recovery(&self, state: DiskState) {
+        self.access.replace_test_state(state);
+    }
+
+    pub(super) fn access_generation_idle(&self) -> bool {
+        self.access_generation.try_write().is_ok()
+    }
+
+    pub(super) fn access_writer_idle(&self) -> bool {
+        self.access.log_writer_idle()
+    }
+
+    pub(super) fn access_state(&self) -> DiskState {
+        self.access.state()
+    }
+
+    pub(super) fn force_access_snapshot(&self) {
+        self.access.checkpoint_interrupted();
+    }
+
+    pub(super) fn has_access_base(&self) -> bool {
+        self.access.has_base()
+    }
+
+    pub(super) fn access_allocated_bytes(&self) -> u64 {
+        self.access.allocated_bytes()
+    }
+
+    pub(super) fn fail_next_access_allocation_sample(&self) {
+        self.access.fail_next_allocation_sample();
+    }
+
+    pub(super) fn access_allocation_sample_pending(&self) -> bool {
+        self.access.allocation_sample_pending()
+    }
+
+    pub(super) async fn with_access_log_writer_held(
+        &self,
+        work: impl std::future::Future<Output = ()>,
+    ) {
+        self.access.with_log_writer_held(work).await;
+    }
+}
+
 fn data_path(root: &Path, id: u64) -> PathBuf {
     root.join("data")
         .join(format!("{:02x}", id % 256))
