@@ -90,6 +90,39 @@ pub(crate) struct ScanCursor {
     scan_retries: usize,
 }
 impl ScanCursor {
+    fn begin_round(&mut self, ceiling: impl FnOnce() -> usize) -> usize {
+        *self.ceiling.get_or_insert_with(ceiling)
+    }
+
+    fn slots(&self, ceiling: usize) -> std::ops::Range<usize> {
+        self.slot..ceiling
+    }
+
+    fn start_page(&mut self, slot: usize) -> Option<u32> {
+        if slot != self.slot {
+            self.page = 0;
+        }
+        u32::try_from(self.page).ok()
+    }
+
+    fn inspected(&mut self, page: u32) {
+        self.page = u64::from(page) + 1;
+    }
+
+    fn advance(&mut self, slot: usize, more: bool) {
+        self.slot = slot;
+        if !more {
+            self.slot += 1;
+            self.page = 0;
+        }
+    }
+
+    fn finish_round(&mut self) {
+        self.slot = 0;
+        self.page = 0;
+        self.ceiling = None;
+    }
+
     pub fn record_batch(
         &mut self,
         seconds: f64,
@@ -151,7 +184,7 @@ impl PageLifecycle {
     }
 
     pub fn tracks_access(&self) -> bool {
-        self.index.page_work().tracking()
+        self.index.tracks_page_access()
     }
 
     pub fn directory_gate(&self, digest: u64) -> Arc<tokio::sync::RwLock<()>> {
@@ -197,36 +230,26 @@ impl PageLifecycle {
     ) -> (Vec<GcCandidate>, ScanReport) {
         let mut out = Vec::new();
         let mut report = ScanReport::default();
-        let ceiling = *cursor
-            .ceiling
-            .get_or_insert_with(|| self.index.policy_scan_ceiling());
+        let ceiling = cursor.begin_round(|| self.index.policy_scan_ceiling());
         let mut work = 0;
         while work < limit && out.len() + report.empty.len() < delete_limit {
-            let start_slot = cursor.slot;
+            let slots = cursor.slots(ceiling);
             let mut examined = 0;
             let budget = (limit - work).min(64);
-            let mut inspect_slot = |slot, id: &BlockKey, rows: PageSet<'_>| {
-                if slot != start_slot {
-                    cursor.page = 0;
-                }
-                let retry_from = tti
-                    .is_none()
-                    .then(|| u32::try_from(cursor.page).ok())
-                    .flatten();
-                let (cleanup, retries) =
-                    self.index
-                        .page_work()
-                        .scan_pending(slot, retry_from, budget + 1);
+            let inspect_slot = |slot, id: &BlockKey, rows: PageSet<'_>| {
+                let start = cursor.start_page(slot);
+                let retry_from = if tti.is_none() { start } else { None };
+                let (cleanup, retries) = self.index.pending_pages(slot, retry_from, budget + 1);
                 if cleanup {
                     report.empty.push(self.mutation(id.clone()));
                     return false;
                 }
-                let Ok(start) = u32::try_from(cursor.page) else {
+                let Some(start) = start else {
                     return false;
                 };
                 let inspect = |(page, row): (u32, PageRow<'_>)| {
                     examined += 1;
-                    cursor.page = u64::from(page) + 1;
+                    cursor.inspected(page);
                     report.checked += 1;
                     let flags = row.state.load(Ordering::Acquire);
                     let retry = retry(flags);
@@ -276,31 +299,17 @@ impl PageLifecycle {
                 }
             };
             let scanned = if tti.is_some() {
-                self.index.scan_page_slot(start_slot..ceiling, inspect_slot)
-            } else if start_slot < ceiling {
-                let slot = self.index.page_work().next_pending(start_slot..ceiling);
-                slot.map(|slot| {
-                    let more = self
-                        .index
-                        .with_page_slot(slot, |id, rows| inspect_slot(slot, id, rows));
-                    (slot, more)
-                })
+                self.index.scan_page_slot(slots, inspect_slot)
             } else {
-                None
+                self.index.scan_pending_page_slot(slots, inspect_slot)
             };
             let Some((slot, more)) = scanned else {
-                cursor.slot = 0;
-                cursor.page = 0;
-                cursor.ceiling = None;
+                cursor.finish_round();
                 report.completed = true;
                 break;
             };
-            cursor.slot = slot;
+            cursor.advance(slot, more == Some(true));
             work += examined.max(1);
-            if more != Some(true) {
-                cursor.slot += 1;
-                cursor.page = 0;
-            }
         }
         (out, report)
     }

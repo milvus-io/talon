@@ -43,13 +43,14 @@ fn repeated_whole_put_preserves_canonical_identity() {
             )
             .unwrap();
         let directory = state.live.directory.read().unwrap();
-        let handle = directory.rows.handle(&block(0)).unwrap();
-        let row = directory.rows.at(handle as usize - 1).unwrap();
-        assert_eq!(row.geometry.disk_id(), DiskId::new(2, 0).ok());
+        let id = block(0);
+        let (key, _) = directory.get_key_value(&id).unwrap();
+        let geometry = directory.store_geometry(StoreKind::Whole, &id).unwrap();
+        assert_eq!(geometry.disk_id(), DiskId::new(2, 0).ok());
         if let Some(old) = previous {
-            assert!(BlockKey::ptr_eq(&old, &row.id));
+            assert!(BlockKey::ptr_eq(&old, key));
         }
-        previous = Some(row.id.clone());
+        previous = Some(key.clone());
     }
 }
 
@@ -237,7 +238,7 @@ async fn wide_catalog_block_claim_allows_unrelated_reads_and_durable_publication
 
     let claim = state.claim_all_pages().unwrap();
     assert_eq!(claim.len(), PAGES as usize);
-    assert_eq!(index.page_work().operation_counts(slot), (1, 0));
+    assert_eq!(index.page_operation_counts(slot), (1, 0));
     assert!(state.acquire(PageIndex(0)).is_none());
     assert!(index
         .page_reads_and_touch(&wide, PageIndex(0), PageIndex(PAGES))
@@ -278,7 +279,7 @@ async fn wide_catalog_block_claim_allows_unrelated_reads_and_durable_publication
         drop(directory);
         aborted.unwrap();
     });
-    assert_eq!(index.page_work().operation_counts(slot), (0, 0));
+    assert_eq!(index.page_operation_counts(slot), (0, 0));
     assert!(state.acquire(PageIndex(PAGES - 1)).is_some());
     drop(gate);
     println!(
@@ -328,7 +329,7 @@ async fn catalog_block_claim_abort_preserves_pending_page_operations_and_reuse()
     assert!(paged.delete_block_async(&id).await.is_err());
     assert!(state.acquire(page).is_none());
     drop(new);
-    assert_eq!(index.page_work().operation_counts(slot), (0, 1));
+    assert_eq!(index.page_operation_counts(slot), (0, 1));
     drop(state.acquire(page).unwrap());
     assert!(state.claim(&pending, 0, None));
     state.abort(&pending, 1);
@@ -1201,14 +1202,7 @@ async fn shared_slots_keep_store_addresses_and_reused_generations_distinct() {
         (1, 0, whole_bytes)
     );
     assert_eq!((policy.total_bytes(), policy.len()), (whole_bytes, 1));
-    let recovered_handle = catalog
-        .live
-        .directory
-        .read()
-        .unwrap()
-        .rows
-        .handle(&id)
-        .unwrap();
+    let recovered_slot = catalog.live.directory.read().unwrap().slot(&id).unwrap();
     let whole = WholeBlockStore::open_with_catalog(
         root.path(),
         Arc::new(crate::fd_cache::FdCache::new(8)),
@@ -1220,8 +1214,8 @@ async fn shared_slots_keep_store_addresses_and_reused_generations_distinct() {
     assert!(index.shared_identity(&id).is_none());
     whole.put(&id, Bytes::from_static(b"ijkl")).await.unwrap();
     assert_eq!(
-        catalog.live.directory.read().unwrap().rows.handle(&id),
-        Some(recovered_handle)
+        catalog.live.directory.read().unwrap().slot(&id),
+        Some(recovered_slot)
     );
     let replacement = index.whole_and_touch(&id).flatten().unwrap();
     assert_ne!(replacement, whole_disk);

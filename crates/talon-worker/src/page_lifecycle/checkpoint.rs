@@ -9,22 +9,12 @@ pub(super) const CHECKPOINT_BATCH: usize = 64;
 impl CheckpointInventory {
     pub fn gather(life: &PageLifecycle, first_shard: usize, remaining: usize) -> Self {
         let mut groups = Box::new(std::array::from_fn(|_| Vec::new()));
-        let ceiling = life.index.policy_scan_ceiling();
-        let mut cursor = 0;
-        while cursor < ceiling {
-            let (next, _visited) =
-                life.index
-                    .visit_paged_slots(cursor, ceiling, CHECKPOINT_BATCH, |slot, id| {
-                        let shard = disk_shard_key(id);
-                        if (shard + SHARDS - first_shard) % SHARDS < remaining {
-                            groups[shard]
-                                .push(u32::try_from(slot).expect("directory slot fits in u32"));
-                        }
-                    });
-            cursor = next;
-            #[cfg(test)]
-            life.count_inventory_batch(_visited);
-        }
+        life.visit_checkpoint_slots(|slot, id| {
+            let shard = disk_shard_key(id);
+            if (shard + SHARDS - first_shard) % SHARDS < remaining {
+                groups[shard].push(u32::try_from(slot).expect("directory slot fits in u32"));
+            }
+        });
         Self(groups)
     }
 
@@ -109,20 +99,28 @@ impl Drop for PageSnapshot {
         };
         // A removed identity has its own tombstone. Retry a live identity's
         // entire block, using its current ages even if it was recreated.
-        retry.index.with_page_slot(retry.slot, |id, rows| {
-            if rows.address(id) == self.address {
-                retry
-                    .index
-                    .page_work()
-                    .mark(id, retry.slot, retry.oldest, true);
-            }
-        });
+        retry
+            .index
+            .retry_page_checkpoint(retry.slot, &self.address, retry.oldest);
     }
 }
 
 impl PageLifecycle {
-    pub(crate) fn checkpoint_work(&self) -> &crate::index::pages::PageWork {
-        self.index.page_work()
+    pub(crate) fn checkpoint_work(&self) -> crate::index::pages::PageCheckpoints<'_> {
+        self.index.page_checkpoints()
+    }
+
+    fn visit_checkpoint_slots(&self, mut visit: impl FnMut(usize, &BlockKey)) {
+        let ceiling = self.index.policy_scan_ceiling();
+        let mut cursor = 0;
+        while cursor < ceiling {
+            let (next, _visited) =
+                self.index
+                    .visit_paged_slots(cursor, ceiling, CHECKPOINT_BATCH, &mut visit);
+            cursor = next;
+            #[cfg(test)]
+            self.count_inventory_batch(_visited);
+        }
     }
 
     pub fn checkpoint_gate(&self, shard: usize) -> Arc<tokio::sync::Mutex<()>> {
@@ -156,7 +154,7 @@ impl PageLifecycle {
         lock: CheckpointLock,
     ) -> Result<(usize, u64, bool), CheckpointContended> {
         self.index.checkpoint_slot_ceiling(lock, |ceiling| {
-            let (membership, pending) = self.index.page_work().checkpoint_status(shard, lock)?;
+            let (membership, pending) = self.checkpoint_work().checkpoint_status(shard, lock)?;
             Ok((ceiling, membership, pending))
         })?
     }
@@ -243,8 +241,7 @@ impl PageLifecycle {
                     oldest,
                     replace,
                 }) = self
-                    .index
-                    .page_work()
+                    .checkpoint_work()
                     .begin_checkpoint_sample(shard, slot, full, membership, lock)?
                 else {
                     return Ok(None);
@@ -295,7 +292,7 @@ impl PageLifecycle {
                 // For catalog rows without a DiskId, a same-key reuse cannot
                 // be distinguished from other removals. Retry the whole cut.
                 if matches!(incarnation, PageIncarnation::Catalog(None)) {
-                    let (membership, _) = self.index.page_work().checkpoint_status(shard, lock)?;
+                    let (membership, _) = self.checkpoint_work().checkpoint_status(shard, lock)?;
                     anyhow::ensure!(membership == revision, "catalog access incarnation changed");
                 }
                 Ok::<_, anyhow::Error>(Some(batch.read(&rows, page, sample.replace, consume)))

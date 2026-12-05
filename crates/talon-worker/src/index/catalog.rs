@@ -123,8 +123,8 @@ impl BlockIndex {
     pub(crate) fn try_claim_catalog_ownership(
         &self,
         candidate: &crate::residency::unit::StaleBlockCandidate,
-        claim: impl FnOnce(usize, usize) -> Option<()>,
-    ) -> Option<u64> {
+    ) -> Option<(pages::BlockPageClaim, u64)> {
+        let mut claim = pages::BlockPageClaim::new(self.page_work.clone());
         let entries = crate::lock::uncontended(self.entries.try_write())?;
         let slot = entries.slot(&candidate.block)?;
         let (_, geometry, entry) = entries.resident_at(slot)?;
@@ -134,15 +134,14 @@ impl BlockIndex {
             return None;
         }
         if geometry.kind() == Some(StoreKind::Whole) {
-            return Some(geometry.len());
+            return Some((claim, geometry.len()));
         }
-        claim(slot, geometry.page_count())?;
+        claim.acquire(slot, geometry.page_count(), true)?;
         let page_size = entries.page_size(entry);
-        Some(
-            geometry
-                .pages_after(None)
-                .map(|(page, _)| talon_core::page_len(geometry.len(), page_size, PageIndex(page)))
-                .sum(),
-        )
+        let bytes = geometry
+            .pages_after(None)
+            .map(|(page, _)| talon_core::page_len(geometry.len(), page_size, PageIndex(page)))
+            .sum();
+        Some((claim, bytes))
     }
 }
