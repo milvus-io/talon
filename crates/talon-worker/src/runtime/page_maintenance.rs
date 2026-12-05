@@ -2,6 +2,7 @@
 use super::*;
 use crate::block_key::BlockKey;
 use crate::clock::before_deadline;
+use crate::index::pages::SHARDS;
 use crate::index::{CheckpointContended, CheckpointLock, PagedAccessRecovery};
 use crate::lock::uncontended;
 use crate::page_access_shard::{
@@ -9,9 +10,7 @@ use crate::page_access_shard::{
 };
 use crate::page_access_store::PageAccessStore;
 use crate::page_gc::{CheckpointReport, GcReport};
-use crate::page_lifecycle::{
-    CheckpointInventory, GcCandidate, PageSnapshot, PagedMutation, SHARDS,
-};
+use crate::page_lifecycle::{CheckpointInventory, GcCandidate, PageSnapshot, PagedMutation};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -162,6 +161,7 @@ impl WorkerRuntime {
                 crate::page_access_shard::load(&dir, shard, paged.page_size(), now);
             if let Some(recovered) = &recovered_shard {
                 self.page_lifecycle
+                    .checkpoint_work()
                     .set_checkpoint_journal(shard, recovered.journal);
             }
             let catalog = recovered_pages.as_ref().map(|pages| &pages[shard]);
@@ -169,7 +169,9 @@ impl WorkerRuntime {
                 || !slots.is_empty()
                 || catalog.is_some_and(|blocks| !blocks.is_empty())
             {
-                self.page_lifecycle.checkpoint_recovered(shard);
+                self.page_lifecycle
+                    .checkpoint_work()
+                    .checkpoint_recovered(shard);
             }
             if let Some(blocks) = catalog {
                 let resident: u64 = blocks.values().map(|block| block.pages).sum();
@@ -513,7 +515,7 @@ impl WorkerRuntime {
         &self,
         small: Arc<SmallObjectStore>,
         unit: CacheUnit,
-        ticket: Arc<crate::small_store::policy::SmallAccess>,
+        ticket: Arc<crate::residency::packed::catalog::SmallAccess>,
         now: u64,
     ) {
         let runtime = self.clone();
@@ -530,7 +532,7 @@ impl WorkerRuntime {
                     match small
                         .delete_idle(unit, ticket, move || {
                             (
-                                now.max(crate::eviction::access_millis()),
+                                now.max(crate::clock::access_millis()),
                                 settings.current_tti_ms(),
                             )
                         })
@@ -626,7 +628,7 @@ impl WorkerRuntime {
             };
             {
                 let Some(_gate) = before_deadline(ownership_deadline, state.lock()).await else { return false; };
-                if idle_at.is_some_and(|now| !candidate.is_idle(now.max(crate::eviction::access_millis()), runtime.current_tti_ms())) { return false; }
+                if idle_at.is_some_and(|now| !candidate.is_idle(now.max(crate::clock::access_millis()), runtime.current_tti_ms())) { return false; }
                 let id = &candidate.block;
                 let claim;
                 // Claim cleanup can wait for the operation stripe. Return the
@@ -905,7 +907,10 @@ impl WorkerRuntime {
             {
                 // Dropped samples have restored dirty work. Leave tombstones
                 // pending and retry without them in the next full snapshot.
-                worker.page_lifecycle.require_checkpoint_rebuild(shard);
+                worker
+                    .page_lifecycle
+                    .checkpoint_work()
+                    .require_checkpoint_rebuild(shard);
             }
             (round_inventory, prepared)
         })
@@ -955,16 +960,25 @@ impl WorkerRuntime {
             let (journal, bytes) = match flushed {
                 Ok(published) => published,
                 Err(error) => {
-                    worker.page_lifecycle.require_checkpoint_rebuild(shard);
+                    worker
+                        .page_lifecycle
+                        .checkpoint_work()
+                        .require_checkpoint_rebuild(shard);
                     return Err(error);
                 }
             };
             let count = snapshots.iter().filter(|sample| sample.resident).count();
-            worker.page_lifecycle.set_checkpoint_journal(shard, journal);
+            worker
+                .page_lifecycle
+                .checkpoint_work()
+                .set_checkpoint_journal(shard, journal);
             for sample in snapshots {
                 sample.commit();
             }
-            worker.page_lifecycle.checkpoint_finished(shard, membership);
+            worker
+                .page_lifecycle
+                .checkpoint_work()
+                .checkpoint_finished(shard, membership);
             Ok((count, bytes))
         })
         .await
@@ -981,7 +995,9 @@ impl WorkerRuntime {
     ) -> anyhow::Result<Option<PreparedCheckpoint>> {
         let life = &self.page_lifecycle;
         let (mut ceiling, mut membership, dirty) = life.checkpoint_start_with(shard, lock)?;
-        let (journal, removed) = life.checkpoint_journal(shard, membership, lock)?;
+        let (journal, removed) = life
+            .checkpoint_work()
+            .checkpoint_journal(shard, membership, lock)?;
         if matches!(lock, CheckpointLock::Try) && journal.compact() {
             return Ok(None);
         }
@@ -1027,7 +1043,10 @@ impl WorkerRuntime {
         // used for deltas. Inventory slots have already had their sample.
         let mut cursor = 0;
         while cursor < ceiling {
-            for slot in life.checkpoint_dirty_slots(shard, &mut cursor, ceiling, lock)? {
+            for slot in
+                life.checkpoint_work()
+                    .checkpoint_dirty_slots(shard, &mut cursor, ceiling, lock)?
+            {
                 if slots.binary_search(&(slot as u32)).is_err() {
                     sample_slot(slot)?;
                 }
@@ -1043,7 +1062,8 @@ impl WorkerRuntime {
                 for sample in snapshots {
                     sample.commit();
                 }
-                life.checkpoint_finished(shard, membership);
+                life.checkpoint_work()
+                    .checkpoint_finished(shard, membership);
             }
             return Ok(None);
         }
@@ -1072,11 +1092,11 @@ impl WorkerRuntime {
     }
 
     fn refresh_checkpoint_metrics(&self) {
-        let (remaining, since) = self.page_lifecycle.dirty_summary();
+        let (remaining, since) = self.page_lifecycle.checkpoint_work().dirty_summary();
         let oldest = since.map_or(0, |since| self.page_clock.now().saturating_sub(since));
         self.page_gc_metrics.dirty_blocks.set(remaining as f64);
         self.page_gc_metrics.dirty_age.set(oldest as f64 / 1000.0);
-        let (deletions, rebuilds) = self.page_lifecycle.checkpoint_backlog();
+        let (deletions, rebuilds) = self.page_lifecycle.checkpoint_work().checkpoint_backlog();
         self.page_gc_metrics.pending_deletions.set(deletions as f64);
         self.page_gc_metrics
             .pending_rebuild_shards
@@ -1177,7 +1197,7 @@ mod tests {
         if stale {
             let candidates = worker.lru.idle_candidates(
                 &mut (0, 0),
-                crate::eviction::access_millis() + 1,
+                crate::clock::access_millis() + 1,
                 0,
                 16,
                 16,
@@ -1427,7 +1447,10 @@ mod tests {
         assert!(!snapshot
             .records
             .contains_key(&page_access_shard::Address::Catalog(disk)));
-        assert_eq!(worker.page_lifecycle.dirty_summary(), (0, None));
+        assert_eq!(
+            worker.page_lifecycle.checkpoint_work().dirty_summary(),
+            (0, None)
+        );
     }
 
     #[tokio::test]

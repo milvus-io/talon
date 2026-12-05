@@ -1,5 +1,5 @@
 use super::*;
-use crate::eviction::access_millis;
+use crate::clock::access_millis;
 use std::path::Path;
 use talon_core::{Backend, ObjectId, Version};
 
@@ -1545,7 +1545,7 @@ async fn hits_during_flush_survive_caller_cancellation() {
     let _ = caller.await;
     // The first batch has sampled; a new hit must remain queued.
     access.touch();
-    assert_eq!(store.access_dirty.pending.lock().unwrap().keys.len(), 1);
+    assert_eq!(store.access_dirty.pending_len(), 1);
     pause.resume.notify_one();
     store.tasks.drain().await;
     flush(&store).await;
@@ -1690,10 +1690,10 @@ async fn dirty_budget_overflow_falls_back_without_losing_live_ages() {
     let store = open(dir.path());
     let access = put(&store, &id(0)).await;
     flush(&store).await;
-    store.access_dirty.pending.lock().unwrap().bytes = MAX_DIRTY_BYTES;
+    store.access_dirty.exhaust_byte_budget();
     access.touch();
-    assert!(store.access_dirty.overflow.load(Ordering::Acquire));
-    assert!(store.access_dirty.pending.lock().unwrap().keys.is_empty());
+    assert!(store.access_dirty.overflowed());
+    assert_eq!(store.access_dirty.pending_len(), 0);
     flush(&store).await;
     assert_eq!(store.journal.access_state().generation, 2);
     access.touch();

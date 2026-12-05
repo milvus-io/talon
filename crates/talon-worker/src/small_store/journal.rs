@@ -10,8 +10,12 @@ use super::StagedSegment;
 use super::{directory::Directory, CacheUnit};
 use super::{format, invalid};
 use crate::background::BackgroundBudget;
+pub(super) use crate::residency::packed::{
+    records::Record,
+    segments::{Event, Model, SegmentMeta},
+};
 use bytes::Bytes;
-pub(super) use model::{Event, Model, Record, SegmentMeta};
+use model::JournalMachine;
 use std::{
     collections::{BTreeMap, HashMap},
     io,
@@ -139,7 +143,7 @@ impl FullCheckpoint<'_> {
 
 pub(super) struct Journal {
     root: PathBuf,
-    handle: Handle<LiveCatalog>,
+    handle: Handle<JournalMachine>,
     catalog: LiveCatalog,
     pub(super) readers: Arc<tokio::sync::RwLock<()>>,
     access: Persistence,
@@ -325,10 +329,10 @@ impl Journal {
         std::fs::File::open(root.join("data"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
         let replay_started = std::time::Instant::now();
-        let shared = LiveCatalog::for_replay();
+        let shared = LiveCatalog::default();
         let handle = service.open_stream_with_maintenance(
             relative_metadata,
-            shared.clone(),
+            JournalMachine::new(shared.clone()),
             StreamOptions {
                 defer_checkpoints: true,
                 ..StreamOptions::default()
@@ -337,7 +341,7 @@ impl Journal {
         )?;
         let replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
         let clone_started = std::time::Instant::now();
-        let model = shared.recovered_model();
+        let model = shared.model_cut();
         let clone_ms = clone_started.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(root = %root.display(), segments = model.segments.len(),
             replay_ms, clone_ms, "small journal model restored");

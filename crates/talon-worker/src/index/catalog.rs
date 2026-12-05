@@ -1,6 +1,5 @@
 //! Runtime reads over the journal's file geometry.
 use super::*;
-use crate::catalog::{Geometry, StoreKind};
 
 pub(super) fn metadata(key: &BlockKey, geometry: &Geometry, page_size: u32) -> BlockMeta {
     let form = if geometry.kind() == Some(StoreKind::Whole) {
@@ -95,7 +94,7 @@ impl BlockIndex {
             let entries = self.entries.read().unwrap();
             let slot = entries.slot(id)?;
             let (_, geometry, _) = entries.resident_at(slot)?;
-            let touch = |state: &crate::page_state::PageWord, ()| {
+            let touch = |state: &crate::residency::page_state::PageWord, ()| {
                 state.touch(entries.clock(slot));
             };
             if start.0 + 1 == end.0 {
@@ -123,7 +122,7 @@ impl BlockIndex {
     /// leaves this candidate eligible for the next ownership attempt.
     pub(crate) fn try_claim_catalog_ownership(
         &self,
-        candidate: &crate::eviction::StaleBlockCandidate,
+        candidate: &crate::residency::unit::StaleBlockCandidate,
         claim: impl FnOnce(usize, usize) -> Option<()>,
     ) -> Option<u64> {
         let entries = crate::lock::uncontended(self.entries.try_write())?;

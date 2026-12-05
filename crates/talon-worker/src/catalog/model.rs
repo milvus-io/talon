@@ -1,13 +1,9 @@
 //! File-cache residency state and codec; the shared journal owns ordering and I/O.
-use super::{
-    codec,
-    rows::{BlockRows, Geometry},
-    snapshot, DiskId, StoreKind,
-};
+use super::{codec, snapshot, DiskId, Operation, StoreKind};
 use crate::block_key::{BlockIdentity, BlockKey};
 use crate::{
-    index::{Directory, StoredBlock, StoredMeta},
-    page_table::PageMap,
+    index::{BlockRows, Directory, Geometry, StoredBlock, StoredMeta},
+    residency::page_table::PageMap,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -27,14 +23,6 @@ pub(super) struct Block {
     pub disk_id: Option<DiskId>,
     pub len: u64,
     pub pages: PageMap<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum Operation {
-    Put { page: u32, len: u64 },
-    PutWhole { len: u64 },
-    DeletePage { page: u32 },
-    DeleteBlock,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,15 +72,6 @@ pub(super) struct PendingIntents {
     transactions: BTreeMap<u64, Arc<Intent>>,
     whole: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
     paged: HashMap<BlockId, BTreeMap<Option<u32>, u64>>,
-}
-
-impl Operation {
-    fn page(&self) -> Option<u32> {
-        match *self {
-            Self::Put { page, .. } | Self::DeletePage { page } => Some(page),
-            Self::PutWhole { .. } | Self::DeleteBlock => None,
-        }
-    }
 }
 
 impl PendingIntents {

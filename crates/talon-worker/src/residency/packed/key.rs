@@ -1,6 +1,5 @@
-use super::SmallStoreKey;
 use crate::block_key::{BlockIdentity, BlockKey, BlockRef};
-use crate::eviction::{CacheUnit, SharedUnit, UnitKey, UnitKind};
+use crate::residency::unit::{CacheUnit, SharedUnit, UnitKey, UnitKind};
 use std::borrow::Borrow;
 use std::hash::Hash;
 use talon_core::BlockId;
@@ -133,3 +132,43 @@ impl PartialEq for dyn SmallIdentity + '_ {
     }
 }
 impl Eq for dyn SmallIdentity + '_ {}
+
+/// Borrowed identity accepted by packed storage. Ordinary callers keep using BlockId.
+pub trait SmallStoreKey: Sync {
+    fn block(&self) -> &BlockId;
+    fn exact_range(&self) -> bool;
+    fn is_page(&self) -> bool {
+        false
+    }
+    fn cache_unit(&self) -> CacheUnit {
+        if self.exact_range() {
+            CacheUnit::ExactRange(self.block().clone())
+        } else {
+            CacheUnit::Whole(self.block().clone())
+        }
+    }
+}
+
+impl SmallStoreKey for BlockId {
+    fn block(&self) -> &BlockId {
+        self
+    }
+    fn exact_range(&self) -> bool {
+        false
+    }
+}
+
+impl SmallStoreKey for CacheUnit {
+    fn cache_unit(&self) -> CacheUnit {
+        self.clone()
+    }
+    fn block(&self) -> &BlockId {
+        self.block()
+    }
+    fn exact_range(&self) -> bool {
+        matches!(self, Self::ExactRange(_))
+    }
+    fn is_page(&self) -> bool {
+        matches!(self, Self::Page(..))
+    }
+}

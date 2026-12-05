@@ -30,10 +30,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(model: &Model) -> Self {
+    pub fn new(model: Model) -> Self {
         Self {
             next: Some(model.next.max(1)),
-            segments: model.segments.clone().into_iter(),
+            segments: model.segments.into_iter(),
             current: None,
         }
     }
@@ -315,106 +315,128 @@ fn decode_rows(bytes: &[u8], input: &mut &[u8]) -> io::Result<Batch> {
     })
 }
 
-#[derive(Clone, Default)]
 pub(crate) struct Restore {
+    model: Model,
     allocator: bool,
     remaining: usize,
     extent_end: u64,
     prefixes: HashMap<Box<[u8]>, u32>,
 }
 
+impl Default for Restore {
+    fn default() -> Self {
+        Self {
+            model: Model {
+                next: 1,
+                ..Default::default()
+            },
+            allocator: false,
+            remaining: 0,
+            extent_end: 0,
+            prefixes: HashMap::new(),
+        }
+    }
+}
+
 impl Restore {
-    pub fn finish(&self) -> io::Result<()> {
+    pub(super) fn finish(self) -> io::Result<Model> {
+        self.check_row_count()?;
+        Ok(self.model)
+    }
+
+    fn check_row_count(&self) -> io::Result<()> {
         if self.remaining != 0 {
             return Err(invalid("small snapshot segment row count"));
         }
         Ok(())
     }
-}
 
-pub(super) fn restore(model: &mut Model, record: SnapshotRecord) -> io::Result<()> {
-    let state = &mut model.snapshot_restore;
-    match record {
-        SnapshotRecord::Next(next) => {
-            if state.allocator || !model.segments.is_empty() {
-                return Err(invalid("small snapshot allocator order"));
-            }
-            state.allocator = true;
-            model.next = next;
-        }
-        SnapshotRecord::Segment(id, mut segment, rows) => {
-            state.finish()?;
-            if !state.allocator
-                || id == 0
-                || id >= model.next
-                || model
-                    .segments
-                    .last_key_value()
-                    .is_some_and(|(&last, _)| last >= id)
-            {
-                return Err(invalid("small snapshot segment order"));
-            }
-            state.remaining = rows;
-            state.extent_end = 0;
-            segment.records.reserve_snapshot(rows, segment.bytes)?;
-            if rows == 0 && segment.sealed {
-                segment.records.freeze_snapshot();
-            }
-            model.segments.insert(id, Arc::new(segment));
-        }
-        SnapshotRecord::Rows(batch) => {
-            let mut last = model
-                .segments
-                .last_entry()
-                .ok_or_else(|| invalid("small snapshot missing segment"))?;
-            if *last.key() != batch.segment || batch.rows.len() > state.remaining {
-                return Err(invalid("small snapshot batch order or count"));
-            }
-            let segment = Arc::get_mut(last.get_mut()).expect("snapshot recovery owns its segment");
-            let mut prefix_ids = vec![None; batch.prefixes.len()];
-            for row in &batch.rows {
-                let meta = row.meta;
-                let end = meta.offset + meta.stored_len();
-                if meta.offset < state.extent_end
-                    || end > segment.bytes
-                    || (meta.offset < segment.durable_end && end > segment.durable_end)
-                {
-                    return Err(invalid("small snapshot extent bounds or order"));
+    pub(super) fn apply(&mut self, record: SnapshotRecord) -> io::Result<()> {
+        match record {
+            SnapshotRecord::Next(next) => {
+                if self.allocator || !self.model.segments.is_empty() {
+                    return Err(invalid("small snapshot allocator order"));
                 }
-                // Batches are validated in parallel and number prefixes
-                // locally. Intern each referenced byte span once per segment.
-                let prefix = if let Some(id) = row.prefix {
-                    let prefix_id = &mut prefix_ids[id];
-                    if prefix_id.is_none() {
-                        let bytes = &batch.bytes[batch.prefixes[id].clone()];
-                        let global_id = if let Some(&id) = state.prefixes.get(bytes) {
-                            id
-                        } else {
-                            let id = segment.records.append_snapshot_prefix(bytes)?;
-                            state.prefixes.insert(bytes.into(), id);
-                            id
-                        };
-                        *prefix_id = Some(global_id);
-                    }
-                    *prefix_id
-                } else {
-                    None
-                };
-                segment.records.append_snapshot_row(
-                    meta,
-                    prefix,
-                    &batch.bytes[row.suffix.clone()],
-                )?;
-                state.extent_end = end;
+                self.allocator = true;
+                self.model.next = next;
             }
-            state.remaining -= batch.rows.len();
-            if state.remaining == 0 {
-                state.prefixes.clear();
-                if segment.sealed {
+            SnapshotRecord::Segment(id, mut segment, rows) => {
+                self.check_row_count()?;
+                if !self.allocator
+                    || id == 0
+                    || id >= self.model.next
+                    || self
+                        .model
+                        .segments
+                        .last_key_value()
+                        .is_some_and(|(&last, _)| last >= id)
+                {
+                    return Err(invalid("small snapshot segment order"));
+                }
+                self.remaining = rows;
+                self.extent_end = 0;
+                segment.records.reserve_snapshot(rows, segment.bytes)?;
+                if rows == 0 && segment.sealed {
                     segment.records.freeze_snapshot();
                 }
+                self.model.segments.insert(id, Arc::new(segment));
+            }
+            SnapshotRecord::Rows(batch) => {
+                let mut last = self
+                    .model
+                    .segments
+                    .last_entry()
+                    .ok_or_else(|| invalid("small snapshot missing segment"))?;
+                if *last.key() != batch.segment || batch.rows.len() > self.remaining {
+                    return Err(invalid("small snapshot batch order or count"));
+                }
+                let segment =
+                    Arc::get_mut(last.get_mut()).expect("snapshot recovery owns its segment");
+                let mut prefix_ids = vec![None; batch.prefixes.len()];
+                for row in &batch.rows {
+                    let meta = row.meta;
+                    let end = meta.offset + meta.stored_len();
+                    if meta.offset < self.extent_end
+                        || end > segment.bytes
+                        || (meta.offset < segment.durable_end && end > segment.durable_end)
+                    {
+                        return Err(invalid("small snapshot extent bounds or order"));
+                    }
+                    // Batches are validated in parallel and number prefixes
+                    // locally. Intern each referenced byte span once per segment.
+                    let prefix = if let Some(id) = row.prefix {
+                        let prefix_id = &mut prefix_ids[id];
+                        if prefix_id.is_none() {
+                            let bytes = &batch.bytes[batch.prefixes[id].clone()];
+                            let global_id = if let Some(&id) = self.prefixes.get(bytes) {
+                                id
+                            } else {
+                                let id = segment.records.append_snapshot_prefix(bytes)?;
+                                self.prefixes.insert(bytes.into(), id);
+                                id
+                            };
+                            *prefix_id = Some(global_id);
+                        }
+                        *prefix_id
+                    } else {
+                        None
+                    };
+                    segment.records.append_snapshot_row(
+                        meta,
+                        prefix,
+                        &batch.bytes[row.suffix.clone()],
+                    )?;
+                    self.extent_end = end;
+                }
+                self.remaining -= batch.rows.len();
+                if self.remaining == 0 {
+                    self.prefixes.clear();
+                    if segment.sealed {
+                        segment.records.freeze_snapshot();
+                    }
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }

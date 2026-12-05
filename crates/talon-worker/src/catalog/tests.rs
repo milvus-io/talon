@@ -1304,7 +1304,7 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
     let state = lifecycle.block(&id);
     let shard = disk_shard(&id);
     // An existing access base requires a delta tombstone.
-    lifecycle.set_checkpoint_journal(
+    lifecycle.checkpoint_work().set_checkpoint_journal(
         shard,
         crate::page_access_shard::JournalState {
             generation: 1,
@@ -1337,11 +1337,12 @@ async fn catalog_page_pins_survive_row_moves_and_ignore_reused_slots() {
 
     // Simulate retirement outside normal GC while an old guard still exists.
     paged.delete_block_async(&id).await.unwrap();
-    assert_eq!(lifecycle.dirty_summary(), (0, None));
+    assert_eq!(lifecycle.checkpoint_work().dirty_summary(), (0, None));
     let (_, membership, changed) = lifecycle.checkpoint_start(shard);
     assert!(changed);
     assert_eq!(
         lifecycle
+            .checkpoint_work()
             .checkpoint_journal(shard, membership, crate::index::CheckpointLock::Wait)
             .unwrap()
             .1,

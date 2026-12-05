@@ -1,18 +1,17 @@
-use super::catalog::Address;
-use super::policy::SmallAccess;
+use super::Address;
 use arc_swap::ArcSwapOption;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::{Arc, Weak};
 
-type Entries = Vec<(Address, Weak<SmallAccess>)>;
+type Entries<T> = Vec<(Address, Weak<T>)>;
 
-pub(super) struct Tickets {
-    buckets: [ArcSwapOption<Entries>; 256],
+pub(super) struct Tickets<T> {
+    buckets: [ArcSwapOption<Entries<T>>; 256],
     hash: RandomState,
 }
 
-impl Default for Tickets {
+impl<T> Default for Tickets<T> {
     fn default() -> Self {
         Self {
             buckets: std::array::from_fn(|_| ArcSwapOption::empty()),
@@ -21,20 +20,16 @@ impl Default for Tickets {
     }
 }
 
-fn same(a: &Option<Arc<Entries>>, b: &Option<Arc<Entries>>) -> bool {
+fn same<T>(a: &Option<Arc<Entries<T>>>, b: &Option<Arc<Entries<T>>>) -> bool {
     a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr)
 }
 
-impl Tickets {
-    fn bucket(&self, address: Address) -> &ArcSwapOption<Entries> {
+impl<T> Tickets<T> {
+    fn bucket(&self, address: Address) -> &ArcSwapOption<Entries<T>> {
         &self.buckets[self.hash.hash_one(address) as usize % self.buckets.len()]
     }
 
-    pub fn get_or_insert(
-        &self,
-        address: Address,
-        create: impl FnOnce() -> SmallAccess,
-    ) -> Arc<SmallAccess> {
+    pub fn get_or_insert(&self, address: Address, create: impl FnOnce() -> T) -> Arc<T> {
         let bucket = self.bucket(address);
         let mut create = Some(create);
         let mut created = None;
@@ -49,7 +44,7 @@ impl Tickets {
                 return ticket;
             }
             let ticket = created.get_or_insert_with(|| Arc::new(create.take().unwrap()()));
-            let mut next: Entries = current
+            let mut next: Entries<T> = current
                 .iter()
                 .flat_map(|entries| entries.iter())
                 .filter(|(key, ticket)| *key != address && ticket.strong_count() != 0)
@@ -63,10 +58,10 @@ impl Tickets {
         }
     }
 
-    pub fn insert(&self, address: Address, ticket: Weak<SmallAccess>) {
+    pub fn insert(&self, address: Address, ticket: Weak<T>) {
         let bucket = self.bucket(address);
         bucket.rcu(|current| {
-            let mut next: Entries = current
+            let mut next: Entries<T> = current
                 .iter()
                 .flat_map(|entries| entries.iter())
                 .filter(|(key, entry)| *key != address && entry.strong_count() != 0)
@@ -77,15 +72,15 @@ impl Tickets {
         });
     }
 
-    pub fn remove(&self, address: &Address) -> Option<Weak<SmallAccess>> {
+    pub fn remove(&self, address: &Address) -> Option<Weak<T>> {
         self.remove_if(*address, |_| true)
     }
 
     pub fn remove_if(
         &self,
         address: Address,
-        matches: impl Fn(&Weak<SmallAccess>) -> bool,
-    ) -> Option<Weak<SmallAccess>> {
+        matches: impl Fn(&Weak<T>) -> bool,
+    ) -> Option<Weak<T>> {
         let bucket = self.bucket(address);
         loop {
             let current = bucket.load_full();
@@ -94,7 +89,7 @@ impl Tickets {
                 .iter()
                 .position(|(key, ticket)| *key == address && matches(ticket))?;
             let removed = entries[position].1.clone();
-            let next: Entries = entries
+            let next: Entries<T> = entries
                 .iter()
                 .enumerate()
                 .filter(|(index, (_, ticket))| *index != position && ticket.strong_count() != 0)

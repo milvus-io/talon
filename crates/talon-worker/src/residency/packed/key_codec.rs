@@ -1,6 +1,6 @@
 use super::key::{SmallIdentity, SmallKey, SmallRef};
 use crate::block_key::{BlockRef, ObjectRef};
-use crate::eviction::UnitKind;
+use crate::residency::unit::UnitKind;
 use talon_core::Backend;
 
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -54,7 +54,7 @@ pub(super) fn object<'a>(
     }
 }
 
-pub(super) fn encode(id: &dyn SmallIdentity) -> Vec<u8> {
+pub(crate) fn encode(id: &dyn SmallIdentity) -> Vec<u8> {
     let id = id.view();
     let mut out = Vec::with_capacity(super::format::key_len(&id));
     field(&mut out, id.object.bucket.as_bytes());
@@ -112,7 +112,7 @@ pub(super) fn logical_len(mut input: &[u8]) -> usize {
     }
 }
 
-pub(super) fn validated<'a>(
+pub(crate) fn validated<'a>(
     mut input: &'a [u8],
     scratch: &'a mut [Vec<u8>; 3],
 ) -> std::io::Result<SmallRef<'a>> {
@@ -213,8 +213,8 @@ pub(super) fn decode(input: &[u8]) -> SmallKey {
 
 #[cfg(test)]
 mod tests {
+    use super::super::format;
     use super::*;
-    use crate::small_store::format;
 
     #[test]
     fn round_trip_preserves_every_identity_field() {

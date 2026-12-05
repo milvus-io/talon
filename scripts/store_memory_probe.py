@@ -8,34 +8,10 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "crates/talon-worker/src"
 OUTPUT = ROOT / "target/memory-analysis/current"
-TYPES = {
-    "block_key.rs": ["BlockKey", "Arc<str>"],
-    "index.rs": ["DirectoryEntry", "LegacyPolicy", "Entry", "IndexedBlock", "ResidentMeta", "IndexedUnits", "UnitSlot", "PageUnit", "Option<PolicyState>", "Option<AccessHandle>", "RwLock<UnitSlot>"],
-    "eviction.rs": ["SharedUnit", "AccessHandle", "Access", "PolicyState", "LegacyBlockActivity", "Inner"],
-    "page_lifecycle/mod.rs": ["PageWord", "PageAge", "PageEntry", "PageRows", "PageReadGuard", "PageMutationGate", "PageWork", "DirtyGroup", "CheckpointShard", "talon_core::BlockId", "talon_core::ObjectId"],
-    "catalog/rows.rs": ["BlockRow", "Option<BlockRow>", "BlockRows", "Geometry", "Pages", "InlinePage", "CompactPage", "PageRows", "SharedPages", "ChunkedPages"],
-    "index/directory.rs": ["Directory", "CatalogRevisions", "AtomicU64", "u32"],
-    "fd_cache.rs": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"],
-    "runtime.rs": ["CachedVersion", "(ObjectId, CachedVersion)", "crate::WholeBlockStore", "crate::PagedBlockStore"],
-}
-FIELDS = {
-    "index.rs": {
-        "DirectoryEntry": "resident legacy",
-        "IndexedBlock": "meta units charged_bytes charged_pages",
-        "ResidentMeta": "id len page_size page_count",
-        "UnitSlot": "allocated access",
-        "PageUnit": "allocated access",
-    },
-    "eviction.rs": {
-        "PolicyState": "independent bytes revision pins",
-        "LegacyBlockActivity": "pins revision access",
-    },
-    "page_lifecycle/mod.rs": {"PageEntry": "unit state", "PageRows": "rows ages"},
-}
+TEST_SOURCE = "catalog/model.rs"
 
 # The probe accesses private counters from the defining modules.
-COMPONENTS = {
-    "catalog/rows.rs": """
+ROW_COMPONENTS = """
 #[cfg(test)]
 impl BlockRows {
     pub(crate) fn memory_probe_components(&self) {
@@ -86,8 +62,8 @@ impl BlockRows {
         }
     }
 }
-""",
-    "index/directory.rs": """
+"""
+DIRECTORY_COMPONENTS = """
 #[cfg(test)]
 impl Directory {
     pub(crate) fn memory_probe_components(&self) {
@@ -103,8 +79,62 @@ impl Directory {
         eprintln!("COMPONENT|block_revisions|{len}|{capacity}|{width}");
     }
 }
-""",
+"""
+
+MODULES = {
+    "block_key.rs": {"types": ["BlockKey", "Arc<str>"]},
+    "index.rs": {
+        "types": [
+            "LegacyPolicy", "Entry", "IndexedUnits", "Option<PolicyState>",
+            "Option<AccessHandle>", "RwLock<UnitSlot>",
+        ],
+        "fields": {
+            "DirectoryEntry": "resident legacy",
+            "IndexedBlock": "meta units charged_bytes charged_pages",
+            "ResidentMeta": "id len page_size page_count",
+            "UnitSlot": "allocated access",
+            "PageUnit": "allocated access",
+        },
+    },
+    "index/directory.rs": {
+        "types": ["Directory", "CatalogRevisions", "AtomicU64", "u32"],
+        "components": DIRECTORY_COMPONENTS,
+    },
+    "index/pages.rs": {
+        "types": ["PageReadGuard", "PageWork", "DirtyGroup", "CheckpointShard"],
+        "fields": {"PageEntry": "unit state", "PageRows": "rows ages"},
+    },
+    "index/rows.rs": {
+        "types": [
+            "BlockRow", "Option<BlockRow>", "BlockRows", "Geometry", "Pages",
+            "InlinePage", "CompactPage", "PageRows", "SharedPages", "ChunkedPages",
+        ],
+        "components": ROW_COMPONENTS,
+    },
+    "eviction.rs": {"types": ["Inner"]},
+    "residency/packed/catalog.rs": {
+        "types": ["AccessHandle", "Access"],
+        "fields": {"PolicyState": "independent bytes revision pins"},
+    },
+    "residency/unit.rs": {
+        "types": ["SharedUnit"],
+        "fields": {"LegacyBlockActivity": "pins revision access"},
+    },
+    "residency/page_state.rs": {"types": ["PageWord", "PageAge"]},
+    "page_lifecycle/mod.rs": {"types": ["PageMutationGate", "talon_core::BlockId", "talon_core::ObjectId"]},
+    "fd_cache.rs": {"types": ["CachedFd", "Shard", "(PathBuf, CachedFd)", "OwnedFd"]},
+    "runtime.rs": {
+        "types": [
+            "CachedVersion", "(ObjectId, CachedVersion)", "crate::WholeBlockStore",
+            "crate::PagedBlockStore",
+        ],
+    },
 }
+
+
+def rust_module(source):
+    parts = pathlib.PurePosixPath(source).with_suffix("").parts
+    return "::".join(parts[:-1] if parts[-1] == "mod" else parts)
 
 
 def main():
@@ -114,44 +144,64 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     originals = {}
     installed = {}
+    module_names = {rust_module(name): name for name in MODULES}
+    layout_calls = {"": []}
+    for module in module_names:
+        parent, _, child = module.rpartition("::")
+        # Call private submodules from their parent when it has a layout probe.
+        if parent in module_names:
+            layout_calls.setdefault(parent, []).append(f"    {child}::memory_probe_layouts();")
+        else:
+            layout_calls[""].append(f"    crate::{module}::memory_probe_layouts();")
     try:
-        for name, types in TYPES.items():
+        for module, name in module_names.items():
+            probe = MODULES[name]
             path = SOURCE / name
             original = path.read_text()
             if "fn memory_probe_layouts" in original:
                 raise SystemExit(f"probe already installed: {path}")
             lines = ["\n#[cfg(test)]", "pub(crate) fn memory_probe_layouts() {"]
-            for ty in types:
+            fields_by_type = probe.get("fields", {})
+            for ty in [*probe["types"], *fields_by_type]:
                 lines.append(f'    eprintln!("LAYOUT|{name}|{ty}|{{}}|{{}}", std::mem::size_of::<{ty}>(), std::mem::align_of::<{ty}>());')
-            for ty, fields in FIELDS.get(name, {}).items():
+            for ty, fields in fields_by_type.items():
                 for field in fields.split():
                     lines.append(f'    eprintln!("FIELD|{ty}|{field}|{{}}", std::mem::offset_of!({ty}, {field}));')
-            if name == "index.rs":
-                lines.append("    directory::memory_probe_layouts();")
+            lines.extend(layout_calls.get(module, []))
             lines.append("}\n")
             originals[path] = original
-            installed[path] = original + "\n".join(lines) + COMPONENTS.get(name, "")
+            installed[path] = original + "\n".join(lines) + probe.get("components", "")
             path.write_text(installed[path])
-        path = SOURCE / "catalog/model.rs"
+        path = SOURCE / TEST_SOURCE
         originals[path] = path.read_text()
-        installed[path] = originals[path] + '\n#[cfg(test)]\nmod memory_probe { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/store_memory_probe.rs")); }\n'
+        installed[path] = originals[path] + "\n".join([
+            "", "#[cfg(test)]", "mod memory_probe {",
+            '    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/store_memory_probe.rs"));',
+            "    fn report_layouts() {",
+            *("    " + call for call in layout_calls[""]),
+            "    }", "}", "",
+        ])
         path.write_text(installed[path])
         command = [
             "cargo", "test", "--locked", "-p", "talon-worker", "--lib",
-            "catalog::model::memory_probe::store_memory_breakdown", "--",
+            f"{rust_module(TEST_SOURCE)}::memory_probe::store_memory_breakdown", "--",
             "--ignored", "--exact", "--nocapture", "--test-threads=1",
         ]
         with (output / "probe.log").open("w") as log:
             result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        print(output / "probe.log", flush=True)
         if result.returncode == 0:
+            lines = (output / "probe.log").read_text().splitlines()
             rows = [
                 line.split("|")[1:]
-                for line in (output / "probe.log").read_text().splitlines()
+                for line in lines
                 if line.startswith("TOTAL|")
             ]
+            if not rows:
+                raise SystemExit("memory probe produced no TOTAL records")
             keys = [
                 line.split("|")[1:]
-                for line in (output / "probe.log").read_text().splitlines()
+                for line in lines
                 if line.startswith("KEY|")
             ]
             (output / "keys.tsv").write_text(
@@ -162,7 +212,6 @@ def main():
                 "scenario\tblocks\tpages_per_block\trequested_bytes\tusable_bytes\trequested_per_block\tusable_per_block\n"
                 + "".join("\t".join(row) + "\n" for row in rows)
             )
-        print(output / "probe.log", flush=True)
         raise SystemExit(result.returncode)
     finally:
         for path, original in originals.items():

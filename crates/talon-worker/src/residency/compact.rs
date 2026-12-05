@@ -1,6 +1,7 @@
 //! Policy state for ordinary resident units. The catalog guards row identity;
 //! the sparse table contains only outstanding selections and pins.
-use super::{access_millis, UnitKind};
+use super::unit::UnitKind;
+use crate::clock::access_millis;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ const RESIDENT: u32 = 1 << 6;
 const ADMITTED: u32 = 1 << 7;
 const REFERENCED: u32 = 1 << 8;
 
-pub(crate) use crate::page_state::PageWord as UnitState;
+pub(crate) use crate::residency::page_state::PageWord as UnitState;
 
 impl UnitState {
     pub fn resident(&self) -> bool {

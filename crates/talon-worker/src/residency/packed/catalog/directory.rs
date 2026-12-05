@@ -1,8 +1,12 @@
-use super::super::policy::SmallAccess;
-use super::super::{lookup::VISIBLE, Location, StagedSegment};
-use super::{Address, Catalog, LiveCatalog};
-use crate::eviction::{AccessHandle, CacheUnit, PolicyEntry, PolicyState, SmallEvictionScan};
-use crate::small_store::key::{SmallIdentity, SmallKey};
+use super::super::key::{SmallIdentity, SmallKey};
+use super::super::SegmentReplacement;
+use super::{
+    AccessHandle, Address, Catalog, LiveCatalog, Location, PolicyEntry, PolicyState, SmallAccess,
+    SmallEvictionScan,
+};
+use crate::lock::read_for_unlink;
+use crate::lookup::VISIBLE;
+use crate::residency::unit::CacheUnit;
 use std::sync::{Arc, RwLock};
 
 pub(crate) struct Directory {
@@ -15,7 +19,7 @@ pub(crate) struct Directory {
 }
 
 impl LiveCatalog {
-    pub(in crate::small_store) fn directory(&self, slot: usize) -> Directory {
+    pub(crate) fn directory(&self, slot: usize) -> Directory {
         Directory {
             catalog: self.catalog.clone(),
             slot,
@@ -81,10 +85,7 @@ impl Directory {
         }
         victims.drain(..)
     }
-    pub(in crate::small_store) fn segment_entries(
-        &self,
-        segment: u64,
-    ) -> Vec<(SmallKey, Location)> {
+    pub(crate) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
         self.catalog.read().unwrap().segment_entries(segment)
     }
 
@@ -102,12 +103,12 @@ impl Directory {
     pub fn get(&self, id: &dyn SmallIdentity) -> Option<Location> {
         self.catalog.read().unwrap().stream_location(self.slot, id)
     }
-    pub(in crate::small_store) fn get_for_unlink(
+    pub(crate) fn get_for_unlink(
         &self,
         id: &dyn SmallIdentity,
         nonblocking: bool,
     ) -> Option<Option<Location>> {
-        let catalog = super::super::read_for_unlink(&self.catalog, nonblocking)?;
+        let catalog = read_for_unlink(&self.catalog, nonblocking)?;
         Some(catalog.stream_location(self.slot, id))
     }
     pub fn get_key_value(&self, id: &dyn SmallIdentity) -> Option<(SmallKey, Location)> {
@@ -137,10 +138,10 @@ impl Directory {
         old
     }
 
-    pub(in crate::small_store) fn replace_segment(
+    pub(crate) fn replace_segment(
         &mut self,
         old: u64,
-        replacement: Option<&StagedSegment>,
+        replacement: Option<SegmentReplacement<'_>>,
         access_persisted: bool,
     ) {
         self.catalog
@@ -215,8 +216,8 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eviction::SharedUnit;
-    use crate::small_store::journal;
+    use crate::residency::packed::{records::Record, segments::Event};
+    use crate::residency::unit::SharedUnit;
     use crate::{BlockIndex, Lru};
     use std::collections::HashMap;
     use std::sync::mpsc;
@@ -491,7 +492,7 @@ mod tests {
                 .catalog
                 .write()
                 .unwrap()
-                .apply(journal::Event::Delete {
+                .apply(Event::Delete {
                     segment: 1,
                     offset: n,
                 })
@@ -529,11 +530,11 @@ mod tests {
             .catalog
             .write()
             .unwrap()
-            .apply(journal::Event::Insert {
+            .apply(Event::Insert {
                 slot: 0,
                 segment: 2,
                 offset: 0,
-                record: journal::Record {
+                record: Record {
                     key: SmallKey::new(&id),
                     len: 1,
                     checksum: Some(0),
@@ -611,7 +612,7 @@ mod tests {
                 .catalog
                 .write()
                 .unwrap()
-                .apply(journal::Event::Delete {
+                .apply(Event::Delete {
                     segment: 1,
                     offset: 0,
                 })
@@ -839,7 +840,7 @@ mod tests {
         );
         let unit = SharedUnit {
             block: crate::block_key::BlockKey::new(&id),
-            kind: crate::eviction::UnitKind::Whole,
+            kind: crate::residency::unit::UnitKind::Whole,
         };
         let directory = Arc::new(RwLock::new(LiveCatalog::default().directory(0)));
         let index = Arc::new(BlockIndex::new());

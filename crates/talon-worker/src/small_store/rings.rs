@@ -3,7 +3,7 @@
 //! stream shares a metadata writer and globally unique sharded payload paths.
 use super::*;
 use crate::miss::{InFlightGuard, InFlightLoads, LoadKey};
-use crate::small_store::key::SmallIdentity;
+use crate::residency::packed::key::SmallIdentity;
 use tokio::sync::OnceCell;
 
 type Stream = Arc<OnceCell<Arc<SegmentStore>>>;
@@ -21,7 +21,7 @@ pub struct SmallObjectStore {
     pub(super) catalog: catalog::LiveCatalog,
     allocation_unit: u64,
     pub(super) access_checkpoint: tokio::sync::Mutex<()>,
-    pub(super) access_dirty: Arc<super::access::DirtyQueue>,
+    pub(super) access_dirty: Arc<crate::residency::packed::dirty::DirtyQueue>,
     streams: RwLock<BTreeMap<usize, Stream>>,
     policy: std::sync::OnceLock<Arc<Lru>>,
     index: std::sync::OnceLock<Weak<crate::BlockIndex>>,
@@ -267,7 +267,7 @@ impl SmallObjectStore {
     }
 
     fn validate_lookup_key(id: &super::key::SmallRef<'_>) -> io::Result<bool> {
-        if id.kind != crate::eviction::UnitKind::ExactRange && id.offset != 0 {
+        if id.kind != crate::residency::unit::UnitKind::ExactRange && id.offset != 0 {
             return Ok(false);
         }
         format::validate_key(id)?;
@@ -306,7 +306,7 @@ impl SmallObjectStore {
         let Some((location, range)) = self.lookup_read(&id.view(), validate)? else {
             return Ok(None);
         };
-        let loc = location.retain().await?;
+        let loc = ReadLocation::retain(location).await?;
         drop(readers);
         loc.touch();
         Ok(Some((loc, range)))
@@ -419,7 +419,7 @@ impl SmallObjectStore {
     pub(crate) async fn delete_idle(
         self: &Arc<Self>,
         id: CacheUnit,
-        ticket: Arc<super::policy::SmallAccess>,
+        ticket: Arc<crate::residency::packed::catalog::SmallAccess>,
         expiry: impl FnOnce() -> (u64, u64) + Send + 'static,
     ) -> io::Result<bool> {
         self.delete_if_current(id, ticket, None, move |current| {
@@ -445,9 +445,9 @@ impl SmallObjectStore {
     async fn delete_if_current(
         self: &Arc<Self>,
         id: CacheUnit,
-        ticket: Arc<super::policy::SmallAccess>,
+        ticket: Arc<crate::residency::packed::catalog::SmallAccess>,
         deadline: Option<Instant>,
-        eligible: impl FnOnce(&super::policy::SmallAccess) -> bool + Send + 'static,
+        eligible: impl FnOnce(&crate::residency::packed::catalog::SmallAccess) -> bool + Send + 'static,
     ) -> io::Result<bool> {
         let store = self.clone();
         self.tasks
@@ -1253,10 +1253,10 @@ mod tests {
 
 #[cfg(test)]
 fn validate_recovered_keys(
-    keys: &mut [(u64, crate::small_store::key::SmallRef<'_>)],
+    keys: &mut [(u64, crate::residency::packed::key::SmallRef<'_>)],
 ) -> io::Result<()> {
     fn parts(
-        key: crate::small_store::key::SmallRef<'_>,
+        key: crate::residency::packed::key::SmallRef<'_>,
     ) -> (&str, &str, &str, u64, u32, &str, bool) {
         (
             key.object.backend.prefix(),
@@ -1265,7 +1265,7 @@ fn validate_recovered_keys(
             key.offset,
             key.block_size,
             key.version,
-            key.kind == crate::eviction::UnitKind::ExactRange,
+            key.kind == crate::residency::unit::UnitKind::ExactRange,
         )
     }
     keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| parts(a.1).cmp(&parts(b.1))));

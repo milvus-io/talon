@@ -4,32 +4,32 @@
 //! namespace metadata log and snapshots. Durable prefixes survive before sealing.
 //! Relocation commits are durable before old payload files are unlinked.
 mod access;
-mod catalog;
-pub(crate) mod key;
-use crate::lookup;
-pub(crate) mod policy;
-mod recency;
-pub(crate) use access::DirtyAccess;
-pub(crate) use catalog::directory;
 mod disk_io;
 mod flush;
-mod gc;
-pub(crate) use gc::{OwnershipLimit, PublishedCursor, SmallGcCandidate, SmallStaleCursor};
 mod format;
+mod gc;
 mod journal;
-mod key_codec;
-mod keys;
-mod records;
 mod rings;
-mod tickets;
-pub(crate) use recency::IdleRecencyCursor;
 pub use rings::SmallObjectStore;
 pub(crate) use rings::SmallStoreOptions;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::eviction::{AccessHandle, CacheUnit, SharedUnit};
-use crate::small_store::key::{SmallIdentity, SmallKey};
+use crate::lock::read_for_unlink;
+pub use crate::residency::packed::key::SmallStoreKey;
+use crate::residency::packed::key::{SmallIdentity, SmallKey};
+use crate::residency::packed::{
+    catalog::{self, directory, AccessHandle, Location},
+    key, key_codec, records, CopiedRecord, SegmentFile, SegmentReplacement, CHECKSUM_BYTES,
+};
+pub(crate) use crate::residency::packed::{
+    catalog::{
+        gc::{OwnershipLimit, PublishedCursor, SmallStaleCursor},
+        SmallGcCandidate,
+    },
+    recency::IdleRecencyCursor,
+};
+use crate::residency::unit::{CacheUnit, SharedUnit};
 use crate::Lru;
 use bytes::Bytes;
 use format::invalid;
@@ -43,78 +43,6 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use talon_core::{BlockHandle, BlockId};
 
-fn read_for_unlink<T>(
-    lock: &RwLock<T>,
-    nonblocking: bool,
-) -> Option<std::sync::RwLockReadGuard<'_, T>> {
-    if nonblocking {
-        crate::lock::uncontended(lock.try_read())
-    } else {
-        Some(lock.read().unwrap())
-    }
-}
-
-const CHECKSUM_BYTES: u64 = size_of::<u64>() as u64;
-
-fn checksum_len(legacy_checksum: Option<u64>) -> u64 {
-    if legacy_checksum.is_none() {
-        CHECKSUM_BYTES
-    } else {
-        0
-    }
-}
-
-/// Borrowed identity accepted by packed storage. Ordinary callers keep using BlockId.
-pub trait SmallStoreKey: Sync {
-    fn block(&self) -> &BlockId;
-    fn exact_range(&self) -> bool;
-    fn is_page(&self) -> bool {
-        false
-    }
-    fn cache_unit(&self) -> CacheUnit {
-        if self.exact_range() {
-            CacheUnit::ExactRange(self.block().clone())
-        } else {
-            CacheUnit::Whole(self.block().clone())
-        }
-    }
-}
-
-impl SmallStoreKey for BlockId {
-    fn block(&self) -> &BlockId {
-        self
-    }
-    fn exact_range(&self) -> bool {
-        false
-    }
-}
-
-impl SmallStoreKey for CacheUnit {
-    fn cache_unit(&self) -> CacheUnit {
-        self.clone()
-    }
-    fn block(&self) -> &BlockId {
-        self.block()
-    }
-    fn exact_range(&self) -> bool {
-        matches!(self, Self::ExactRange(_))
-    }
-    fn is_page(&self) -> bool {
-        matches!(self, Self::Page(..))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Location {
-    file: Arc<SegmentFile>,
-    segment: u64,
-    offset: u64,
-    len: u64,
-    // Legacy records keep their checksum in metadata.
-    checksum: Option<u64>,
-    // Shared with the eviction policy; relocation preserves this exact token.
-    access: Option<AccessHandle>,
-}
 /// A resolved read owns an fd before the directory can publish an unlink.
 pub(crate) struct ReadLocation {
     location: Location,
@@ -132,6 +60,14 @@ fn validate_range(payload_len: u64, offset: u64, len: u64) -> io::Result<()> {
 }
 
 impl ReadLocation {
+    // Caller excludes locator replacement/unlink until this fd is retained.
+    async fn retain(location: Location) -> io::Result<Self> {
+        Ok(Self {
+            fd: location.file.open().await?,
+            location,
+        })
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.location.len
     }
@@ -185,12 +121,6 @@ impl ReadLocation {
     }
 }
 
-/// Only writers and borrowed readers retain descriptors. Sealed locators keep
-/// a weak reference, so idle segments consume no fds regardless of their count.
-struct SegmentFile {
-    path: PathBuf,
-    fd: tokio::sync::Mutex<Weak<OwnedFd>>,
-}
 impl SegmentFile {
     async fn open(&self) -> io::Result<Arc<OwnedFd>> {
         let mut cached = self.fd.lock().await;
@@ -200,35 +130,6 @@ impl SegmentFile {
         let fd = disk_io::open(self.path.clone(), disk_io::Open::Read).await?;
         *cached = Arc::downgrade(&fd);
         Ok(fd)
-    }
-}
-
-impl Location {
-    #[cfg(test)]
-    pub(crate) fn segment(&self) -> u64 {
-        self.segment
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn stored_len(&self) -> u64 {
-        self.len + checksum_len(self.checksum)
-    }
-
-    pub(crate) fn touch(&self) {
-        if let Some(access) = &self.access {
-            access.touch();
-        }
-    }
-
-    // Caller excludes locator replacement/unlink until this fd is retained.
-    async fn retain(self) -> io::Result<ReadLocation> {
-        Ok(ReadLocation {
-            fd: self.file.open().await?,
-            location: self,
-        })
     }
 }
 
@@ -316,7 +217,7 @@ impl AppendRecord {
             None => {
                 // The stream lock excludes relocation until the descriptor
                 // is retained. The trailer read can then proceed independently.
-                let read = old.retain().await?;
+                let read = ReadLocation::retain(old).await?;
                 drop(state);
                 read.read_checksum_trailer().await?
             }
@@ -346,16 +247,21 @@ struct CompactionDeletes {
     offsets: Vec<u64>,
 }
 
-struct CopiedRecord {
-    new_offset: u64,
-    charge: u64,
-    stored_len: u64,
-}
-
 struct StagedSegment {
     id: u64,
     segment: Segment,
     records: HashMap<u64, CopiedRecord>,
+}
+
+impl StagedSegment {
+    fn replacement(&self) -> SegmentReplacement<'_> {
+        SegmentReplacement {
+            id: self.id,
+            file: &self.segment.file,
+            durable_end: self.segment.durable_end,
+            records: &self.records,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -552,7 +458,7 @@ impl SegmentStore {
         format::validate_key(&id.view())?;
         let loc = self.entries.read().unwrap().get(&id.view());
         match loc {
-            Some(loc) => Ok(Some(loc.retain().await?)),
+            Some(loc) => Ok(Some(ReadLocation::retain(loc).await?)),
             None => Ok(None),
         }
     }
@@ -1274,7 +1180,10 @@ impl SegmentStore {
             let mut entries = self.entries.write().unwrap();
             entries.replace_segment(
                 old,
-                staged.as_ref().filter(|_| replacement.is_some()),
+                staged
+                    .as_ref()
+                    .filter(|_| replacement.is_some())
+                    .map(StagedSegment::replacement),
                 access_persisted,
             );
         }

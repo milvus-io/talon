@@ -348,8 +348,7 @@ impl CleanupCursor {
                                 .and_then(|p| p.file_name())
                                 .and_then(|n| n.to_str())
                                 .and_then(|n| usize::from_str_radix(n, 16).ok());
-                            if let Some(shard) =
-                                shard.filter(|s| *s < crate::page_lifecycle::SHARDS)
+                            if let Some(shard) = shard.filter(|s| *s < crate::index::pages::SHARDS)
                             {
                                 if let Some(resources) = resources {
                                     drop(io);

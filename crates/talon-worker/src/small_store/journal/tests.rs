@@ -2,16 +2,16 @@ use super::*;
 use crate::small_store::{tests::files, SegmentStore};
 use std::time::Duration;
 use talon_core::{Backend, BlockId, ObjectId, Version, WorkerConfig};
+use talon_journal::Machine;
 
 #[test]
 fn snapshot_keeps_rows_when_live_deletion_compacts_and_append_moves_them() {
-    use talon_journal::Machine;
     let insert = |offset, key| Event::Insert {
         slot: 0,
         segment: 1,
         offset,
         record: Record {
-            key: crate::small_store::key::SmallKey::new(&id(key)),
+            key: crate::residency::packed::key::SmallKey::new(&id(key)),
             len: 5,
             checksum: Some(offset),
         },
@@ -19,11 +19,11 @@ fn snapshot_keeps_rows_when_live_deletion_compacts_and_append_moves_them() {
     let mut model = Model::default();
     model.apply(insert(0, "first")).unwrap();
     model.apply(insert(10, "last")).unwrap();
-    let mut snapshot = model.snapshot().unwrap();
-    let mut restored = Model::default();
+    let mut snapshot = snapshot::Snapshot::new(model.clone());
+    let mut restored = snapshot::Restore::default();
     for _ in 0..2 {
         restored
-            .restore(Model::decode_snapshot(&snapshot.next().unwrap().unwrap()).unwrap())
+            .apply(snapshot::decode(&snapshot.next().unwrap().unwrap()).unwrap())
             .unwrap();
     }
     model
@@ -35,9 +35,10 @@ fn snapshot_keeps_rows_when_live_deletion_compacts_and_append_moves_them() {
     model.apply(insert(5, "middle")).unwrap();
     for bytes in snapshot {
         restored
-            .restore(Model::decode_snapshot(&bytes.unwrap()).unwrap())
+            .apply(snapshot::decode(&bytes.unwrap()).unwrap())
             .unwrap();
     }
+    let mut restored = restored.finish().unwrap();
     assert_eq!(
         restored.segments[&1]
             .records
@@ -65,7 +66,6 @@ fn snapshot_keeps_rows_when_live_deletion_compacts_and_append_moves_them() {
 
 #[test]
 fn dense_segment_snapshot_restores_one_hundred_thousand_extents() {
-    use talon_journal::Machine;
     let mut model = Model::default();
     for offset in 0..100_000 {
         model
@@ -74,7 +74,7 @@ fn dense_segment_snapshot_restores_one_hundred_thousand_extents() {
                 segment: 1,
                 offset,
                 record: Record {
-                    key: crate::small_store::key::SmallKey::new(&id(&offset.to_string())),
+                    key: crate::residency::packed::key::SmallKey::new(&id(&offset.to_string())),
                     len: 1,
                     checksum: Some(offset),
                 },
@@ -82,26 +82,25 @@ fn dense_segment_snapshot_restores_one_hundred_thousand_extents() {
             .unwrap();
     }
     model.apply(Event::Seal { segment: 1 }).unwrap();
-    let mut restored = Model::default();
-    for bytes in model.snapshot().unwrap() {
+    let mut restored = snapshot::Restore::default();
+    for bytes in snapshot::Snapshot::new(model.clone()) {
         restored
-            .restore(Model::decode_snapshot(&bytes.unwrap()).unwrap())
+            .apply(snapshot::decode(&bytes.unwrap()).unwrap())
             .unwrap();
     }
+    let restored = restored.finish().unwrap();
     assert_eq!(restored.segments[&1].records.len(), 100_000);
     for (offset, record) in restored.segments[&1].records.iter() {
         assert_eq!(record.checksum, Some(offset));
         assert_eq!(
-            crate::small_store::key::SmallIdentity::view(&record.key),
-            crate::small_store::key::SmallIdentity::view(&id(&offset.to_string()))
+            crate::residency::packed::key::SmallIdentity::view(&record.key),
+            crate::residency::packed::key::SmallIdentity::view(&id(&offset.to_string()))
         );
     }
 }
 
 #[test]
 fn snapshot_restore_reuses_long_prefixes_across_batches() {
-    use talon_journal::Machine;
-
     let mut model = Model::default();
     let shared = "路\0".repeat(246);
     let mut offset = 0;
@@ -116,7 +115,7 @@ fn snapshot_restore_reuses_long_prefixes_across_batches() {
                     segment: 1,
                     offset,
                     record: Record {
-                        key: crate::small_store::key::SmallKey::new(&key),
+                        key: crate::residency::packed::key::SmallKey::new(&key),
                         len: 1,
                         checksum: Some(offset),
                     },
@@ -133,7 +132,7 @@ fn snapshot_restore_reuses_long_prefixes_across_batches() {
             segment: 1,
             offset,
             record: Record {
-                key: crate::small_store::key::SmallKey::new(&short),
+                key: crate::residency::packed::key::SmallKey::new(&short),
                 len: 1,
                 checksum: Some(offset),
             },
@@ -144,14 +143,14 @@ fn snapshot_restore_reuses_long_prefixes_across_batches() {
     assert!(original.retained_prefix_bytes() > 128 << 10);
     assert!(original.key_parts(original.slots() - 1).0.is_empty());
 
-    let mut restored = Model::default();
+    let mut restored = snapshot::Restore::default();
     let mut batches = 0;
-    for bytes in model.snapshot().unwrap() {
-        let record = Model::decode_snapshot(&bytes.unwrap()).unwrap();
+    for bytes in snapshot::Snapshot::new(model.clone()) {
+        let record = snapshot::decode(&bytes.unwrap()).unwrap();
         batches += usize::from(matches!(record, super::snapshot::SnapshotRecord::Rows(_)));
-        restored.restore(record).unwrap();
+        restored.apply(record).unwrap();
     }
-    restored.finish_snapshot_restore().unwrap();
+    let restored = restored.finish().unwrap();
     assert!(batches > 16, "expected repeated prefixes across batches");
     let recovered = &restored.segments[&1].records;
     assert_eq!(recovered.slots(), original.slots());
@@ -166,7 +165,6 @@ fn snapshot_restore_reuses_long_prefixes_across_batches() {
 
 #[test]
 fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
-    use talon_journal::Machine;
     let mut model = Model::default();
     for segment in 1..=2 {
         for offset in 0..300 {
@@ -176,7 +174,7 @@ fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
                     segment,
                     offset,
                     record: Record {
-                        key: crate::small_store::key::SmallKey::new(&id(&format!(
+                        key: crate::residency::packed::key::SmallKey::new(&id(&format!(
                             "{}/{segment}/{offset}",
                             "path/".repeat(40)
                         ))),
@@ -189,7 +187,7 @@ fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
         model.apply(Event::Seal { segment }).unwrap();
         model.apply(Event::Delete { segment, offset: 7 }).unwrap();
     }
-    let snapshot = model.snapshot().unwrap();
+    let snapshot = snapshot::Snapshot::new(model.clone());
     model
         .apply(Event::Delete {
             segment: 1,
@@ -202,12 +200,13 @@ fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
             offset: 9,
         })
         .unwrap();
-    let mut restored = Model::default();
+    let mut restored = snapshot::Restore::default();
     for bytes in snapshot {
         restored
-            .restore(Model::decode_snapshot(&bytes.unwrap()).unwrap())
+            .apply(snapshot::decode(&bytes.unwrap()).unwrap())
             .unwrap();
     }
+    let restored = restored.finish().unwrap();
     for segment in 1..=2 {
         let records = &restored.segments[&segment].records;
         assert_eq!(records.len(), 299);
@@ -216,7 +215,7 @@ fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
             assert_eq!(record.checksum, Some(offset));
             assert_eq!(
                 record.key,
-                crate::small_store::key::SmallKey::new(&id(&format!(
+                crate::residency::packed::key::SmallKey::new(&id(&format!(
                     "{}/{segment}/{offset}",
                     "path/".repeat(40)
                 )))
@@ -228,7 +227,7 @@ fn sealed_snapshot_preserves_deleted_rows_and_frozen_prefix_dictionaries() {
 
 #[tokio::test]
 async fn compact_journal_preserves_live_and_recovered_identity() {
-    use crate::small_store::key::SmallIdentity;
+    use crate::residency::packed::key::SmallIdentity;
     use crate::{small_store::SmallObjectStore, Lru};
     let dir = tempfile::tempdir().unwrap();
     let block = id("shared/路径");
@@ -256,7 +255,7 @@ async fn compact_journal_preserves_live_and_recovered_identity() {
         let journal_key = stream
             .journal
             .handle
-            .query_blocking(|catalog| Ok(catalog.first_journal_key()))
+            .query_blocking(|machine| Ok(machine.catalog.first_journal_key()))
             .unwrap();
         let locator_key = stream
             .entries
@@ -278,9 +277,8 @@ async fn compact_journal_preserves_live_and_recovered_identity() {
 
 #[test]
 fn legacy_snapshot_records_require_an_empty_cache() {
-    use talon_journal::Machine;
     for kind in [0, 4, 5, 8, 9] {
-        let Err(error) = Model::decode_snapshot(&[kind, 0, 0, 0, 0, 0, 0, 0, 0]) else {
+        let Err(error) = snapshot::decode(&[kind, 0, 0, 0, 0, 0, 0, 0, 0]) else {
             panic!("legacy snapshot record accepted");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -289,8 +287,6 @@ fn legacy_snapshot_records_require_an_empty_cache() {
 
 #[test]
 fn packed_snapshot_validates_keys_counts_and_extent_bounds() {
-    use talon_journal::Machine;
-
     let mut model = Model::default();
     model
         .apply(Event::Insert {
@@ -298,55 +294,154 @@ fn packed_snapshot_validates_keys_counts_and_extent_bounds() {
             segment: 1,
             offset: 0,
             record: Record {
-                key: crate::small_store::key::SmallKey::new(&id("valid")),
+                key: crate::residency::packed::key::SmallKey::new(&id("valid")),
                 len: 5,
                 checksum: None,
             },
         })
         .unwrap();
     model.apply(Event::Seal { segment: 1 }).unwrap();
-    let frames = model
-        .snapshot()
-        .unwrap()
+    let frames = snapshot::Snapshot::new(model.clone())
         .collect::<io::Result<Vec<_>>>()
         .unwrap();
     let restore_header = || {
-        let mut restored = Model::default();
+        let mut restored = snapshot::Restore::default();
         for bytes in &frames[..2] {
-            restored
-                .restore(Model::decode_snapshot(bytes).unwrap())
-                .unwrap();
+            restored.apply(snapshot::decode(bytes).unwrap()).unwrap();
         }
         restored
     };
-    assert_eq!(
-        restore_header()
-            .finish_snapshot_restore()
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
+    let catalog = LiveCatalog::default();
+    let mut machine = JournalMachine::new(catalog.clone());
+    for bytes in &frames[..2] {
+        machine
+            .restore(JournalMachine::decode_snapshot(bytes).unwrap())
+            .unwrap();
+    }
+    let error = machine.finish_snapshot_restore().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "small snapshot segment row count");
+    let cut = catalog.model_cut();
+    assert_eq!(cut.next, 0);
+    assert!(cut.segments.is_empty());
 
     // Single trailer row with no prefix. Its key starts after the frame
     // header and the row's offset, length, prefix index and suffix length.
     let mut broken = frames[2].to_vec();
     broken[28] = 0xff;
     assert!(
-        matches!(Model::decode_snapshot(&broken), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        matches!(snapshot::decode(&broken), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
     assert!(
-        matches!(Model::decode_snapshot(&frames[2][..frames[2].len() - 1]), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        matches!(snapshot::decode(&frames[2][..frames[2].len() - 1]), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
 
     let mut broken = frames[2].to_vec();
     broken[14..18].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
         restore_header()
-            .restore(Model::decode_snapshot(&broken).unwrap())
+            .apply(snapshot::decode(&broken).unwrap())
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[tokio::test]
+async fn journal_restores_empty_snapshot_then_replays_wal_after_multi_batch_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |catalog| {
+        let service =
+            JournalService::open(dir.path().to_owned(), Arc::new(()), Options::default()).unwrap();
+        let handle = service.open_stream(
+            "metadata".into(),
+            JournalMachine::new(catalog),
+            StreamOptions {
+                checkpoint_bytes: u64::MAX,
+                ..Default::default()
+            },
+        );
+        (service, handle)
+    };
+    let catalog = LiveCatalog::default();
+    let (service, handle) = open(catalog.clone());
+    let handle = handle.unwrap();
+    let empty = catalog.model_cut();
+    assert_eq!(empty.next, 1);
+    assert!(empty.segments.is_empty());
+
+    // One extra row beyond the snapshot batch limit.
+    let count = 4097;
+    for offset in 0..count {
+        let key = crate::residency::packed::key::SmallKey::new(&id(&offset.to_string()));
+        handle
+            .append(
+                Event::Insert {
+                    slot: 0,
+                    segment: 1,
+                    offset,
+                    record: Record {
+                        key,
+                        len: 1,
+                        checksum: Some(offset),
+                    },
+                },
+                Ack::Written,
+            )
+            .await
+            .unwrap();
+    }
+    handle
+        .append(Event::Seal { segment: 1 }, Ack::Durable)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle
+            .query(|machine| Ok(machine.snapshot()?.count()))
+            .await
+            .unwrap(),
+        4
+    );
+    handle.checkpoint().await.unwrap();
+    handle
+        .append(
+            Event::Delete {
+                segment: 1,
+                offset: 0,
+            },
+            Ack::Durable,
+        )
+        .await
+        .unwrap();
+    drop(handle);
+    drop(service);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+
+    let replayed = LiveCatalog::default();
+    let (service, handle) = open(replayed.clone());
+    drop(handle.unwrap());
+    drop(service);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let cut = replayed.model_cut();
+    let offsets: Vec<_> = cut.segments[&1]
+        .records
+        .iter()
+        .map(|(offset, _)| offset)
+        .collect();
+    assert_eq!(offsets, (1..count).collect::<Vec<_>>());
+    assert_eq!(cut.next, 2);
+
+    let snapshot = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("metadata/snapshot.00000000000000000002"))
+        .unwrap();
+    snapshot
+        .set_len(snapshot.metadata().unwrap().len() - 1)
+        .unwrap();
+    let incomplete = LiveCatalog::default();
+    let (_service, handle) = open(incomplete.clone());
+    assert_eq!(handle.err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert!(incomplete.model_cut().segments.is_empty());
 }
 
 #[test]
@@ -359,7 +454,7 @@ fn flush_boundaries_reject_record_splits_and_regression() {
                 segment: 1,
                 offset,
                 record: Record {
-                    key: crate::small_store::key::SmallKey::new(&id(key)),
+                    key: crate::residency::packed::key::SmallKey::new(&id(key)),
                     len: 5,
                     checksum: Some(0),
                 },
@@ -559,17 +654,14 @@ async fn recovered_small_store_tail_uses_initial_snapshot_budget() {
     let handle = service
         .open_stream(
             "small/metadata".into(),
-            Model {
-                next: 1,
-                ..Default::default()
-            },
+            JournalMachine::new(LiveCatalog::default()),
             StreamOptions {
                 checkpoint_bytes: u64::MAX,
                 ..Default::default()
             },
         )
         .unwrap();
-    let key = crate::small_store::key::SmallKey::new(&id(&"k".repeat(60 << 10)));
+    let key = crate::residency::packed::key::SmallKey::new(&id(&"k".repeat(60 << 10)));
     let log = root.join("metadata/journal.00000000000000000001");
     let mut offset = 0;
     // Build a valid large tail without checkpointing it, as can remain after

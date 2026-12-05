@@ -106,8 +106,8 @@ catalog 页分配表叶节点 **144 B**、第二个 PageState **48 B**，以及�
 这里 page_count 指实际 resident pages，逻辑上存在但未缓存的页不各分配一套元数据。
 `PresentBitmap` 在当前 resident 表示中已删除，只在 API/恢复等临时表示中重建。
 
-源码：[PageMap](../../crates/talon-worker/src/page_table.rs)、
-[PageEntry/PageState](../../crates/talon-worker/src/page_lifecycle/mod.rs)。
+源码：[PageMap](../../crates/talon-worker/src/residency/page_table.rs)、
+[基线的 PageEntry/PageState](https://github.com/milvus-io/talon/blob/0205d79ab3287691c1623bc389a859744abed5da/crates/talon-worker/src/page_lifecycle.rs)。
 
 ## 默认维护功能增加的内存
 

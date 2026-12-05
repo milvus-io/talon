@@ -101,6 +101,25 @@ impl Lru {
 }
 
 #[cfg(test)]
+impl crate::BlockIndex {
+    /// Startup only, before serving or starting maintenance. Attach policy
+    /// tokens in place rather than cloning a full snapshot and looking every
+    /// unit up again. Membership stays stable throughout the traversal.
+    #[cfg(test)]
+    pub(crate) fn restore_lru(self: &Arc<Self>) -> crate::eviction::Lru {
+        if self.has_catalog() {
+            return crate::eviction::Lru::from_runtime(self.clone(), Vec::new(), self.len(), true);
+        }
+        crate::eviction::Lru::from_recovered(
+            self.clone(),
+            self.restore_policy_units(true),
+            self.len(),
+            true,
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;

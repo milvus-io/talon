@@ -725,7 +725,7 @@ async fn small_idle_eviction_uses_whole_object_access_and_preserves_open_fd() {
         .await
         .unwrap()
         .unwrap();
-    w.gc_small_idle_at(crate::eviction::access_millis() + 2000)
+    w.gc_small_idle_at(crate::clock::access_millis() + 2000)
         .await;
     assert!(!w.small.as_ref().unwrap().contains(&id(&w)));
     assert!(w.index.is_empty());
@@ -813,7 +813,7 @@ async fn small_tti_checkpoint_survives_restart_relocation_and_deletion() {
         blocks.push(block);
     }
     w.maintain_small(true).await.unwrap();
-    let cold = crate::eviction::access_millis() - 7_200_000;
+    let cold = crate::clock::access_millis() - 7_200_000;
     w.small
         .as_ref()
         .unwrap()
@@ -849,7 +849,7 @@ async fn small_tti_checkpoint_survives_restart_relocation_and_deletion() {
     assert!(!recovered.contains_block(&blocks[1]));
     assert!(!recovered.contains_block(&blocks[2]));
     recovered
-        .gc_small_idle_at(crate::eviction::access_millis())
+        .gc_small_idle_at(crate::clock::access_millis())
         .await;
     assert!(
         !recovered.contains_block(&blocks[0]),
@@ -875,7 +875,7 @@ async fn small_tti_hit_is_checkpointed_and_bad_snapshot_does_not_drop_data() {
         .unwrap()
         .access(&block)
         .unwrap()
-        .restore(crate::eviction::access_millis() - 10_000);
+        .restore(crate::clock::access_millis() - 10_000);
     w.serve_versioned(&request(), &Version::new("v1"), 3072)
         .await
         .unwrap();
@@ -904,7 +904,7 @@ async fn small_tti_hit_is_checkpointed_and_bad_snapshot_does_not_drop_data() {
     let mut corrupt = std::fs::read(&path).unwrap();
     *corrupt.last_mut().unwrap() ^= 1;
     std::fs::write(path, corrupt).unwrap();
-    let before = crate::eviction::access_millis();
+    let before = crate::clock::access_millis();
     let (_, w) = runtime(dir.path(), false, false);
     assert!(
         w.small
@@ -939,7 +939,7 @@ async fn small_tti_hit_is_checkpointed_and_bad_snapshot_does_not_drop_data() {
             .access(&block)
             .unwrap()
             .last_access()
-            <= crate::eviction::access_millis()
+            <= crate::clock::access_millis()
     );
 }
 
@@ -1156,7 +1156,7 @@ async fn small_tti_periodic_and_shutdown_checkpoint_without_paged_cache() {
         w.write_object(&object(), data()).await.unwrap();
         let block = id(&w);
         let small = w.small.as_ref().unwrap();
-        let initial = crate::eviction::access_millis() - 60_000;
+        let initial = crate::clock::access_millis() - 60_000;
         small.access(&block).unwrap().restore(initial);
 
         let completed = w.metrics.registry.counter(
@@ -2121,8 +2121,8 @@ async fn exact_ranges_recover_and_participate_in_tti_and_explicit_eviction() {
         .unwrap()
         .access(&unit)
         .unwrap()
-        .restore(crate::eviction::access_millis() - 1000);
-    w.gc_small_idle_at(crate::eviction::access_millis()).await;
+        .restore(crate::clock::access_millis() - 1000);
+    w.gc_small_idle_at(crate::clock::access_millis()).await;
     assert!(!w.small.as_ref().unwrap().contains(&unit));
     w.serve_exact(&request(), &Version::new("v1"), 2 << 20)
         .await
@@ -2143,7 +2143,7 @@ async fn exact_range_access_age_survives_checkpoint_and_restart() {
     w.serve_exact(&request(), &Version::new("v1"), 2 << 20)
         .await
         .unwrap();
-    let age = crate::eviction::access_millis() - 1234;
+    let age = crate::clock::access_millis() - 1234;
     let small = w.small.as_ref().unwrap();
     small.access(&unit).unwrap().restore(age);
     small.checkpoint_access(None, None).await.unwrap();
@@ -2308,7 +2308,7 @@ async fn exact_range_admission_and_hits_survive_incremental_access_recovery() {
     small
         .access(&unit)
         .unwrap()
-        .restore(crate::eviction::access_millis() - 30_000);
+        .restore(crate::clock::access_millis() - 30_000);
     small.checkpoint_access(None, None).await.unwrap();
     worker
         .serve_exact(&request, &version, 2 << 20)
@@ -2368,7 +2368,7 @@ async fn recovered_exact_hits_keep_coexisting_ordinary_blocks_active() {
         .await
         .unwrap();
     let unit = exact_unit(&request);
-    let age = crate::eviction::access_millis() - 1234;
+    let age = crate::clock::access_millis() - 1234;
     let small = worker.small.as_ref().unwrap();
     small.access(&unit).unwrap().restore(age);
     small.checkpoint_access(None, None).await.unwrap();
@@ -2507,7 +2507,7 @@ async fn compact_exact_idle_eviction_preserves_coexisting_l1_page() {
     let l1_bytes = worker.l1.get_page(exact.block(), page).unwrap();
 
     worker
-        .gc_small_idle_at(crate::eviction::access_millis() + worker.current_tti_ms() + 1)
+        .gc_small_idle_at(crate::clock::access_millis() + worker.current_tti_ms() + 1)
         .await;
     assert!(!small.contains(&exact));
     assert_eq!(worker.l1.get_page(exact.block(), page), Some(l1_bytes));
@@ -2713,7 +2713,7 @@ rate_limits = {{ enabled = false }}
     };
     worker.write_object(&object(), data()).await.unwrap();
     let block = id(&worker);
-    let now = crate::eviction::access_millis();
+    let now = crate::clock::access_millis();
     worker
         .small
         .as_ref()

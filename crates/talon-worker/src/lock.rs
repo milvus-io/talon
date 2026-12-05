@@ -7,3 +7,14 @@ pub(crate) fn uncontended<T>(result: std::sync::TryLockResult<T>) -> Option<T> {
         acquired => Some(acquired.unwrap()),
     }
 }
+
+pub(crate) fn read_for_unlink<T>(
+    lock: &std::sync::RwLock<T>,
+    nonblocking: bool,
+) -> Option<std::sync::RwLockReadGuard<'_, T>> {
+    if nonblocking {
+        uncontended(lock.try_read())
+    } else {
+        Some(lock.read().unwrap())
+    }
+}

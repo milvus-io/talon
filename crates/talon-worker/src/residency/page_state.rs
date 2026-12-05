@@ -92,3 +92,7 @@ impl PageRow<'_> {
         self.state.load(Ordering::Relaxed) & RETRY != 0
     }
 }
+
+pub(crate) fn expired(last: Option<u64>, now: u64, tti: u64) -> bool {
+    last.map_or(true, |last| now.saturating_sub(last) > tti)
+}

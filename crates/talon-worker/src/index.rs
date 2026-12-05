@@ -13,25 +13,28 @@
 //! locking the entry. Removal/replacement retires the old entry under its write
 //! lock, so writers racing with retirement retry their lookup.
 use crate::block_key::{BlockIdentity, BlockKey};
-use crate::catalog::{DiskId, StoreKind};
-use crate::small_store::key::{SmallIdentity, SmallRef};
+use crate::residency::packed::key::{SmallIdentity, SmallRef};
+use crate::storage_address::{DiskId, StoreKind};
 
 mod catalog;
 mod compact_policy;
 mod directory;
+pub(crate) mod pages;
+mod rows;
 pub(crate) use directory::{Directory, PagedAccessRecovery};
+#[cfg(test)]
+pub(crate) use rows::take_page_rows_visited;
+pub(crate) use rows::{BlockRows, Geometry, Operation, Slab};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-use crate::eviction::compact::{CompactPolicy, Pin, Selection, UnitState};
+use crate::residency::compact::{CompactPolicy, Pin, Selection, UnitState};
+use crate::residency::packed::catalog::{AccessHandle, PolicyEntry, PolicyState};
 #[cfg(test)]
-use crate::eviction::CacheUnit;
-use crate::eviction::{
-    AccessHandle, BlockActivity, LegacyBlockActivity, PolicyEntry, PolicyState, SharedUnit,
-    UnitKey, UnitKind,
-};
-use crate::page_lifecycle::{PageEntry, PageReadGuard, PageRows, PageSet, PageTable, PageWork};
+use crate::residency::unit::CacheUnit;
+use crate::residency::unit::{BlockActivity, LegacyBlockActivity, SharedUnit, UnitKey, UnitKind};
+use pages::{PageEntry, PageReadGuard, PageRows, PageSet, PageTable, PageWork};
 
 use talon_core::{BlockForm, BlockId, BlockMeta, PageIndex, PresentBitmap};
 
@@ -64,7 +67,7 @@ pub(crate) enum BlockShape {
 pub struct BlockIndex {
     entries: Arc<RwLock<Directory>>,
     catalog: bool,
-    small: RwLock<Vec<Arc<RwLock<crate::small_store::directory::Directory>>>>,
+    small: RwLock<Vec<Arc<RwLock<crate::residency::packed::catalog::directory::Directory>>>>,
     resident_blocks: AtomicU64,
     resident_bytes: AtomicU64,
     resident_pages: AtomicU64,
@@ -983,7 +986,7 @@ impl BlockIndex {
 
     pub(crate) fn register_small_directory(
         &self,
-        directory: &Arc<RwLock<crate::small_store::directory::Directory>>,
+        directory: &Arc<RwLock<crate::residency::packed::catalog::directory::Directory>>,
     ) {
         let mut small = self.small.write().unwrap();
         if !small.iter().any(|entry| Arc::ptr_eq(entry, directory)) {
@@ -994,7 +997,7 @@ impl BlockIndex {
     fn small_directory(
         &self,
         id: &dyn SmallIdentity,
-    ) -> Option<Arc<RwLock<crate::small_store::directory::Directory>>> {
+    ) -> Option<Arc<RwLock<crate::residency::packed::catalog::directory::Directory>>> {
         self.small
             .read()
             .unwrap()
@@ -1020,7 +1023,7 @@ impl BlockIndex {
 
     pub(crate) fn compact_small_admit(
         &self,
-        unit: &impl crate::eviction::UnitKey,
+        unit: &impl crate::residency::unit::UnitKey,
         bytes: u64,
         clock: bool,
         allow_uninitialized: bool,
@@ -1036,7 +1039,7 @@ impl BlockIndex {
 
     pub(crate) fn compact_small_directories(
         &self,
-    ) -> Vec<Arc<std::sync::RwLock<crate::small_store::directory::Directory>>> {
+    ) -> Vec<Arc<std::sync::RwLock<crate::residency::packed::catalog::directory::Directory>>> {
         self.small.read().unwrap().clone()
     }
     /// Startup-only bulk restoration. Exclusive ownership prevents publication
@@ -1397,20 +1400,9 @@ impl BlockIndex {
         Some((disk_id, PageReads { first, tail }))
     }
 
-    /// Startup only, before serving or starting maintenance. Attach policy
-    /// tokens in place rather than cloning a full snapshot and looking every
-    /// unit up again. Membership stays stable throughout the traversal.
     #[cfg(test)]
-    pub(crate) fn restore_lru(self: &Arc<Self>) -> crate::eviction::Lru {
-        if self.catalog {
-            return crate::eviction::Lru::from_runtime(self.clone(), Vec::new(), self.len(), true);
-        }
-        crate::eviction::Lru::from_recovered(
-            self.clone(),
-            self.restore_policy_units(true),
-            self.len(),
-            true,
-        )
+    pub(crate) fn has_catalog(&self) -> bool {
+        self.catalog
     }
 
     #[cfg(test)]
@@ -1426,11 +1418,11 @@ impl BlockIndex {
             let guard = entry.block.read().unwrap();
             let entry = guard.as_ref().expect("live directory entry");
             let clock =
-                track_clock.then(|| Arc::new(AtomicU64::new(crate::eviction::access_millis())));
+                track_clock.then(|| Arc::new(AtomicU64::new(crate::clock::access_millis())));
             let mut add = |page: Option<PageIndex>, bytes, access| {
                 units.push(RecoveredUnit {
                     independent: false,
-                    unit: crate::eviction::SharedUnit {
+                    unit: crate::residency::unit::SharedUnit {
                         block: entry.meta.id.clone(),
                         kind: page.map_or(UnitKind::Whole, UnitKind::Page),
                     },
@@ -1948,7 +1940,7 @@ impl BlockIndex {
             {
                 return false;
             }
-            entries.remove_sidecar(id, crate::catalog::Operation::DeletePage { page: page.0 });
+            entries.remove_sidecar(id, Operation::DeletePage { page: page.0 });
             return true;
         }
         let cleared = self
@@ -2056,7 +2048,7 @@ impl BlockIndex {
         if let Some((key, geometry)) = entries.sidecar(id) {
             let meta =
                 catalog::metadata(key, geometry, entries.page_size(entries.get(key).unwrap()));
-            entries.remove_sidecar(id, crate::catalog::Operation::DeleteBlock);
+            entries.remove_sidecar(id, Operation::DeleteBlock);
             return Some(meta);
         }
         let cursor = entries.slot(id)?;
@@ -3372,7 +3364,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(removed.form, BlockForm::Paged { .. }));
         });
-        assert_eq!(lifecycle.dirty_summary(), (0, None));
+        assert_eq!(lifecycle.checkpoint_work().dirty_summary(), (0, None));
         assert_eq!(lru.total_bytes(), 4096);
         assert!(lru.evict_to_fit(0).is_empty());
         lru.unpin(&unit);

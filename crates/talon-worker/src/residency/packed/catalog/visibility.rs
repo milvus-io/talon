@@ -1,17 +1,15 @@
-use super::super::{lookup::REFERENCED, StagedSegment};
+use super::super::SegmentReplacement;
 use super::*;
-use crate::eviction::{CacheUnit, PolicyState, SmallEvictionScan};
-use crate::small_store::policy::SmallAccess;
 
 impl Catalog {
-    pub(in crate::small_store) fn compact_totals(&self, stream: usize) -> (u64, usize) {
+    pub(crate) fn compact_totals(&self, stream: usize) -> (u64, usize) {
         self.compact_totals
             .get(&stream)
             .copied()
             .unwrap_or_default()
     }
 
-    pub(in crate::small_store) fn compact_capacity(&self, stream: usize) -> usize {
+    pub(crate) fn compact_capacity(&self, stream: usize) -> usize {
         if self
             .compact_totals
             .get(&stream)
@@ -23,7 +21,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn collect_compact_victims(
+    pub(crate) fn collect_compact_victims(
         &mut self,
         stream: usize,
         clock: &mut usize,
@@ -84,10 +82,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn segment_entries(
-        &self,
-        segment: u64,
-    ) -> Vec<(SmallKey, Location)> {
+    pub(crate) fn segment_entries(&self, segment: u64) -> Vec<(SmallKey, Location)> {
         let Some(meta) = self.segment(segment) else {
             return Vec::new();
         };
@@ -103,7 +98,7 @@ impl Catalog {
             .collect()
     }
 
-    pub(in crate::small_store) fn find_in_stream(
+    pub(crate) fn find_in_stream(
         &self,
         stream: usize,
         id: &dyn SmallIdentity,
@@ -120,7 +115,7 @@ impl Catalog {
         })
     }
 
-    pub(in crate::small_store) fn pending(
+    pub(crate) fn pending(
         &self,
         address: Option<Address>,
         id: &dyn SmallIdentity,
@@ -133,11 +128,11 @@ impl Catalog {
         .then_some(slot)
     }
 
-    pub(in crate::small_store) fn stream_len(&self, stream: usize) -> usize {
+    pub(crate) fn stream_len(&self, stream: usize) -> usize {
         self.live.get(&stream).copied().unwrap_or(0)
     }
 
-    pub(in crate::small_store) fn stream_identity(
+    pub(crate) fn stream_identity(
         &self,
         stream: usize,
         staged: Option<Address>,
@@ -154,7 +149,7 @@ impl Catalog {
         self.retired.get(id).map(|entry| entry.key.clone())
     }
 
-    pub(in crate::small_store) fn stream_location(
+    pub(crate) fn stream_location(
         &self,
         stream: usize,
         id: &dyn SmallIdentity,
@@ -168,10 +163,7 @@ impl Catalog {
             .map(|entry| entry.location.clone())
     }
 
-    pub(in crate::small_store) fn stream_entries(
-        &self,
-        stream: usize,
-    ) -> std::vec::IntoIter<(SmallKey, Location)> {
+    pub(crate) fn stream_entries(&self, stream: usize) -> std::vec::IntoIter<(SmallKey, Location)> {
         let entries: Vec<_> = self
             .files
             .keys()
@@ -196,15 +188,15 @@ impl Catalog {
             .into_iter()
     }
 
-    pub(in crate::small_store) fn replace_segment(
+    pub(crate) fn replace_segment(
         &mut self,
         old: u64,
-        replacement: Option<&StagedSegment>,
+        replacement: Option<SegmentReplacement<'_>>,
         access_persisted: bool,
     ) {
         if let Some(new) = replacement {
-            self.files.insert(new.id, new.segment.file.clone());
-            for (&old_offset, record) in &new.records {
+            self.files.insert(new.id, new.file.clone());
+            for (&old_offset, record) in new.records {
                 let old_address = (old, old_offset);
                 let new_address = (new.id, record.new_offset);
                 let old_slot = self.at(old_address).expect("reconciled source record");
@@ -222,7 +214,7 @@ impl Catalog {
             }
             self.replace_published_segment(old, new.id);
             if let Some(recency) = &mut self.recency {
-                recency.mark_durable(new.id, new.segment.durable_end);
+                recency.mark_durable(new.id, new.durable_end);
             }
         }
         self.retire_segment(old);
@@ -251,11 +243,7 @@ impl Catalog {
         self.lookup.set_flags(new_slot, flags);
     }
 
-    pub(in crate::small_store) fn publish_compact(
-        &mut self,
-        stream: usize,
-        location: &Location,
-    ) -> bool {
+    pub(crate) fn publish_compact(&mut self, stream: usize, location: &Location) -> bool {
         if self.recency.is_none() {
             return false;
         }
@@ -270,7 +258,7 @@ impl Catalog {
         true
     }
 
-    pub(in crate::small_store) fn stage_row(
+    pub(crate) fn stage_row(
         &mut self,
         stream: usize,
         key: &SmallKey,
@@ -282,11 +270,11 @@ impl Catalog {
         let address = (location.segment, location.offset);
         #[cfg(test)]
         if self.at(address).is_none() {
-            self.apply(super::super::journal::Event::Insert {
+            self.apply(Event::Insert {
                 slot: stream,
                 segment: address.0,
                 offset: address.1,
-                record: super::super::journal::Record {
+                record: Record {
                     key: key.clone(),
                     len: location.len,
                     checksum: location.checksum,
@@ -316,7 +304,7 @@ impl Catalog {
         old
     }
 
-    pub(in crate::small_store) fn publish_staged(
+    pub(crate) fn publish_staged(
         &mut self,
         stream: usize,
         id: &dyn SmallIdentity,
@@ -368,7 +356,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn admit_compact(
+    pub(crate) fn admit_compact(
         &mut self,
         stream: usize,
         slot: usize,
@@ -387,7 +375,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn attach_access(
+    pub(crate) fn attach_access(
         &mut self,
         stream: usize,
         staged: Option<Address>,
@@ -413,11 +401,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn remove_row(
-        &mut self,
-        stream: usize,
-        id: &dyn SmallIdentity,
-    ) -> Option<Location> {
+    pub(crate) fn remove_row(&mut self, stream: usize, id: &dyn SmallIdentity) -> Option<Location> {
         if let Some(slot) = self.find_in_stream(stream, id, VISIBLE) {
             let location = self.location(slot);
             let flags = self.lookup.flags(slot) & !VISIBLE;
@@ -441,11 +425,7 @@ impl Catalog {
         Some(location)
     }
 
-    pub(in crate::small_store) fn policy_get(
-        &self,
-        stream: usize,
-        id: &dyn SmallIdentity,
-    ) -> Option<PolicyEntry> {
+    pub(crate) fn policy_get(&self, stream: usize, id: &dyn SmallIdentity) -> Option<PolicyEntry> {
         if let Some(slot) = self.find_in_stream(stream, id, POLICY) {
             if self.compact_streams.contains(&stream) {
                 return Some(self.compact_entry(slot));
@@ -460,7 +440,7 @@ impl Catalog {
         Some(entry)
     }
 
-    pub(in crate::small_store) fn policy_insert(
+    pub(crate) fn policy_insert(
         &mut self,
         stream: usize,
         staged: Option<Address>,
@@ -479,7 +459,7 @@ impl Catalog {
         Some(access)
     }
 
-    pub(in crate::small_store) fn policy_update<T>(
+    pub(crate) fn policy_update<T>(
         &mut self,
         stream: usize,
         id: &dyn SmallIdentity,
@@ -509,7 +489,7 @@ impl Catalog {
         }
     }
 
-    pub(in crate::small_store) fn policy_remove(
+    pub(crate) fn policy_remove(
         &mut self,
         stream: usize,
         id: &dyn SmallIdentity,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::small_store::catalog::{Address, LiveCatalog};
+use crate::residency::packed::catalog::{Address, LiveCatalog};
 use std::io::{BufReader, Read};
 
 const ROWS_PER_BATCH: usize = 512;
@@ -35,7 +35,10 @@ impl SmallObjectStore {
         age: u64,
         scan: usize,
         deletes: usize,
-    ) -> Vec<(CacheUnit, Arc<crate::small_store::policy::SmallAccess>)> {
+    ) -> Vec<(
+        CacheUnit,
+        Arc<crate::residency::packed::catalog::SmallAccess>,
+    )> {
         self.catalog
             .idle_recency_candidates(cursor, now, age, scan, deletes)
     }

@@ -1,29 +1,29 @@
 use super::{Address, LiveCatalog, VISIBLE};
 use crate::lookup::REFERENCED;
-use crate::small_store::key::SmallIdentity;
+use crate::residency::packed::key::SmallIdentity;
 use std::sync::atomic::Ordering::Relaxed;
 
 impl LiveCatalog {
-    pub(in crate::small_store) fn with_catalog_writer<T>(&self, work: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_catalog_writer<T>(&self, work: impl FnOnce() -> T) -> T {
         let _catalog = self.catalog.write().unwrap();
         work()
     }
 
-    pub(in crate::small_store) fn activate_empty(&self) -> std::io::Result<()> {
+    pub(crate) fn activate_empty(&self) -> std::io::Result<()> {
         self.catalog.write().unwrap().activate()
     }
 
-    pub(in crate::small_store) fn applied_lsn(&self) -> u64 {
+    pub(crate) fn applied_lsn(&self) -> u64 {
         self.catalog.read().unwrap().applied_lsn
     }
 
-    pub(in crate::small_store) fn segment_recovery_state(&self, id: u64) -> Option<(bool, usize)> {
+    pub(crate) fn segment_recovery_state(&self, id: u64) -> Option<(bool, usize)> {
         let catalog = self.catalog.read().unwrap();
         let segment = catalog.active_segment(id)?;
         Some((segment.sealed, segment.records.len()))
     }
 
-    pub(in crate::small_store) fn journaled_segment_ids(&self) -> Vec<u64> {
+    pub(crate) fn journaled_segment_ids(&self) -> Vec<u64> {
         self.catalog
             .read()
             .unwrap()
@@ -32,7 +32,7 @@ impl LiveCatalog {
             .collect()
     }
 
-    pub(in crate::small_store) fn segment_slots(&self, id: u64) -> usize {
+    pub(crate) fn segment_slots(&self, id: u64) -> usize {
         self.catalog
             .read()
             .unwrap()
@@ -42,15 +42,15 @@ impl LiveCatalog {
             .slots()
     }
 
-    pub(in crate::small_store) fn compact_recovery_slots(&self) -> usize {
+    pub(crate) fn compact_recovery_slots(&self) -> usize {
         self.catalog.read().unwrap().compact_recovery_slots
     }
 
-    pub(in crate::small_store) fn compact_totals(&self, slot: usize) -> (u64, usize) {
+    pub(crate) fn compact_totals(&self, slot: usize) -> (u64, usize) {
         self.catalog.read().unwrap().compact_totals(slot)
     }
 
-    pub(in crate::small_store) fn recency_started(&self) -> u64 {
+    pub(crate) fn recency_started(&self) -> u64 {
         self.catalog
             .read()
             .unwrap()
@@ -60,11 +60,7 @@ impl LiveCatalog {
             .started
     }
 
-    pub(in crate::small_store) fn seed_unreferenced_age(
-        &self,
-        key: &dyn SmallIdentity,
-        age: u64,
-    ) -> u64 {
+    pub(crate) fn seed_unreferenced_age(&self, key: &dyn SmallIdentity, age: u64) -> u64 {
         let catalog = self.catalog.read().unwrap();
         let slot = catalog.find(key, VISIBLE).unwrap();
         catalog.recency_at(slot).unwrap().1.store(age, Relaxed);
@@ -72,13 +68,13 @@ impl LiveCatalog {
         catalog.revision.load(Relaxed)
     }
 
-    pub(in crate::small_store) fn is_referenced(&self, key: &dyn SmallIdentity) -> bool {
+    pub(crate) fn is_referenced(&self, key: &dyn SmallIdentity) -> bool {
         let catalog = self.catalog.read().unwrap();
         let slot = catalog.find(key, VISIBLE).unwrap();
         catalog.lookup.flags(slot) & REFERENCED != 0
     }
 
-    pub(in crate::small_store) fn dirty_rows(&self) -> Vec<(u64, usize)> {
+    pub(crate) fn dirty_rows(&self) -> Vec<(u64, usize)> {
         let mut offsets = Vec::new();
         let done = self.catalog.read().unwrap().visit_dirty_recency(
             &mut Address::default(),
@@ -93,7 +89,7 @@ impl LiveCatalog {
         offsets
     }
 
-    pub(in crate::small_store) fn first_journal_key(&self) -> crate::small_store::key::SmallKey {
+    pub(crate) fn first_journal_key(&self) -> crate::residency::packed::key::SmallKey {
         self.catalog
             .read()
             .unwrap()
@@ -105,7 +101,7 @@ impl LiveCatalog {
             .key
     }
 
-    pub(in crate::small_store) fn is_relocating(&self, source: u64) -> bool {
+    pub(crate) fn is_relocating(&self, source: u64) -> bool {
         self.catalog.read().unwrap().is_relocating(source)
     }
 }
