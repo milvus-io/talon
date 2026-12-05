@@ -146,6 +146,7 @@ impl AzureCache for BlockReader {
     }
 }
 
+pub mod azure_auth;
 mod mutations;
 mod origin;
 mod reads;

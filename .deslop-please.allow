@@ -55,17 +55,11 @@ field-leak talon_worker::runtime::WorkerRuntime::small_capacity_eviction
 field-leak talon_worker::runtime::stale_gc::PositiveHeads::checked
 field-leak talon_worker::small_store::journal::Journal::readers
 field-leak talon_worker::worker_metrics::WorkerMetrics::registry
-shallow-module talon_core
 shallow-module talon_core::config
 shallow-module talon_fuse::ops
 shallow-module talon_telemetry
 shallow-module talon_transport
 shallow-module talon_uring
-wide-directory crates/talon-backend/src/
-wide-directory crates/talon-cache-client/src/
-wide-directory crates/talon-core/src/
-wide-directory crates/talon-gateway/src/
-wide-directory crates/talon-metadata/src/
 wide-directory crates/talon-worker/src/
 long-file clients/c/src/lib.rs
 long-file clients/rust/src/client.rs

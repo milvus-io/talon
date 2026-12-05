@@ -7,6 +7,11 @@
 //! (reqwest/hyper), tests inject a mock that returns canned responses and
 //! asserts on the constructed [`HttpRequest`].
 
+pub mod delay;
+mod dns;
+pub mod endpoint;
+pub mod reqwest_client;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;

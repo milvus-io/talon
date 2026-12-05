@@ -34,7 +34,7 @@ pub(super) async fn prepare_write_body(
     request: Request,
 ) -> Result<(Vec<(String, String)>, WriteBody), S3RequestError> {
     let payload_hash = payload_declaration(&request)?;
-    if payload_hash == crate::s3_auth::STREAMING_UNSIGNED_TRAILER {
+    if payload_hash == super::s3_auth::STREAMING_UNSIGNED_TRAILER {
         let len = decoded_content_length(request.headers())?;
         let algorithm = declared_trailer_algorithm(request.headers())?;
         let headers = strip_aws_chunked_encoding(mutation_headers(request.headers(), false)?);
@@ -46,7 +46,7 @@ pub(super) async fn prepare_write_body(
         // the payload, so the whole body is verified before the origin is
         // dispatched. A length or checksum mismatch fails closed here as a 4xx
         // rather than a partial object at the origin.
-        let decoded = crate::aws_chunked::decode_aws_chunked(raw, len, algorithm);
+        let decoded = super::aws_chunked::decode_aws_chunked(raw, len, algorithm);
         let spool = spool_decoded(decoded, len).await?;
         return Ok((
             headers,
@@ -124,7 +124,7 @@ fn decoded_content_length(headers: &HeaderMap) -> Result<u64, S3RequestError> {
 /// gateway cannot compute is rejected before dispatch rather than skipped.
 fn declared_trailer_algorithm(
     headers: &HeaderMap,
-) -> Result<Option<crate::aws_chunked::ChecksumAlgorithm>, S3RequestError> {
+) -> Result<Option<super::aws_chunked::ChecksumAlgorithm>, S3RequestError> {
     let Some(value) = headers.get("x-amz-trailer") else {
         return Ok(None);
     };
@@ -132,7 +132,7 @@ fn declared_trailer_algorithm(
         .to_str()
         .map_err(|_| S3RequestError::invalid("InvalidArgument", "x-amz-trailer is invalid"))?;
     // aws-chunked declares exactly one trailer for the flexible checksum.
-    match crate::aws_chunked::ChecksumAlgorithm::from_trailer_name(name) {
+    match super::aws_chunked::ChecksumAlgorithm::from_trailer_name(name) {
         Some(algorithm) => Ok(Some(algorithm)),
         None => Err(S3RequestError::invalid(
             "InvalidRequest",
@@ -149,9 +149,9 @@ async fn spool_decoded<S>(
     expected_len: u64,
 ) -> Result<tempfile::NamedTempFile, S3RequestError>
 where
-    S: Stream<Item = Result<Bytes, crate::aws_chunked::ChunkDecodeError>> + Unpin,
+    S: Stream<Item = Result<Bytes, super::aws_chunked::ChunkDecodeError>> + Unpin,
 {
-    use crate::aws_chunked::ChunkDecodeError;
+    use super::aws_chunked::ChunkDecodeError;
     let spool = tempfile::NamedTempFile::new()
         .map_err(|_| S3RequestError::internal("could not create upload spool"))?;
     let file = spool

@@ -12,18 +12,13 @@
 //! `talon-core`.
 
 pub mod azure;
-pub mod azure_sharedkey;
 pub mod broker;
 pub mod credentials;
-pub mod delay;
-mod dns;
-pub mod endpoint;
 pub mod gcs;
 pub mod http;
 #[cfg(feature = "uring")]
 pub mod monoio_client;
 pub mod origin;
-pub mod reqwest_client;
 pub mod retry;
 pub mod routing;
 pub mod s3;
@@ -41,6 +36,7 @@ mod time {
     pub use tokio::time::{sleep, timeout};
 }
 
+pub use azure::azure_sharedkey;
 pub use azure::{AzureBackend, AzureConfig, AzureCredentials};
 pub use broker::{resolve_azure_broker_sas, BrokerConfig};
 pub use credentials::{
@@ -51,6 +47,7 @@ pub use credentials::{
 pub use delay::{DelayConfig, DelayingHttpClient};
 pub use endpoint::endpoint_host;
 pub use gcs::{GcsBackend, GcsConfig, GcsCredentials};
+pub use http::{delay, endpoint, reqwest_client};
 pub use http::{
     HttpClient, HttpMutationError, HttpRequest, HttpRequestBody, HttpResponse, HttpStreamResponse,
     Method,

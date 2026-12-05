@@ -2,9 +2,7 @@
 
 mod audit;
 mod authorization;
-mod aws_chunked;
 pub mod azure;
-pub mod azure_auth;
 mod cache_mark;
 mod config;
 mod metrics;
@@ -13,8 +11,6 @@ mod origin_metadata;
 mod read_conditions;
 mod runtime;
 pub mod s3;
-pub mod s3_auth;
-mod s3_delete_xml;
 mod tls;
 
 pub use audit::{GatewayAuditSink, SecurityAuditEvent};
@@ -22,6 +18,7 @@ pub use authorization::{
     AuthorizationGrant, AuthorizationPolicy, AuthorizationPolicyError, GatewayAuthenticationError,
     GatewayAuthenticator,
 };
+pub use azure::azure_auth;
 pub use cache_mark::{
     CacheFallback, CacheLookup, CacheMarkError, CachePopulation, EffectiveDecision,
     AZURE_CACHE_MARK_HEADER, S3_CACHE_MARK_HEADER,
@@ -38,6 +35,7 @@ pub use runtime::{
     gateway_router, serve, serve_tls, GatewayReadiness, GatewayRuntime, GatewayTlsServeError,
     REQUEST_ID_HEADER,
 };
+pub use s3::s3_auth;
 pub use tls::{
     GatewayClientAuthConfig, GatewayClientAuthMode, GatewayConnectionInfo, GatewayMtlsIdentity,
     GatewayTlsConfig, GatewayTlsError, GatewayTlsListener,
