@@ -22,8 +22,8 @@ use async_trait::async_trait;
 
 use crate::broker::{self, BrokerConfig, BrokerCredentials, BrokerFetch};
 use crate::credentials::{
-    CredentialsFetch, CredentialsObserver, ProvideBearerToken, ProvideS3Credentials, RefreshPolicy,
-    RefreshingCredentials, S3Credentials, StaticS3Credentials,
+    env_var, CredentialsFetch, CredentialsObserver, ProvideBearerToken, ProvideS3Credentials,
+    RefreshPolicy, RefreshingCredentials, S3Credentials, StaticS3Credentials,
 };
 use crate::gcs::GcpBearerToken;
 use crate::http::{HttpClient, HttpRequest, Method};
@@ -36,6 +36,7 @@ mod s3_compatible;
 #[cfg(test)]
 mod tests;
 
+pub use crate::credentials::EnvFn;
 pub use aws::{AwsInstanceProfile, AwsWebIdentity};
 pub use azure::{AzureManagedIdentity, AzureWorkloadIdentity};
 pub use gcp::GcpMetadataToken;
@@ -49,13 +50,6 @@ use exchange::{
     metadata_http, metadata_origin, read_token,
 };
 use gcp::GcpDefaultCredentials;
-
-/// Environment lookup used by source resolution, injectable for tests.
-pub type EnvFn<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
-
-pub(crate) fn env_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
-}
 
 // --- Source resolution ----------------------------------------------------------
 

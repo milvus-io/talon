@@ -1,4 +1,4 @@
-//! Backend-neutral failures for [`MetadataStore`](crate::MetadataStore).
+//! Backend-neutral failures and opaque revision tokens for [`MetadataStore`](crate::MetadataStore).
 //!
 //! ADR 0003 §7 requires the error model to mirror `ClusterStateStore`'s shape,
 //! with explicit `Compacted` / `WatchLagged` / `Timeout` / `Unavailable`
@@ -20,7 +20,52 @@ use core::fmt;
 use core::time::Duration;
 
 use crate::capability::Capability;
-use crate::revision::StoreRevision;
+
+/// An opaque, backend-issued revision token.
+///
+/// Talon compares these for equality and hands them back to the backend. It
+/// never parses, orders, or arithmetically advances one: etcd revisions are
+/// monotonic integers, but that is a backend detail and other backends need not
+/// share it.
+///
+/// Watch recovery (ADR 0003 §7) depends on receiving the backend's token
+/// unchanged. Capability revisions and write-routing revisions have separate
+/// lifecycles from membership-derived placement versions (§4 and §9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StoreRevision(String);
+
+impl StoreRevision {
+    /// Construct a revision from a non-empty backend token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetadataError::InvalidRevision`] when the token is empty. An
+    /// empty token would silently behave like "from the beginning" in a
+    /// watch resume, which is exactly the case that must surface as an error
+    /// rather than a full replay.
+    pub fn new(value: impl Into<String>) -> MetadataResult<Self> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(MetadataError::InvalidRevision {
+                backend: None,
+                revision: value,
+                detail: "revision must not be empty",
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Borrow the backend token without interpreting it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StoreRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Result alias for metadata-store operations.
 pub type MetadataResult<T> = Result<T, MetadataError>;
@@ -213,6 +258,24 @@ impl MetadataError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_revision_token_is_rejected() {
+        // An empty token would read as "resume from the beginning" instead of
+        // failing, turning a lost position into a silent full replay.
+        let error = StoreRevision::new("").expect_err("empty token must not construct");
+        assert!(matches!(error, MetadataError::InvalidRevision { .. }));
+    }
+
+    #[test]
+    fn a_revision_token_round_trips_unmodified() {
+        // The backend must get back exactly what it issued; Talon never
+        // normalises or reformats the token.
+        let token = "\"etcd-rev-9007199254740993\"";
+        let revision = StoreRevision::new(token).expect("non-empty token");
+        assert_eq!(revision.as_str(), token);
+        assert_eq!(revision.to_string(), token);
+    }
 
     #[test]
     fn an_unsupported_capability_is_never_retryable() {

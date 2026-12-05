@@ -78,13 +78,13 @@ mod transaction;
 
 pub use capability::{Capability, CapabilitySet};
 pub use cluster::{CapabilityRevision, CapabilityState, ClusterCapabilities};
-pub use error::{MetadataBackend, MetadataError, MetadataResult};
+pub use error::{MetadataBackend, MetadataError, MetadataResult, StoreRevision};
 pub use memory::{MemoryMetadataStore, NamespaceSnapshot};
 pub use record::{
     InodeNumber, InodeRecord, LinkCount, LinkTransition, LinkTransitionState, NamespaceId,
     PathIndexEntry,
 };
-pub use revision::{MappingRevision, StoreRevision};
+pub use revision::MappingRevision;
 pub use transaction::{Operation, Precondition, Transaction, TransactionOutcome};
 
 #[cfg(feature = "etcd")]

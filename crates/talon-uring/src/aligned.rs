@@ -1,5 +1,5 @@
 //! Stable download allocations with separate logical and direct-write views.
-use crate::DirectIoAlignment;
+use crate::direct::DirectIoAlignment;
 use bytes::Bytes;
 use monoio::buf::{IoBuf, IoBufMut};
 use std::{
@@ -139,16 +139,7 @@ pub struct AlignedBuf {
 impl AlignedBuf {
     /// Allocate an aligned logical receive window and initialized tail padding.
     pub fn new(len: usize, alignment: DirectIoAlignment) -> io::Result<Self> {
-        let total = alignment
-            .round_len(len)?
-            .checked_add(alignment.memory() - 1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "download too large"))?;
-        let mut allocation = Vec::new();
-        allocation
-            .try_reserve_exact(total)
-            .map_err(|_| io::Error::other("download buffer allocation failed"))?;
-        allocation.resize(total, 0);
-        let start = allocation.as_ptr().align_offset(alignment.memory());
+        let (allocation, start) = alignment.allocate_zeroed(len)?;
         Ok(Self {
             allocation,
             start,

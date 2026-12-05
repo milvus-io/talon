@@ -12,12 +12,11 @@ use serde_json::Value;
 use talon_core::{Backend, BucketConfig};
 
 use crate::credentials::{
-    CredentialsFetch, CredentialsObserver, ProvideBearerToken, ProvideS3Credentials,
-    ProvideSasToken, RefreshPolicy,
+    env_var, CredentialsFetch, CredentialsObserver, EnvFn, ProvideBearerToken,
+    ProvideS3Credentials, ProvideSasToken, RefreshPolicy,
 };
 use crate::gcs::GcpBearerToken;
 use crate::http::{HttpClient, HttpRequest, Method};
-use crate::workload_identity::{env_var, EnvFn};
 use crate::{AzureSas, S3Credentials};
 
 pub use talon_core::BrokerConfig;

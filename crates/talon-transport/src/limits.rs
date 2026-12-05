@@ -1,10 +1,11 @@
 //! Inbound-frame resource limits and a safe framed reader (issue #111).
 //!
 //! The naive accept-loop pattern reads a [`FrameHeader`] and then immediately
-//! allocates `header.length` bytes (up to [`MAX_PAYLOAD_LEN`] = 320 MiB) *before*
-//! checking the message type, with no read timeout. An unauthenticated peer can
-//! advertise a huge length, send nothing, and pin a committed 320 MiB buffer per
-//! connection indefinitely; a handful of connections exhaust memory.
+//! allocates `header.length` bytes (up to [`MAX_PAYLOAD_LEN`](crate::frame::MAX_PAYLOAD_LEN)
+//! = 320 MiB) *before* checking the message type, with no read timeout. An
+//! unauthenticated peer can advertise a huge length, send nothing, and pin a
+//! committed 320 MiB buffer per connection indefinitely; a handful of connections
+//! exhaust memory.
 //!
 //! [`read_frame`] closes that hole:
 //! - it validates the advertised length against a **per-message-type cap**
@@ -23,44 +24,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::frame::{FrameHeader, MsgType, HEADER_LEN, MAX_PAYLOAD_LEN};
+use crate::frame::{FrameHeader, MsgType, HEADER_LEN};
 
-/// Maximum payload for a control-plane frame (bincode `ControlMessage`). These
-/// are small membership/placement messages; 1 MiB is generous and keeps a
-/// control listener from ever committing a data-plane-sized buffer.
-pub const MAX_CONTROL_PAYLOAD_LEN: u32 = talon_core::MAX_CONTROL_PAYLOAD_BYTES as u32;
-
-/// Maximum payload for a `Ping` frame — it carries no payload at all.
-pub const MAX_PING_PAYLOAD_LEN: u32 = 0;
+pub use crate::frame::{max_payload_for, MAX_CONTROL_PAYLOAD_LEN, MAX_PING_PAYLOAD_LEN};
 
 /// Default timeout for reading a single frame (header + payload). A peer that
 /// cannot deliver a frame within this window is dropped.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The maximum accepted payload length for a given message type.
-///
-/// `Get`/`GetRange` data frames may be large (a block), so they keep the
-/// transport maximum. A `Put`/`Delete` *frame* only carries a small bincode
-/// header (the raw object body for a Put streams separately and is length-capped
-/// by the worker, not by this frame limit), so they are capped tightly like
-/// control frames. Ping frames are capped tightly too.
-pub fn max_payload_for(msg_type: MsgType) -> u32 {
-    match msg_type {
-        MsgType::Control => MAX_CONTROL_PAYLOAD_LEN,
-        MsgType::Ping => MAX_PING_PAYLOAD_LEN,
-        MsgType::Put
-        | MsgType::Delete
-        | MsgType::GetCachedRange
-        | MsgType::AdmitCachedBlock
-        | MsgType::GetRangeNamespace
-        | MsgType::GetCachedRangeNamespace
-        | MsgType::GetVersionedRange
-        | MsgType::GetVersionedRangeNamespace
-        | MsgType::GetExactRange
-        | MsgType::GetExactRangeNamespace => MAX_CONTROL_PAYLOAD_LEN,
-        MsgType::Get | MsgType::GetRange => MAX_PAYLOAD_LEN,
-    }
-}
 
 /// Error from [`read_frame`].
 #[derive(Debug, thiserror::Error)]
@@ -175,7 +145,7 @@ impl ConnectionLimit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::Flags;
+    use crate::frame::{Flags, MAX_PAYLOAD_LEN};
 
     fn frame_bytes(msg_type: MsgType, length_override: Option<u32>, payload: &[u8]) -> Vec<u8> {
         let header = FrameHeader {

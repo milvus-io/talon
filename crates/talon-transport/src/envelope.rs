@@ -1,9 +1,11 @@
 //! Request metadata: v2 traces, v3 namespaces, and v4 required broker credentials.
 //! Responses retain their original body.
-use crate::frame::{FrameError, FrameHeader, MsgType, HEADER_LEN};
+use crate::frame::{max_payload_for, FrameError, FrameHeader, HEADER_LEN};
 use std::sync::Arc;
 use talon_core::{BrokerConfig, ValidatedBrokerConfig};
 use talon_telemetry::TraceContext;
+
+pub use crate::frame::supports_v2;
 
 pub const MAX_METADATA_LEN: usize = 1024;
 pub const ENVELOPE_OVERHEAD: u32 = MAX_METADATA_LEN as u32 + 2;
@@ -17,21 +19,6 @@ pub fn overhead(version: u8) -> u32 {
         2 | 3 => ENVELOPE_OVERHEAD,
         _ => 0,
     }
-}
-
-pub fn supports_v2(kind: MsgType) -> bool {
-    matches!(
-        kind,
-        MsgType::Control
-            | MsgType::GetRange
-            | MsgType::GetRangeNamespace
-            | MsgType::GetCachedRange
-            | MsgType::GetCachedRangeNamespace
-            | MsgType::GetVersionedRange
-            | MsgType::GetVersionedRangeNamespace
-            | MsgType::GetExactRange
-            | MsgType::GetExactRangeNamespace
-    )
 }
 
 /// Invalid trace fields discard context without changing the required namespace.
@@ -79,7 +66,7 @@ fn decode_with_broker<'a>(
         return Err(FrameError::InvalidEnvelope);
     }
     let business = &payload[2 + len..];
-    if business.len() > crate::limits::max_payload_for(header.msg_type) as usize {
+    if business.len() > max_payload_for(header.msg_type) as usize {
         return Err(FrameError::InvalidEnvelope);
     }
     let mut rest = &payload[2..2 + len];

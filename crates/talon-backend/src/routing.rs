@@ -363,7 +363,7 @@ impl DefaultBackendResolver {
         }
         validate_bucket_name(request.bucket).map_err(Error::Backend)?;
         let (origin, reserved_origin) =
-            BackendBuildConfig::dynamic(self.backend, broker, &self.defaults)
+            BackendBuildConfig::dynamic(self.backend, broker, self.defaults.s3_path_style)
                 .map_err(Error::Backend)?;
         Ok(Some(RouteBuildConfig {
             bucket: request.bucket.to_owned(),

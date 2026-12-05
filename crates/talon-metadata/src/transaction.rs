@@ -183,7 +183,7 @@ impl Transaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionOutcome {
     /// Revision at which the transaction committed.
-    pub revision: crate::revision::StoreRevision,
+    pub revision: crate::StoreRevision,
     /// Namespace mapping revision after any advance, when one was requested.
     pub mapping_revision: Option<MappingRevision>,
 }

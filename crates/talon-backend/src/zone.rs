@@ -14,9 +14,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::credentials::{env_var, EnvFn};
 use crate::http::{HttpClient, HttpRequest, Method};
 use crate::reqwest_client::ReqwestClient;
-use crate::workload_identity::EnvFn;
 
 /// Standard Kubernetes node label carrying the zone.
 const KUBERNETES_ZONE_LABEL: &str = "topology.kubernetes.io/zone";
@@ -37,14 +37,13 @@ pub struct ResolvedZone {
 /// Never returns an error: a failed lookup logs a warning (status only,
 /// never credentials) and yields an unknown zone.
 pub async fn resolve_zone() -> ResolvedZone {
-    let env = |name: &str| crate::workload_identity::env_var(name);
-    if let Some(zone) = env("TALON_ZONE") {
+    if let Some(zone) = env_var("TALON_ZONE") {
         return ResolvedZone {
             zone: Some(zone),
             source: "env",
         };
     }
-    match kubernetes_node_zone(&env).await {
+    match kubernetes_node_zone(&env_var).await {
         Ok(Some(zone)) => ResolvedZone {
             zone: Some(zone),
             source: "kubernetes",

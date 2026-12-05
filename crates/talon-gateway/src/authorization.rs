@@ -6,26 +6,9 @@ use std::sync::{Arc, RwLock};
 use axum::extract::Request;
 use talon_core::Backend;
 
-use crate::{GatewayAccess, GatewayOperation, GatewayTarget, ProviderProtocol};
-
-/// Identity established by a trusted provider authenticator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthenticatedPrincipal {
-    /// Stable policy identity. This value is never emitted in metrics or audit logs.
-    pub id: String,
-    /// Provider tenant or storage account established from the credential.
-    pub provider_account: String,
-}
-
-impl AuthenticatedPrincipal {
-    /// Construct a trusted principal for insertion into request extensions.
-    pub fn new(id: impl Into<String>, provider_account: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            provider_account: provider_account.into(),
-        }
-    }
-}
+use crate::model::{
+    AuthenticatedPrincipal, GatewayAccess, GatewayOperation, GatewayTarget, ProviderProtocol,
+};
 
 /// Trusted provider credential verifier installed before authorization.
 pub trait GatewayAuthenticator: Send + Sync + 'static {

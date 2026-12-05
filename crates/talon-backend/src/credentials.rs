@@ -13,6 +13,13 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 
+/// Environment lookup used by source resolution, injectable for tests.
+pub type EnvFn<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
+
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// Static S3 credentials. Secrets come from env/config, never logged.
 #[derive(Clone)]
 pub struct S3Credentials {

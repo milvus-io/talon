@@ -8,7 +8,7 @@
 //!
 //! Design constraints (per the issue):
 //! - **Read-only node views.** Membership mutations are registered separately
-//!   by `observability::admin` and use a backend CAS revision.
+//!   by the admin router and use a backend CAS revision.
 //! - **Bounded.** List endpoints page with a hard `limit` cap and stable
 //!   ordering; there is no arbitrary-query or PromQL proxy.
 //! - **Self-describing.** Every response carries the generation time, the
@@ -34,6 +34,8 @@ use talon_core::{NodeHealth, NodeRole, NodeStatus};
 
 use crate::observability::CoordinatorObservability;
 use crate::{ClusterSnapshot, StateStoreError};
+
+pub(crate) mod admin;
 
 /// Hard cap on how many nodes a single list response may return.
 const MAX_PAGE_LIMIT: usize = 500;

@@ -23,9 +23,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::capability::{Capability, CapabilitySet};
-use crate::error::{MetadataBackend, MetadataError, MetadataResult};
+use crate::error::{MetadataBackend, MetadataError, MetadataResult, StoreRevision};
 use crate::record::{InodeNumber, InodeRecord, LinkTransition, NamespaceId, PathIndexEntry};
-use crate::revision::{MappingRevision, StoreRevision};
+use crate::revision::MappingRevision;
 use crate::transaction::{Operation, Precondition, Transaction, TransactionOutcome};
 use crate::{BackendHealth, MetadataStore};
 

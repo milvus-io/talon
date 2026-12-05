@@ -52,6 +52,8 @@ use crate::lock::MutexExt;
 use talon_core::dns_cache::DnsResolver;
 use tokio::{net::TcpStream, runtime::Handle};
 
+pub use crate::deadline::timeout_error;
+
 /// Default maximum idle connections kept per peer address.
 pub const DEFAULT_MAX_IDLE_PER_ADDR: usize = 8;
 
@@ -67,19 +69,6 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default deadline for one full request/response exchange (write, flush, read
 /// the reply) once connected.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Build the `io::Error` a timeout surfaces as.
-///
-/// Timeouts are reported as [`std::io::ErrorKind::TimedOut`] so they flow
-/// through the existing `WorkerError::Io` / `CoordinatorError::Io` paths and
-/// trigger the callers' replica-fallback and placement-refresh logic, exactly
-/// like a connection reset does.
-pub fn timeout_error(what: &str, after: Duration) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!("{what} timed out after {after:?}"),
-    )
-}
 
 /// One idle connection plus the instant it was returned to the pool.
 struct Idle {
