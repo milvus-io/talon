@@ -10,9 +10,8 @@ mod deadline;
 mod discovery;
 pub mod load;
 mod lock;
-pub mod membership_cache;
 pub mod metrics;
-pub mod placement_cache;
+mod placement;
 pub mod pool;
 pub mod range_stream;
 mod read_error;
@@ -27,6 +26,7 @@ pub use load::{LoadError, LoadFailure, LoadResult};
 pub use metrics::{
     NoopZoneReadObserver, ReadStats, ReadStatsSnapshot, ZoneMatch, ZoneReadObserver,
 };
+pub use placement::{membership_cache, placement_cache};
 pub use placement_cache::{Cached, PlacementCache, RefreshReason};
 pub use pool::{ConnectionPool, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT};
 pub use range_stream::{RangeChunkStream, DEFAULT_TRANSFER_CHUNK_BYTES};

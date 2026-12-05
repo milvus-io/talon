@@ -110,7 +110,7 @@ flowchart TD
 | WorkerRuntime 的 fetch_and_commit / fetch_and_commit_pages | 后端取数完成后再提交本地缓存 | GET 成功不代表回填提交成功 |
 | [InFlightLoads](../../crates/talon-worker/src/miss.rs) | 当前保存 LoadKey 到 Notify 的映射，guard drop 清理并唤醒 | 关联必须与实际 flight 生命周期一致 |
 | [RetryingHttpClient](../../crates/talon-backend/src/retry.rs) | 对 HTTP 执行做 timeout、retry、backoff | 逻辑 fetch 与底层 attempt 分层 |
-| [ReqwestClient](../../crates/talon-backend/src/reqwest_client.rs) | send 获取响应后再消费 body；也支持流式返回 | span 不能提前结束于响应头 |
+| [ReqwestClient](../../crates/talon-backend/src/http/reqwest_client.rs) | send 获取响应后再消费 body；也支持流式返回 | span 不能提前结束于响应头 |
 | [PagedBlockStore](../../crates/talon-worker/src/paged_store.rs) | page 写入包含 write_all、sync_all、rename | 本地 I/O 成本必须与网络分开 |
 
 ### 3.2 协议与运行时
@@ -125,7 +125,7 @@ Worker 同时存在 [Tokio handler](../../crates/talon-worker/src/tokio_conn.rs)
 
 ### 3.3 现有观测设施
 
-[talon-core::trace](../../crates/talon-core/src/trace.rs) 提供 RequestId、格式化日志初始化和辅助 span 宏，尚未形成 OTel 传播/导出闭环。可执行程序也各自初始化 fmt subscriber，必须统一处理。
+[talon-core::trace](../../crates/talon-core/src/observability/trace.rs) 提供 RequestId、格式化日志初始化和辅助 span 宏，尚未形成 OTel 传播/导出闭环。可执行程序也各自初始化 fmt subscriber，必须统一处理。
 
 [WorkerObservability](../../crates/talon-worker/src/observability.rs) 已有请求、缓存、后端 fetch、重试、timeout 等指标。[talon-observability](../../crates/talon-observability/src/lib.rs) 主要负责 Prometheus/Grafana 资产及验证。新 tracing 接入不要求替换这些指标。
 
@@ -628,7 +628,7 @@ cache-only miss 属于该操作的预期结果类型，记录 outcome=cache_miss
 | talon-worker/miss.rs | 可选 flight 关联，保持业务 guard 生命周期 |
 | talon-worker/block_store.rs、paged_store.rs | blocking 排队和本地 I/O 明细 |
 | talon-backend/retry.rs | retry/backoff/timeout 原因和 attempt 关联 |
-| talon-backend/reqwest_client.rs | HTTP attempt、响应头、body、流式 drop |
+| talon-backend/http/reqwest_client.rs | HTTP attempt、响应头、body、流式 drop |
 | [talon-backend/src/s3/](../../crates/talon-backend/src/s3/) | 逻辑操作语义、范围校验、S3 request ID |
 | talon-gateway | HTTP parent 提取、origin forwarding、body 生命周期 |
 | talon-worker/main.rs 及其他 binary | provider、layer、配置、shutdown |
@@ -970,7 +970,7 @@ bounded_queue_memory ≤ queue_slots × bounded_max_record_bytes + 固定批处�
 以下入口均以文首 commit 为准；后续实现需重新确认变化，尤其是协议 message types、client API 和 runtime：
 
 - [Workspace 依赖与 MSRV](../../Cargo.toml)
-- [现有 trace helpers](../../crates/talon-core/src/trace.rs)
+- [现有 trace helpers](../../crates/talon-core/src/observability/trace.rs)
 - [Rust SDK](../../clients/rust/src/client.rs)、[C SDK](../../clients/c/src/lib.rs)
 - [BlockReader](../../crates/talon-cache-client/src/block_reader.rs)、[WorkerClient](../../crates/talon-cache-client/src/worker_client.rs)
 - [CoordinatorClient](../../crates/talon-cache-client/src/coordinator_client.rs)、[连接池](../../crates/talon-cache-client/src/pool.rs)
@@ -979,7 +979,7 @@ bounded_queue_memory ≤ queue_slots × bounded_max_record_bytes + 固定批处�
 - [WorkerRuntime](../../crates/talon-worker/src/runtime.rs)、[singleflight](../../crates/talon-worker/src/miss.rs)
 - [Tokio handler](../../crates/talon-worker/src/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/uring_conn.rs)、[ring 启动](../../crates/talon-worker/src/uring_serve.rs)
 - [Whole block store](../../crates/talon-worker/src/block_store.rs)、[paged store](../../crates/talon-worker/src/paged_store.rs)
-- [S3 backend](../../crates/talon-backend/src/s3/mod.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/reqwest_client.rs)
+- [S3 backend](../../crates/talon-backend/src/s3/mod.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/http/reqwest_client.rs)
 - [Worker metrics](https://github.com/milvus-io/talon/blob/81e09496cc13cf270d1f919a56d109f6888b105f/crates/talon-worker/src/observability.rs)、[现有部署资产说明](../../deploy/observability/README.md)
 
 外部规范链接位于对应设计段落，仅用于约束传播、span 和 SDK 使用方式；Talon 专有字段、协议 v2 和预算数值均为本文设计，不是 OpenTelemetry 标准提供的现成功能。

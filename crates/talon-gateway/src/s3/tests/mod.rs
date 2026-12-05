@@ -1,5 +1,5 @@
+use super::s3_delete_xml::MAX_DELETE_OBJECTS_KEYS;
 use super::*;
-use crate::s3_delete_xml::MAX_DELETE_OBJECTS_KEYS;
 use axum::body::to_bytes;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

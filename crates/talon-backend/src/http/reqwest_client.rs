@@ -51,7 +51,7 @@ impl ReqwestClient {
     /// always a fault.
     pub fn new() -> Self {
         let inner = reqwest::Client::builder()
-            .dns_resolver(crate::dns::DnsResolver::shared())
+            .dns_resolver(super::dns::DnsResolver::shared())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_BACKSTOP_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)

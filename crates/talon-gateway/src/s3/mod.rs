@@ -21,9 +21,9 @@ use talon_cache_client::{BlockReader, CacheReadError, FileView, DEFAULT_TRANSFER
 use talon_core::{Backend, ObjectId, Version};
 use tokio::io::AsyncWriteExt;
 
+use self::s3_delete_xml::{parse_delete_objects, DeleteXmlError};
 use crate::authorization::RequestAuthorization;
 use crate::read_conditions::{byte_range, origin_conditions, RangeError};
-use crate::s3_delete_xml::{parse_delete_objects, DeleteXmlError};
 use crate::{
     AuthenticatedPrincipal, EffectiveDecision, FailureReason, GatewayAccess,
     GatewayAccessRequirement, GatewayAdapter, GatewayOperation, GatewayOutcome,
@@ -163,11 +163,14 @@ impl S3Cache for BlockReader {
     }
 }
 
+mod aws_chunked;
 mod multipart;
 mod mutations;
 mod origin;
 mod reads;
 mod response;
+pub mod s3_auth;
+mod s3_delete_xml;
 #[cfg(test)]
 mod tests;
 mod write_body;

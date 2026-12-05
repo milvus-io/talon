@@ -1986,5 +1986,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "broker_live_tests.rs"]
 mod live_tests;

@@ -3,29 +3,24 @@
 //! Shared types, traits, and protocol definitions for the Talon distributed
 //! object store cache. All other Talon crates depend on this crate.
 
-pub mod backend;
-pub mod block;
+mod cluster;
 pub mod config;
-pub mod control_identity;
 #[cfg(feature = "dns-cache")]
 pub mod dns_cache;
 pub mod error;
-pub mod key;
-pub mod metrics;
 pub mod namespace;
 pub mod namespace_policy;
 pub mod namespace_rules;
-pub mod node;
+mod object;
+mod observability;
 pub mod placement;
 pub mod rate_limit;
 mod rate_limit_config;
 pub mod request;
-pub mod status;
-pub mod store;
-pub mod trace;
 
 pub use backend::{AccessScope, BackendStore, ListPage, ListedObject, ObjectStat, ResolvedBackend};
 pub use block::{page_len, BlockForm, BlockMeta, LoadHint, PresentBitmap};
+pub use cluster::{control_identity, node, status, worker_membership};
 pub use config::{
     azure_sas_from_env, gcs_bearer_from_env, parse_bool_value, s3_secret_key_from_env,
     s3_session_token_from_env, BucketConfig, ConfigVar, FuseConfig, FuseConfigPatch,
@@ -45,6 +40,8 @@ pub use namespace::{
 };
 pub use namespace_policy::{ObjectNamespace, ObjectNamespacePolicy};
 pub use node::{NodeId, NodeInfo, NodeRole};
+pub use object::{backend, block, key, store};
+pub use observability::{metrics, trace};
 pub use placement::{cache_membership_epoch, rank_cache_workers, CachePlacementTable};
 pub use rate_limit::{
     Gcra, MetricLimits, RateDecision, RateLimit, RateLimitError, RateLimitPolicy, RateMetric,
@@ -61,8 +58,6 @@ pub use status::{
 };
 pub use store::{BlockHandle, ObjectStore};
 pub use trace::{init_tracing, RequestId};
-
-pub mod worker_membership;
 
 /// Maximum business payload of a control frame. Persistent membership admission
 /// and transport readers share this bound so every legal registry is discoverable.

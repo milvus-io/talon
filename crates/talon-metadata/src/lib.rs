@@ -58,7 +58,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod assignment;
 mod capability;
 mod cluster;
 pub mod contract;
@@ -70,11 +69,10 @@ pub mod flush;
 pub mod link;
 mod memory;
 mod record;
-pub mod recovery;
 mod revision;
 pub mod scrub;
-pub mod shard;
 mod transaction;
+mod write_back;
 
 pub use capability::{Capability, CapabilitySet};
 pub use cluster::{CapabilityRevision, CapabilityState, ClusterCapabilities};
@@ -86,6 +84,7 @@ pub use record::{
 };
 pub use revision::MappingRevision;
 pub use transaction::{Operation, Precondition, Transaction, TransactionOutcome};
+pub use write_back::{assignment, recovery, shard};
 
 #[cfg(feature = "etcd")]
 pub use etcd::{EtcdMetadataConfig, EtcdMetadataStore};

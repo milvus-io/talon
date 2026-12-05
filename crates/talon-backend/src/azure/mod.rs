@@ -39,6 +39,8 @@ use crate::http::{
     Method,
 };
 
+pub mod azure_sharedkey;
+
 /// Percent-encode a query value. `/` is escaped: a listing prefix contains
 /// slashes and an unescaped one would change the request path.
 fn encode_query_value(s: &str) -> String {
@@ -379,10 +381,10 @@ impl AzureBackend {
                 }
             }
             Some(AzureCredentials::SharedKey(key)) => {
-                let date = crate::azure_sharedkey::rfc1123_date(std::time::SystemTime::now());
+                let date = azure_sharedkey::rfc1123_date(std::time::SystemTime::now());
                 req.headers.push(("x-ms-date".to_string(), date));
                 let authorization =
-                    crate::azure_sharedkey::authorization_header(&req, &self.config.account, key)?;
+                    azure_sharedkey::authorization_header(&req, &self.config.account, key)?;
                 req.headers
                     .push(("Authorization".to_string(), authorization));
             }
