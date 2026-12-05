@@ -104,8 +104,8 @@ flowchart TD
 | [Rust Client](../../clients/rust/src/client.rs) 的 read/read_into/read_into_resolved | 缺少 known_stat 时先 stat；跨 block 通过 FuturesUnordered 并发读取 | SDK span 必须覆盖元数据和所有 block 请求 |
 | [BlockReader](../../crates/talon-cache-client/src/block_reader.rs) | placement/membership、副本尝试与刷新 | 每次网络尝试单独关联，不把重试折叠成一次 RPC |
 | [WorkerClient](../../crates/talon-cache-client/src/worker_client.rs) | 连接复用失败后可能重新连接重试 | RPC attempt 包括 checkout、必要连接和完整响应消费 |
-| [Coordinator](../../crates/talon-coordinator/src/main.rs) 的 proxy_to_worker/round_trip_worker | StatObject 代理到 Worker | 控制面必须传播上下文 |
-| [WorkerRuntime](../../crates/talon-worker/src/runtime.rs) 的 serve/serve_range | 解析版本，412 后失效并重新解析、重试 | 区分版本恢复和 HTTP 瞬态重试 |
+| [Coordinator](../../crates/talon-coordinator/src/main/proxy.rs) 的 proxy_to_worker/round_trip_worker | StatObject 代理到 Worker | 控制面必须传播上下文 |
+| [WorkerRuntime 的 serve/serve_range](../../crates/talon-worker/src/runtime/io/read.rs) | 解析版本，412 后失效并重新解析、重试 | 区分版本恢复和 HTTP 瞬态重试 |
 | WorkerRuntime 的 paged_block_range | 连续 leader page 合并为 run，run 有界并发，follower 等待共享加载 | page miss 数不等于 GET 数 |
 | WorkerRuntime 的 fetch_and_commit / fetch_and_commit_pages | 后端取数完成后再提交本地缓存 | GET 成功不代表回填提交成功 |
 | [InFlightLoads](../../crates/talon-worker/src/miss.rs) | 当前保存 LoadKey 到 Notify 的映射，guard drop 清理并唤醒 | 关联必须与实际 flight 生命周期一致 |
@@ -131,7 +131,7 @@ Worker 同时存在 [Tokio handler](../../crates/talon-worker/src/tokio_conn.rs)
 
 ### 3.4 其他读取入口
 
-Gateway 自身可以向 origin 发请求，不能假设所有 S3 GET 都来自 Worker。必须覆盖 [Gateway S3](../../crates/talon-gateway/src/s3.rs)、认证/条件请求、cache-only 访问和原始/预签名流式转发路径。
+Gateway 自身可以向 origin 发请求，不能假设所有 S3 GET 都来自 Worker。必须覆盖 [Gateway S3](../../crates/talon-gateway/src/s3/mod.rs)、认证/条件请求、cache-only 访问和原始/预签名流式转发路径。
 
 C API 的 [talon_read_async](../../clients/c/src/lib.rs) 将任务交给 runtime.spawn，必须在提交线程复制 carrier。Python/Java 需要各自的语言上下文桥接。普通 FUSE 内核请求不会自动传递应用 OTel context；没有额外集成时只能建立 Talon/FUSE 局部 trace。
 
@@ -621,15 +621,15 @@ cache-only miss 属于该操作的预期结果类型，记录 outcome=cache_miss
 | clients/c/src/lib.rs | options/carrier 拷贝、spawn 的 dispatcher/context |
 | talon-cache-client/worker_client.rs、pool.rs | 每次 RPC attempt、checkout/connect、响应完整消费 |
 | talon-cache-client/coordinator_client.rs、block_reader.rs | 控制面传播、placement、retry/replica 关系 |
-| talon-coordinator/main.rs | SERVER span、proxy outbound CLIENT span |
+| talon-coordinator/src/main/[control.rs](../../crates/talon-coordinator/src/main/control.rs)、[proxy.rs](../../crates/talon-coordinator/src/main/proxy.rs) | SERVER span、proxy outbound CLIENT span |
 | talon-transport/frame.rs、codec.rs、data.rs、uring.rs | v1/v2 编解码及有界 carrier |
 | talon-worker/tokio_conn.rs、uring_conn.rs | 请求 scope、早期拒绝、send 和错误终态 |
-| talon-worker/runtime.rs | 版本解析、run/whole 回填、等待、提交摘要 |
+| [talon-worker/src/runtime/io/](../../crates/talon-worker/src/runtime/io/) | 版本解析、run/whole 回填、等待、提交摘要 |
 | talon-worker/miss.rs | 可选 flight 关联，保持业务 guard 生命周期 |
 | talon-worker/block_store.rs、paged_store.rs | blocking 排队和本地 I/O 明细 |
 | talon-backend/retry.rs | retry/backoff/timeout 原因和 attempt 关联 |
 | talon-backend/reqwest_client.rs | HTTP attempt、响应头、body、流式 drop |
-| talon-backend/s3.rs | 逻辑操作语义、范围校验、S3 request ID |
+| [talon-backend/src/s3/](../../crates/talon-backend/src/s3/) | 逻辑操作语义、范围校验、S3 request ID |
 | talon-gateway | HTTP parent 提取、origin forwarding、body 生命周期 |
 | talon-worker/main.rs 及其他 binary | provider、layer、配置、shutdown |
 
@@ -974,12 +974,12 @@ bounded_queue_memory ≤ queue_slots × bounded_max_record_bytes + 固定批处�
 - [Rust SDK](../../clients/rust/src/client.rs)、[C SDK](../../clients/c/src/lib.rs)
 - [BlockReader](../../crates/talon-cache-client/src/block_reader.rs)、[WorkerClient](../../crates/talon-cache-client/src/worker_client.rs)
 - [CoordinatorClient](../../crates/talon-cache-client/src/coordinator_client.rs)、[连接池](../../crates/talon-cache-client/src/pool.rs)
-- [Coordinator 主入口与代理](../../crates/talon-coordinator/src/main.rs)
+- [Coordinator 主入口与代理](../../crates/talon-coordinator/src/main/mod.rs)
 - [FrameHeader](../../crates/talon-transport/src/frame.rs)、[data codec](../../crates/talon-transport/src/data.rs)、[control codec](../../crates/talon-transport/src/codec.rs)
 - [WorkerRuntime](../../crates/talon-worker/src/runtime.rs)、[singleflight](../../crates/talon-worker/src/miss.rs)
 - [Tokio handler](../../crates/talon-worker/src/tokio_conn.rs)、[Monoio handler](../../crates/talon-worker/src/uring_conn.rs)、[ring 启动](../../crates/talon-worker/src/uring_serve.rs)
 - [Whole block store](../../crates/talon-worker/src/block_store.rs)、[paged store](../../crates/talon-worker/src/paged_store.rs)
-- [S3 backend](../../crates/talon-backend/src/s3.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/reqwest_client.rs)
+- [S3 backend](../../crates/talon-backend/src/s3/mod.rs)、[HTTP retry](../../crates/talon-backend/src/retry.rs)、[Reqwest transport](../../crates/talon-backend/src/reqwest_client.rs)
 - [Worker metrics](../../crates/talon-worker/src/observability.rs)、[现有部署资产说明](../../deploy/observability/README.md)
 
 外部规范链接位于对应设计段落，仅用于约束传播、span 和 SDK 使用方式；Talon 专有字段、协议 v2 和预算数值均为本文设计，不是 OpenTelemetry 标准提供的现成功能。
