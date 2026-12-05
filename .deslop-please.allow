@@ -1,12 +1,8 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-module-cycle talon_worker::cache_reset,talon_worker::identity
-module-cycle talon_worker::catalog::codec,talon_worker::catalog::model,talon_worker::catalog::snapshot
-module-cycle talon_worker::small_store::access,talon_worker::small_store::journal,talon_worker::small_store::rings
 tangle talon_cache_client::block_reader::BlockReader,talon_cache_client::range_stream::StreamState
 tangle talon_telemetry::Operation,talon_telemetry::recording::start
 tangle talon_worker::block_key::BlockIdentity,talon_worker::block_key::BlockKey,talon_worker::block_key::BlockRef,talon_worker::residency::packed::key::SmallRef,talon_worker::residency::unit::CacheUnit,talon_worker::residency::unit::UnitKey
-tangle talon_worker::catalog::model::State,talon_worker::catalog::snapshot::Snapshot
 tangle talon_worker::eviction::Inner,talon_worker::eviction::Lru,talon_worker::eviction::LruPin,talon_worker::eviction::PinOwner
 tangle talon_worker::index::BlockIndex,talon_worker::index::PageReads,talon_worker::index::pages::PageReadGuard
 tangle talon_worker::residency::packed::catalog::Access,talon_worker::residency::packed::catalog::AccessHandle,talon_worker::residency::packed::catalog::Catalog,talon_worker::residency::packed::catalog::Location,talon_worker::residency::packed::catalog::PolicyEntry,talon_worker::residency::packed::catalog::Retired,talon_worker::residency::packed::catalog::SmallAccess,talon_worker::residency::packed::catalog::SmallGcCandidate

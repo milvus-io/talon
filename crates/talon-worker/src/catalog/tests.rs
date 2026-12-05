@@ -23,7 +23,7 @@ fn repeated_whole_put_preserves_canonical_identity() {
             .apply(
                 transaction,
                 Record::Begin {
-                    intent: model::Intent {
+                    intent: Intent {
                         store: "whole".into(),
                         block: block(0),
                         operation: Operation::PutWhole { len: 4 },
@@ -348,7 +348,7 @@ fn frozen_snapshot_preserves_pages_and_pending_transaction_ids() {
         )
         .unwrap();
     let begin = || Record::Begin {
-        intent: model::Intent {
+        intent: Intent {
             store: "paged".into(),
             block: block(0),
             operation: Operation::Put { page: 0, len: 16 },
@@ -474,7 +474,7 @@ async fn sibling_begins_share_the_same_disk_id_before_either_completes() {
 fn pending_overlap_index_is_restored_and_cleared_by_transaction() {
     let id = block(0);
     let begin = |store: &str, operation| Record::Begin {
-        intent: model::Intent {
+        intent: Intent {
             store: store.into(),
             block: id.clone(),
             operation,
@@ -590,7 +590,7 @@ fn catalog_publishes_before_retiring_pending_intent() {
         .apply(
             2,
             Record::Begin {
-                intent: model::Intent {
+                intent: Intent {
                     store: "whole".into(),
                     block: id.clone(),
                     operation: Operation::PutWhole { len: 16 },
@@ -765,7 +765,7 @@ async fn large_block_checkpoint_reopens_without_an_oversized_frame() {
     let transaction = handle
         .append(
             Record::Begin {
-                intent: model::Intent {
+                intent: Intent {
                     store: path.into(),
                     block: id.clone(),
                     operation: Operation::DeletePage { page: 0 },
@@ -1497,7 +1497,7 @@ fn whole_geometry_rejects_page_operations_and_malformed_snapshots() {
             .apply(
                 2,
                 Record::Begin {
-                    intent: model::Intent {
+                    intent: Intent {
                         store: "whole".into(),
                         block: block(0),
                         operation,
@@ -1574,7 +1574,7 @@ fn binary_wal_lengths_are_exact_for_every_record_shape() {
         for shard in [None, Some(200)] {
             for disk_id in [None, DiskId::new(17, 200).ok()] {
                 records.push(Record::Begin {
-                    intent: model::Intent {
+                    intent: Intent {
                         store: "paged".into(),
                         block: id.clone(),
                         operation: operation.clone(),
@@ -1629,11 +1629,11 @@ impl Machine for JsonCatalog {
     fn encode(record: &Record) -> std::io::Result<Bytes> {
         serde_json::to_vec(record)
             .map(Bytes::from)
-            .map_err(model::invalid)
+            .map_err(codec::invalid)
     }
 
     fn decode(bytes: &[u8]) -> std::io::Result<Record> {
-        serde_json::from_slice(bytes).map_err(model::invalid)
+        serde_json::from_slice(bytes).map_err(codec::invalid)
     }
 
     fn apply(&mut self, lsn: u64, record: Record) -> std::io::Result<()> {
@@ -1651,7 +1651,7 @@ impl Machine for JsonCatalog {
     }
 
     fn decode_snapshot(bytes: &[u8]) -> std::io::Result<Self::SnapshotRecord> {
-        serde_json::from_slice(bytes).map_err(model::invalid)
+        serde_json::from_slice(bytes).map_err(codec::invalid)
     }
 
     fn restore(&mut self, record: Self::SnapshotRecord) -> std::io::Result<()> {
@@ -1661,7 +1661,7 @@ impl Machine for JsonCatalog {
 
 #[tokio::test]
 async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint() {
-    use model::{Block, Intent, SnapshotRecord};
+    use model::{Block, SnapshotRecord};
     use std::io::Write;
 
     let root = tempfile::tempdir().unwrap();

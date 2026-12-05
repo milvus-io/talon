@@ -4,9 +4,17 @@ mod compact;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+use super::{disk_io, format, invalid, CacheUnit, SmallIdentity};
+use bytes::Bytes;
+use std::collections::HashMap;
 use std::future::Future;
+use std::io::{self, BufReader};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::Instant as TokioInstant;
 
@@ -20,7 +28,21 @@ const LOG_MAGIC: &[u8; 8] = b"TLSL0001";
 const HEADER: u64 = 16;
 const MIN_COMPACT_BYTES: u64 = 1 << 20;
 const WRITE_BYTES: usize = 64 << 10;
-const SHUTDOWN_DELTA_BYTES: u64 = 16 << 20;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestControl {
+    pub fail_access_sync: AtomicBool,
+    pub fail_delta_group: std::sync::atomic::AtomicUsize,
+    pub access_pause: Mutex<Option<Arc<super::tests::AppendPause>>>,
+}
+
+#[cfg(test)]
+impl TestControl {
+    pub(super) async fn pause_access_flush(&self) {
+        super::SegmentStore::pause_compaction(&self.access_pause).await;
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Flush<'a> {
@@ -33,14 +55,14 @@ impl Flush<'_> {
         matches!(self, Self::Periodic(_))
     }
 
-    fn byte_limit(self) -> u64 {
+    pub(super) fn byte_limit(self) -> u64 {
         match self {
             Self::Periodic(_) => u64::MAX,
             Self::Shutdown { bytes, .. } => bytes,
         }
     }
 
-    fn check(self) -> io::Result<()> {
+    pub(super) fn check(self) -> io::Result<()> {
         let stopped = match self {
             Self::Periodic(stop) => stop.is_some_and(|stop| *stop.borrow()),
             Self::Shutdown { deadline, .. } => TokioInstant::now() >= deadline,
@@ -100,6 +122,14 @@ pub(super) struct DiskState {
     full: bool,
 }
 impl DiskState {
+    pub(super) fn start_keyed_snapshot(&mut self) -> io::Result<Vec<u8>> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("access generation exhausted"))?;
+        Ok(header(MAGIC, self.generation))
+    }
+
     pub(super) fn needs_full(self) -> bool {
         self.full
             || self.log_bytes.unwrap_or(0) >= MIN_COMPACT_BYTES.max(self.snapshot_bytes.div_ceil(2))
@@ -296,14 +326,6 @@ impl Persistence {
         self.disk.lock().unwrap().log_bytes.is_some()
     }
 
-    pub(super) fn relocation_bytes(&self, rows: usize) -> usize {
-        if self.has_base() {
-            compact::relocation_bytes(rows)
-        } else {
-            0
-        }
-    }
-
     // Serialize samples with log writes so an older stat cannot replace a newer one.
     async fn refresh_allocated(&self) -> io::Result<()> {
         if !self.allocation_dirty.load(Ordering::Relaxed) {
@@ -390,6 +412,14 @@ fn allocated(root: &std::path::Path) -> io::Result<u64> {
     )
 }
 
+pub(super) fn open_access(path: &std::path::Path) -> io::Result<Option<BufReader<std::fs::File>>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(BufReader::with_capacity(1 << 20, file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn header(magic: &[u8; 8], generation: u64) -> Vec<u8> {
     let mut bytes = magic.to_vec();
     bytes.extend_from_slice(&generation.to_le_bytes());
@@ -428,7 +458,11 @@ fn decode_log(mut bytes: &[u8], ages: &mut HashMap<CacheUnit, u64>) -> io::Resul
     Ok(false)
 }
 
-fn encode(bytes: &mut Vec<u8>, key: &dyn SmallIdentity, last: u64) -> io::Result<()> {
+pub(super) fn encode_keyed_age(
+    bytes: &mut Vec<u8>,
+    key: &dyn SmallIdentity,
+    last: u64,
+) -> io::Result<()> {
     let mut record = last.to_le_bytes().to_vec();
     format::encode_key(&mut record, key)?;
     format::frame(bytes, &record)
@@ -475,228 +509,5 @@ impl Persistence {
         state.full |= apply_ages(ages)?;
         self.record_checkpoint(state);
         Ok(())
-    }
-}
-
-impl SmallObjectStore {
-    /// Startup only, after policy reconstruction. Validate both files before
-    /// applying any ages; corruption gives fresh windows without losing payloads.
-    pub(super) fn restore_access(&self) {
-        let result = self.journal.restore_keyed_access(|ages| {
-            let mut matched = 0;
-            let mut dirty = false;
-            for (id, last) in ages {
-                if let Some(access) = self.lookup_entry(&id)?.and_then(|loc| loc.access) {
-                    access.restore(last);
-                    matched += 1;
-                    // Persist repaired zero/future ages rather than resetting
-                    // their idle window again on every subsequent restart.
-                    dirty |= last == 0 || last > access.last_access();
-                }
-            }
-            let residents: usize = self
-                .streams()
-                .iter()
-                .map(|stream| stream.entries.read().unwrap().len())
-                .sum();
-            // A payload may have sealed after the last access flush. Its fresh
-            // recovery age must be saved even if it is never read again.
-            Ok(dirty || matched < residents)
-        });
-        if let Err(error) = result {
-            tracing::warn!(%error, root = %self.root.display(), "small object access recovery failed; starting fresh idle windows");
-        }
-    }
-
-    /// Startup/configuration only; normal flushes do not walk resident keys.
-    pub(crate) fn enable_access_tracking(&self) -> io::Result<()> {
-        if self.access_dirty.enable() {
-            return Ok(());
-        }
-        if self.has_recency() {
-            self.restore_compact_access();
-            return Ok(());
-        }
-        let restore = self
-            .policy()
-            .map_or(true, |policy| policy.enable_small_clock());
-        for stream in self.streams() {
-            let mut directory = stream.entries.write().unwrap();
-            let entries: Vec<_> = directory.iter().collect();
-            for (key, loc) in entries {
-                if let Some(access) = loc.access {
-                    let access = self.attach_access(key.clone(), access.enable_clock(), false);
-                    directory.attach_access(&key, access);
-                }
-            }
-        }
-        if restore {
-            self.restore_access();
-        }
-        Ok(())
-    }
-
-    pub(crate) fn track_access(&self, id: &(impl SmallStoreKey + ?Sized)) -> io::Result<()> {
-        format::validate_key(&id.view())?;
-        if !self.access_dirty.enabled() {
-            return Ok(());
-        }
-        if self.has_recency() {
-            if let Some(loc) = self.lookup_entry(&id.view())? {
-                loc.touch();
-            }
-            return Ok(());
-        }
-        for stream in self.streams() {
-            let mut entries = stream.entries.write().unwrap();
-            let key = entries
-                .get_key_value(&id.view())
-                .map(|(key, _)| key.clone());
-            if let Some(key) = key {
-                let loc = entries.get(&key).unwrap();
-                if let Some(access) = loc.access {
-                    let access = self.attach_access(key.clone(), access, true);
-                    entries.attach_access(&key, access);
-                }
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn attach_access(&self, key: SmallKey, access: AccessHandle, dirty: bool) -> AccessHandle {
-        let token = self.access_dirty.attach(key, access.clock().clone(), dirty);
-        access.track_small(token)
-    }
-
-    pub(crate) async fn checkpoint_access(
-        self: &Arc<Self>,
-        budget: Option<Arc<crate::background::BackgroundBudget>>,
-        stop: Option<&watch::Receiver<bool>>,
-    ) -> io::Result<()> {
-        let stop = stop.cloned();
-        let store = self.clone();
-        self.tasks
-            .run(async move {
-                store
-                    .flush_access(budget.as_deref(), Flush::Periodic(stop.as_ref()))
-                    .await
-            })
-            .await
-    }
-
-    pub(crate) async fn checkpoint_access_on_shutdown(
-        self: &Arc<Self>,
-        budget: Option<Arc<crate::background::BackgroundBudget>>,
-        deadline: TokioInstant,
-    ) -> io::Result<()> {
-        let store = self.clone();
-        self.tasks
-            .run(async move {
-                store
-                    .flush_access(
-                        budget.as_deref(),
-                        Flush::Shutdown {
-                            deadline,
-                            bytes: SHUTDOWN_DELTA_BYTES,
-                        },
-                    )
-                    .await
-            })
-            .await
-    }
-
-    async fn flush_access(
-        self: &Arc<Self>,
-        budget: Option<&crate::background::BackgroundBudget>,
-        flush: Flush<'_>,
-    ) -> io::Result<()> {
-        let _gate = flush.wait(self.access_checkpoint.lock()).await?;
-        self.enable_access_tracking()?;
-        let result = if self.has_recency() {
-            self.journal.checkpoint_compact_access(budget, flush).await
-        } else {
-            self.checkpoint_keyed_access(budget, flush).await
-        };
-        self.journal.finish_access_checkpoint(flush, result).await
-    }
-
-    async fn checkpoint_keyed_access(
-        self: &Arc<Self>,
-        budget: Option<&crate::background::BackgroundBudget>,
-        flush: Flush<'_>,
-    ) -> io::Result<()> {
-        let prepare = self.clone();
-        let stop = match flush {
-            Flush::Periodic(stop) => stop.cloned(),
-            _ => None,
-        };
-        let shutdown = match flush {
-            Flush::Shutdown { deadline, bytes } => Some((deadline, bytes)),
-            _ => None,
-        };
-        let Some((state, full, bytes)) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let flush = shutdown.map_or(Flush::Periodic(stop.as_ref()), |(deadline, bytes)| {
-                Flush::Shutdown { deadline, bytes }
-            });
-            let (mut state, full) = prepare
-                .journal
-                .prepare_keyed_checkpoint(|| prepare.access_dirty.take_overflow());
-            if full && !flush.allows_full() {
-                return Ok(None);
-            }
-            flush.check()?;
-            let pending = prepare.access_dirty.take_pending();
-            let mut bytes = Vec::new();
-            if full {
-                state.generation = state
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("access generation exhausted"))?;
-                bytes = header(MAGIC, state.generation);
-                for stream in prepare.streams() {
-                    flush.check()?;
-                    let entries: Vec<_> = stream
-                        .entries
-                        .read()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|(key, loc)| {
-                            loc.access.clone().map(|access| (key.clone(), access))
-                        })
-                        .collect();
-                    for (key, access) in entries {
-                        flush.check()?;
-                        encode(&mut bytes, &key, access.sample_small())?;
-                    }
-                }
-            } else {
-                for token in pending {
-                    flush.check()?;
-                    let key = token.consume();
-                    if let Some(last_access) = prepare
-                        .lookup_entry(key)?
-                        .and_then(|loc| loc.access)
-                        .and_then(|access| access.sample_dirty(&token))
-                    {
-                        encode(&mut bytes, key, last_access)?;
-                        if bytes.len() as u64 > flush.byte_limit() {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                    }
-                }
-            }
-            Ok(Some((state, full, Bytes::from(bytes))))
-        })
-        .await
-        .map_err(io::Error::other)??
-        else {
-            return Ok(());
-        };
-        #[cfg(test)]
-        self.journal.control.pause_access_flush().await;
-        self.journal
-            .write_keyed_checkpoint(state, full, bytes, budget, flush)
-            .await
     }
 }

@@ -1,6 +1,11 @@
+use super::super::{
+    journal, AccessHandle, BlockId, IdleRecencyCursor, Location, Lru, SegmentFile, SmallKey,
+    SmallObjectStore,
+};
 use super::*;
 use crate::clock::access_millis;
 use std::path::Path;
+use std::time::Duration;
 use talon_core::{Backend, ObjectId, Version};
 
 fn id(n: usize) -> BlockId {
@@ -299,6 +304,7 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
                 store
                     .journal
                     .control
+                    .access
                     .fail_access_sync
                     .store(true, Ordering::Relaxed);
             }
@@ -731,6 +737,7 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
     store
         .journal
         .control
+        .access
         .fail_delta_group
         .store(2, Ordering::Relaxed);
     assert_eq!(
@@ -746,6 +753,7 @@ async fn compact_delta_keeps_its_durable_prefix_on_byte_bound_or_scheduler_stop(
         store
             .journal
             .control
+            .access
             .fail_delta_group
             .load(Ordering::Relaxed),
         0
@@ -977,7 +985,7 @@ async fn compact_access_resets_legacy_ages_and_rechecks_idle_candidates() {
         put(&store, &key).await;
         store.maintain(true).await.unwrap();
         let mut checkpoint = LEGACY.to_vec();
-        encode(&mut checkpoint, &key, cold).unwrap();
+        encode_keyed_age(&mut checkpoint, &key, cold).unwrap();
         std::fs::write(dir.path().join(FILE), checkpoint).unwrap();
     }
 
@@ -1448,7 +1456,7 @@ fn access_records_preserve_whole_and_exact_range_identities() {
     let shifted = CacheUnit::ExactRange(shifted);
     let mut bytes = Vec::new();
     for (unit, age) in [(&whole, 10), (&exact, 20), (&shifted, 30), (&exact, 15)] {
-        encode(&mut bytes, unit, age).unwrap();
+        encode_keyed_age(&mut bytes, unit, age).unwrap();
     }
     let mut ages = HashMap::new();
     decode(&bytes, &mut ages).unwrap();
@@ -1634,7 +1642,7 @@ async fn legacy_snapshot_migrates_and_log_threshold_compacts() {
     store.maintain(true).await.unwrap();
     let cold = access_millis() - 30_000;
     let mut bytes = LEGACY.to_vec();
-    encode(&mut bytes, &id(0), cold).unwrap();
+    encode_keyed_age(&mut bytes, &id(0), cold).unwrap();
     std::fs::write(dir.path().join(FILE), bytes).unwrap();
     drop(store);
     let store = open(dir.path());
@@ -1899,6 +1907,7 @@ async fn failed_access_relocation_retires_the_copy_before_releasing_its_scope() 
     let journal = &store.journal;
     journal
         .control
+        .access
         .fail_access_sync
         .store(true, Ordering::Relaxed);
     journal

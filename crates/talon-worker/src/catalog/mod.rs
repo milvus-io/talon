@@ -16,7 +16,8 @@ pub(crate) use crate::index::take_page_rows_visited;
 pub(crate) use crate::index::Operation;
 pub(crate) use crate::storage_address::{DiskId, StoreKind};
 use crate::{index::StoredBlock, page_access_store::CacheRootLock};
-use model::{valid_store, LiveModel, Record, State};
+use codec::{Intent, Record};
+use model::{valid_store, LiveModel, State};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -167,7 +168,7 @@ impl Catalog {
             .journal
             .append_with(
                 Record::Begin {
-                    intent: model::Intent {
+                    intent: Intent {
                         store: store.into(),
                         block: block.clone(),
                         operation,
