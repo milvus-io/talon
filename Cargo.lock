@@ -3582,9 +3582,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3873,7 +3873,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "talon-backend"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "talon-c"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "cc",
  "talon-core",
@@ -3928,7 +3928,7 @@ dependencies = [
 
 [[package]]
 name = "talon-cache-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -3947,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "talon-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "talon-coordinator"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "talon-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4014,7 +4014,7 @@ dependencies = [
 
 [[package]]
 name = "talon-fuse"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "talon-gateway"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "talon-journal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "talon-metadata"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "etcd-client",
@@ -4103,7 +4103,7 @@ dependencies = [
 
 [[package]]
 name = "talon-observability"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "talon-python"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "pyo3",
  "talon-rust-client",
@@ -4123,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "talon-rust-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures",
  "talon-backend",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "talon-telemetry"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "talon-transport"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "talon-uring"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -4187,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "talon-worker"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
