@@ -16,10 +16,8 @@ Wheels are `abi3`, so one artifact per platform covers CPython 3.8 and newer:
 |---|---|
 | Linux x86_64 | manylinux 2.28 |
 | Linux aarch64 | manylinux 2.28 |
-| macOS x86_64 | 10.12+ |
-| macOS arm64 | 11.0+ |
 
-Windows is not built, since the worker is Linux-only.
+Talon workers run on Linux, and release wheels are not built for macOS or Windows.
 
 Wheels are built on release tags by the `release wheels` workflow; the per-PR
 job builds and tests a Linux x86_64 wheel as a regression check.
