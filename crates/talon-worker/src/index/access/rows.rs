@@ -12,9 +12,18 @@ use talon_core::PageIndex;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Operation {
-    Put { page: u32, len: u64 },
-    PutWhole { len: u64 },
-    DeletePage { page: u32 },
+    Put {
+        page: u32,
+        len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checksum: Option<u64>,
+    },
+    PutWhole {
+        len: u64,
+    },
+    DeletePage {
+        page: u32,
+    },
     DeleteBlock,
 }
 
@@ -135,6 +144,8 @@ struct SharedPages {
     // Snapshot serialization reads only the geometry.
     states: Vec<PageWord>,
     ages: Vec<PageAge>,
+    // Sparse metadata shares the same snapshot and eviction lifetime as a page.
+    checksums: Option<Arc<BTreeMap<u32, u64>>>,
 }
 
 #[derive(Clone)]
@@ -162,7 +173,7 @@ impl ChunkedPages {
                 .or_insert_with(|| Arc::new(SharedPages::empty(0)));
             Arc::get_mut(chunk)
                 .unwrap()
-                .push(local, bytes, pages.row(at));
+                .push(local, bytes, pages.row(at), pages.checksum(index));
         }
         result
     }
@@ -187,6 +198,7 @@ impl SharedPages {
             rows: PageRows::Compact(Vec::new()),
             states: Vec::new(),
             ages: Vec::new(),
+            checksums: None,
         }
     }
 
@@ -201,17 +213,37 @@ impl SharedPages {
         self.rows.position(start).unwrap_or_else(|at| at)
     }
 
-    fn push(&mut self, index: u32, bytes: u64, row: PageRow<'_>) {
+    fn checksum(&self, index: u32) -> Option<u64> {
+        self.checksums.as_ref()?.get(&index).copied()
+    }
+
+    fn set_checksum(&mut self, index: u32, checksum: Option<u64>) {
+        if let Some(value) = checksum {
+            Arc::make_mut(self.checksums.get_or_insert_with(Arc::default)).insert(index, value);
+        } else if let Some(checksums) = &mut self.checksums {
+            if checksums.contains_key(&index) {
+                let checksums = Arc::make_mut(checksums);
+                checksums.remove(&index);
+                if checksums.is_empty() {
+                    self.checksums = None;
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, index: u32, bytes: u64, row: PageRow<'_>, checksum: Option<u64>) {
         self.rows.put(Err(self.states.len()), index, bytes);
+        self.set_checksum(index, checksum);
         self.states.push(row.state.clone());
         if let Some(age) = row.age {
             self.ages.push(age.clone());
         }
     }
 
-    fn put(&mut self, index: u32, bytes: u64, track_ages: bool) -> bool {
+    fn put(&mut self, index: u32, bytes: u64, track_ages: bool, checksum: Option<u64>) -> bool {
         let position = self.rows.position(index);
         self.rows.put(position, index, bytes);
+        self.set_checksum(index, checksum);
         if let Err(at) = position {
             self.states.insert(at, PageWord::default());
             if track_ages {
@@ -222,6 +254,7 @@ impl SharedPages {
     }
 
     fn remove(&mut self, at: usize) {
+        self.set_checksum(self.rows.at(at).0, None);
         self.rows.remove(at);
         remove_row(&mut self.states, at);
         if !self.ages.is_empty() {
@@ -315,7 +348,14 @@ impl Geometry {
         }
     }
 
-    pub fn new(kind: StoreKind, disk_id: Option<DiskId>, len: u64, index: u32, bytes: u64) -> Self {
+    pub fn new(
+        kind: StoreKind,
+        disk_id: Option<DiskId>,
+        len: u64,
+        index: u32,
+        bytes: u64,
+        checksum: Option<u64>,
+    ) -> Self {
         let len = u32::try_from(len).expect("validated block length");
         let pages = match kind {
             StoreKind::Whole => match CompactPage::new(0, bytes) {
@@ -326,22 +366,25 @@ impl Geometry {
                 },
                 None => Pages::WholeWide(Arc::new((len, bytes, PageWord::default()))),
             },
-            StoreKind::Paged => match InlinePage::new(index, bytes) {
-                Some(page) => Pages::Inline {
-                    len,
-                    page,
-                    state: PageWord::default(),
-                },
-                None => Pages::Multiple(Arc::new(SharedPages {
-                    len,
-                    rows: match CompactPage::new(index, bytes) {
-                        Some(page) => PageRows::Compact(vec![page]),
-                        None => PageRows::Wide(vec![(index, bytes)]),
+            StoreKind::Paged => {
+                match InlinePage::new(index, bytes).filter(|_| checksum.is_none()) {
+                    Some(page) => Pages::Inline {
+                        len,
+                        page,
+                        state: PageWord::default(),
                     },
-                    states: vec![PageWord::default()],
-                    ages: Vec::new(),
-                })),
-            },
+                    None => Pages::Multiple(Arc::new(SharedPages {
+                        len,
+                        rows: match CompactPage::new(index, bytes) {
+                            Some(page) => PageRows::Compact(vec![page]),
+                            None => PageRows::Wide(vec![(index, bytes)]),
+                        },
+                        states: vec![PageWord::default()],
+                        ages: Vec::new(),
+                        checksums: checksum.map(|value| Arc::new(BTreeMap::from([(index, value)]))),
+                    })),
+                }
+            }
         };
         Self { disk_id, pages }
     }
@@ -442,6 +485,17 @@ impl Geometry {
                 let chunk = pages.chunks.get(&base)?;
                 Some(chunk.rows.at(chunk.rows.position(local).ok()?).1)
             }
+        }
+    }
+
+    pub(crate) fn page_checksum(&self, page: u32) -> Option<u64> {
+        match &self.pages {
+            Pages::Multiple(pages) => pages.checksum(page),
+            Pages::Chunked(pages) => {
+                let (base, local) = page_chunk(page);
+                pages.chunks.get(&base)?.checksum(local)
+            }
+            _ => None,
         }
     }
 
@@ -598,7 +652,14 @@ impl Geometry {
         }
     }
 
-    pub fn put(&mut self, len: u64, index: u32, bytes: u64, inline_age: Option<&PageAge>) {
+    pub fn put(
+        &mut self,
+        len: u64,
+        index: u32,
+        bytes: u64,
+        inline_age: Option<&PageAge>,
+        checksum: Option<u64>,
+    ) {
         let len = u32::try_from(len).expect("validated block length");
         if let Pages::Inline {
             len: old_len,
@@ -606,7 +667,7 @@ impl Geometry {
             state,
         } = &mut self.pages
         {
-            if page.index() == index {
+            if page.index() == index && checksum.is_none() {
                 if let Some(replacement) = InlinePage::new(index, bytes) {
                     *old_len = len;
                     *page = replacement;
@@ -620,6 +681,7 @@ impl Geometry {
                 rows: PageRows::Compact(start_pair(old)),
                 states: start_pair(std::mem::take(state)),
                 ages: inline_age.map_or_else(Vec::new, |age| start_pair(age.clone())),
+                checksums: None,
             }));
         }
         if let Pages::Multiple(pages) = &self.pages {
@@ -630,11 +692,24 @@ impl Geometry {
         match &mut self.pages {
             Pages::Multiple(pages) => {
                 let pages = Arc::make_mut(pages);
+                // A changed extent can change the logical length of an old page.
+                if pages.len != len {
+                    pages.checksums = None;
+                }
                 pages.len = len;
-                pages.put(index, bytes, !pages.ages.is_empty());
+                pages.put(index, bytes, !pages.ages.is_empty(), checksum);
             }
             Pages::Chunked(pages) => {
                 let pages = Arc::make_mut(pages);
+                if pages.len != len {
+                    for chunk in pages
+                        .chunks
+                        .values_mut()
+                        .filter(|chunk| chunk.checksums.is_some())
+                    {
+                        Arc::make_mut(chunk).checksums = None;
+                    }
+                }
                 let (base, local) = page_chunk(index);
                 let chunk = pages
                     .chunks
@@ -642,7 +717,7 @@ impl Geometry {
                     .or_insert_with(|| Arc::new(SharedPages::empty(0)));
                 pages.len = len;
                 pages.count +=
-                    usize::from(Arc::make_mut(chunk).put(local, bytes, pages.track_ages));
+                    usize::from(Arc::make_mut(chunk).put(local, bytes, pages.track_ages, checksum));
             }
             _ => unreachable!(),
         }
@@ -673,7 +748,7 @@ impl Geometry {
                 for (base, chunk, first) in pages.chunks_from(0) {
                     for at in first..chunk.states.len() {
                         let (local, bytes) = chunk.rows.at(at);
-                        compact.push(base + local, bytes, chunk.row(at));
+                        compact.push(base + local, bytes, chunk.row(at), chunk.checksum(local));
                     }
                 }
                 self.pages = Pages::Multiple(Arc::new(compact));
@@ -696,7 +771,8 @@ impl Geometry {
         pages.remove(at);
         if pages.states.len() == 1 {
             let (index, bytes) = pages.rows.at(0);
-            if let Some(page) = InlinePage::new(index, bytes) {
+            if let Some(page) = InlinePage::new(index, bytes).filter(|_| pages.checksums.is_none())
+            {
                 if let Some(inline_age) = inline_age {
                     *inline_age = pages.ages.pop().unwrap_or_else(PageAge::unknown);
                 }
@@ -993,9 +1069,9 @@ mod tests {
     fn descending_fills_keep_edits_within_one_bounded_chunk() {
         const COUNT: u32 = 65_536;
         const LEN: u64 = COUNT as u64 * 4096;
-        let mut row = Geometry::new(StoreKind::Paged, None, LEN, COUNT - 1, 4096);
+        let mut row = Geometry::new(StoreKind::Paged, None, LEN, COUNT - 1, 4096, Some(u64::MAX));
         for page in (0..COUNT - 1).rev() {
-            row.put(LEN, page, 4096, None);
+            row.put(LEN, page, 4096, None, None);
         }
         let Pages::Chunked(chunks) = &row.pages else {
             panic!("large block stayed flat")
@@ -1016,6 +1092,9 @@ mod tests {
         assert!(matches!(row.pages, Pages::Multiple(_)));
         assert_eq!(row.page_count(), PAGE_CHUNK / 2);
         assert_eq!(row.allocation(COUNT - 1), Some(4096));
+        assert_eq!(row.page_checksum(COUNT - 1), Some(u64::MAX));
+        row.put(LEN - 1, COUNT - 2, 4096, None, None);
+        assert_eq!(row.page_checksum(COUNT - 1), None);
     }
 
     #[test]
@@ -1034,12 +1113,12 @@ mod tests {
         let handle = rows.get_or_insert(id.clone());
         rows.put(
             handle,
-            Geometry::new(StoreKind::Paged, None, u64::from(u32::MAX), 1, 512),
+            Geometry::new(StoreKind::Paged, None, u64::from(u32::MAX), 1, 512, None),
         );
         let frozen = rows.slabs().next().unwrap();
         let row = rows.geometry_mut(handle, StoreKind::Paged).unwrap();
-        row.put(u64::from(u32::MAX), 1 << 20, 4096, None);
-        row.put(u64::from(u32::MAX), 3, u64::MAX, None);
+        row.put(u64::from(u32::MAX), 1 << 20, 4096, None, None);
+        row.put(u64::from(u32::MAX), 3, u64::MAX, None, None);
         assert!(row
             .pages_after(None)
             .eq([(1, 512), (3, u64::MAX), (1 << 20, 4096)]));
@@ -1057,7 +1136,10 @@ mod tests {
         rows.release(&id);
         assert!(rows.handle(&id).is_none());
         assert_eq!(rows.get_or_insert(id), handle);
-        rows.put(handle, Geometry::new(StoreKind::Paged, None, 16, 2, 0));
+        rows.put(
+            handle,
+            Geometry::new(StoreKind::Paged, None, 16, 2, 0, None),
+        );
         assert!(rows
             .geometry(handle, StoreKind::Paged)
             .unwrap()

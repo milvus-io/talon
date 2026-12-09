@@ -270,15 +270,17 @@ async fn exchange<IO: OriginIo>(
     request: HttpRequest,
     download: Option<&talon_uring::Download>,
 ) -> Result<(HttpResponse, bool), String> {
-    let range_bound = request.headers.iter().find_map(|(name, value)| {
+    let range = request.headers.iter().find_map(|(name, value)| {
         if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("x-ms-range") {
             return None;
         }
         let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
-        let start: usize = start.parse().ok()?;
-        let end: usize = end.parse().ok()?;
-        end.checked_sub(start)?.checked_add(1)
+        let start: u64 = start.parse().ok()?;
+        let end: u64 = end.parse().ok()?;
+        let len = usize::try_from(end.checked_sub(start)?.checked_add(1)?).ok()?;
+        Some((start, len))
     });
+    let get = matches!(request.method, Method::Get);
     let method = match request.method {
         Method::Get => http::Method::GET,
         Method::Head => http::Method::HEAD,
@@ -353,15 +355,19 @@ async fn exchange<IO: OriginIo>(
     let body = if no_body {
         bytes::Bytes::new()
     } else {
+        let range = range.filter(|_| parts.status.is_success());
+        let checksums = match (get, download, range) {
+            (true, Some(download), Some((offset, len))) => {
+                IO::page_checksums(download, offset, len, &parts)
+            }
+            _ => None,
+        };
         body::payload(
             io,
             &parts.headers,
-            if parts.status.is_success() {
-                range_bound
-            } else {
-                None
-            },
+            range.map(|(_, len)| len),
             download,
+            checksums,
         )
         .await?
     };

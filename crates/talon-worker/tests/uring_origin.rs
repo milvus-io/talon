@@ -1202,23 +1202,37 @@ fn aligned_http_bodies_and_paged_commits_preserve_payload() {
                 let kind = if chunked { "chunked" } else { "fixed" };
                 for range_header in ["Range", "x-ms-range"] {
                     for len in [4095, 4096, 8192, 12289] {
-                        let response = talon_uring::Download::capture(Some(alignment), async {
-                            Ok::<_, String>(
-                                client
-                                    .execute(HttpRequest::new(
-                                        Method::Get,
-                                        format!("{scheme}://{}/{kind}/large-{len}", origin.address),
-                                        vec![(range_header.into(), format!("bytes=0-{}", len - 1))],
-                                    ))
-                                    .await?
-                                    .body,
-                            )
-                        })
+                        let page_size = std::num::NonZeroUsize::new(4096).unwrap();
+                        let response = talon_uring::Download::capture_paged(
+                            Some(alignment),
+                            0,
+                            len,
+                            page_size,
+                            async {
+                                Ok::<_, String>(
+                                    client
+                                        .execute(HttpRequest::new(
+                                            Method::Get,
+                                            format!(
+                                                "{scheme}://{}/{kind}/large-{len}",
+                                                origin.address
+                                            ),
+                                            vec![(
+                                                range_header.into(),
+                                                format!("bytes=0-{}", len - 1),
+                                            )],
+                                        ))
+                                        .await?
+                                        .body,
+                                )
+                            },
+                        )
                         .await
                         .unwrap();
                         assert_eq!(response.as_ptr() as usize % alignment.memory(), 0);
                         let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
                         assert_eq!(&response[..], expected);
+                        assert_eq!(response.slice(0..len.min(4096)).page_checksum(0), None);
                     }
                 }
                 for (page_size, l1_capacity) in [(0, 0), (0, 65536), (4096, 0), (4096, 65536)] {
@@ -1459,6 +1473,75 @@ fn uring_ktls_auto_preserves_tls_and_rejects_untrusted_certificates() {
                 .await
                 .unwrap_err()
                 .contains("certificate"));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires native io_uring and kTLS TLS 1.2 AES128-GCM"]
+fn uring_ktls_tls12_streams_page_checksums() {
+    on_native_ring(async {
+        use rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        use std::num::NonZeroUsize;
+        use xxhash_rust::xxh3::xxh3_64;
+
+        let origin = Origin::start_suite(
+            true,
+            Some(&rustls::version::TLS12),
+            None,
+            None,
+            Some(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+            None,
+        )
+        .await;
+        let client = MonoioClient::with_tls_config(origin.tls.clone())
+            .with_kernel_tls_capabilities(origin.capabilities.clone())
+            .with_tls_mode(TlsMode::Ktls);
+        let root = tempfile::tempdir().unwrap();
+        let alignment = talon_uring::DirectIoAlignment::probe(root.path()).unwrap();
+        let page_size = NonZeroUsize::new(32 * 1024).unwrap();
+        let offset = 65_536_u64;
+        let len = 128 * 1024 + 517;
+        let end = offset + len as u64;
+        let expected: Vec<_> = (offset..end).map(|i| (i % 251) as u8).collect();
+        for kind in ["fixed", "chunked"] {
+            let body = talon_uring::Download::capture_paged(
+                Some(alignment),
+                offset,
+                len,
+                page_size,
+                async {
+                    let response = client
+                        .execute(HttpRequest::new(
+                            Method::Get,
+                            format!("https://{}/{kind}/large-{end}", origin.address),
+                            vec![("Range".into(), format!("bytes={offset}-{}", end - 1))],
+                        ))
+                        .await?;
+                    assert_eq!(response.status, 206);
+                    Ok::<_, String>(response.body)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(&body[..], expected);
+            for (i, expected) in expected.chunks(page_size.get()).enumerate() {
+                let start = i * page_size.get();
+                let page = body.slice(start..start + expected.len());
+                assert_eq!(
+                    page.page_checksum(offset + start as u64),
+                    Some(xxh3_64(expected))
+                );
+                assert_eq!(page.as_ptr(), body.as_ptr().wrapping_add(start));
+                let file = root.path().join(format!("{kind}-{i}"));
+                talon_uring::atomic_write_payload(&file, page, alignment)
+                    .await
+                    .unwrap();
+                let stored = std::fs::read(file).unwrap();
+                assert_eq!(stored.len(), alignment.round_len(expected.len()).unwrap());
+                assert_eq!(&stored[..expected.len()], expected);
+                assert!(stored[expected.len()..].iter().all(|&byte| byte == 0));
+            }
         }
     });
 }

@@ -136,13 +136,25 @@ impl PagedBlockStore {
         page: PageIndex,
         len: u64,
         payload: talon_uring::Payload,
+        checksum: Option<u64>,
     ) -> Result<(u64, Option<DiskId>)> {
         let (catalog, store) = self.catalog.as_ref().unwrap();
+        if checksum.is_some()
+            && payload.len() as u64 != talon_core::page_len(len, self.page_size, page)
+        {
+            return Err(Error::Other(
+                "catalog page checksum has mismatched payload length".into(),
+            ));
+        }
         let transaction = catalog
             .begin(
                 store,
                 id,
-                crate::store::catalog::Operation::Put { page: page.0, len },
+                crate::store::catalog::Operation::Put {
+                    page: page.0,
+                    len,
+                    checksum,
+                },
             )
             .await
             .map_err(catalog_error)?;
@@ -307,7 +319,7 @@ impl PagedBlockStore {
         block_len: u64,
         value: Bytes,
     ) -> Result<()> {
-        self.commit_page_payload(id, page, block_len, value.into())
+        self.commit_page_payload(id, page, block_len, value.into(), None)
             .await
             .map(|_| ())
     }
@@ -318,9 +330,12 @@ impl PagedBlockStore {
         page: PageIndex,
         block_len: u64,
         value: talon_uring::Payload,
+        checksum: Option<u64>,
     ) -> Result<(u64, Option<DiskId>)> {
         if self.catalog.is_some() {
-            return self.commit_catalog_page(id, page, block_len, value).await;
+            return self
+                .commit_catalog_page(id, page, block_len, value, checksum)
+                .await;
         }
         let disk = self.clone();
         let id = id.clone();

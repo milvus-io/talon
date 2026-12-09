@@ -459,12 +459,12 @@ impl Directory {
         id: BlockKey,
         extent: (Option<DiskId>, u64),
         continuation: bool,
-        mut pages: impl Iterator<Item = (u32, u64)>,
+        mut pages: impl Iterator<Item = (u32, u64, Option<u64>)>,
     ) -> io::Result<usize> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
         let (kind, page_size) = store;
         let (disk_id, len) = extent;
-        let (first, bytes) = pages
+        let (first, bytes, checksum) = pages
             .next()
             .ok_or_else(|| invalid("empty snapshot block"))?;
         if disk_id.and_then(|id| DiskId::from_raw(id.raw())).is_none()
@@ -484,17 +484,17 @@ impl Directory {
             {
                 return Err(invalid("invalid/duplicate snapshot page chunk"));
             }
-            for (page, bytes) in std::iter::once((first, bytes)).chain(pages) {
-                previous.put(len, page, bytes, None);
+            for (page, bytes, checksum) in std::iter::once((first, bytes, checksum)).chain(pages) {
+                previous.put(len, page, bytes, None, checksum);
             }
             return Ok(handle.unwrap() as usize - 1);
         }
         if geometry.is_some() {
             return Err(invalid("duplicate snapshot block"));
         }
-        let mut geometry = Geometry::new(kind, disk_id, len, first, bytes);
-        for (page, bytes) in pages {
-            geometry.put(len, page, bytes, None);
+        let mut geometry = Geometry::new(kind, disk_id, len, first, bytes, checksum);
+        for (page, bytes, checksum) in pages {
+            geometry.put(len, page, bytes, None, checksum);
         }
         let handle = handle.unwrap_or_else(|| self.rows.get_or_insert(id));
         self.rows.put(handle, geometry);
@@ -513,7 +513,11 @@ impl Directory {
         self.apply(
             id,
             StoreKind::Paged,
-            &Operation::Put { page: page.0, len },
+            &Operation::Put {
+                page: page.0,
+                len,
+                checksum: None,
+            },
             None,
             Some(allocated),
         );
@@ -600,13 +604,20 @@ impl Directory {
         match (operation, allocated) {
             (Operation::PutWhole { len }, Some(bytes)) => {
                 self.rows
-                    .put(handle, Geometry::new(kind, disk_id, *len, 0, bytes));
+                    .put(handle, Geometry::new(kind, disk_id, *len, 0, bytes, None));
             }
-            (Operation::Put { page, len }, Some(bytes)) => {
+            (
+                Operation::Put {
+                    page,
+                    len,
+                    checksum,
+                },
+                Some(bytes),
+            ) => {
                 if let Some(row) = self.rows.geometry_mut(handle, kind) {
                     debug_assert_eq!(row.disk_id(), disk_id);
                     let age = self.inline_ages.as_ref().and_then(|ages| ages.get(slot));
-                    row.put(*len, *page, bytes, age);
+                    row.put(*len, *page, bytes, age, *checksum);
                 } else {
                     if let Some(age) = self
                         .inline_ages
@@ -615,7 +626,7 @@ impl Directory {
                     {
                         *age = PageAge::unknown();
                     }
-                    let mut geometry = Geometry::new(kind, disk_id, *len, *page, bytes);
+                    let mut geometry = Geometry::new(kind, disk_id, *len, *page, bytes, *checksum);
                     if live_paged && self.page_work.tracking() {
                         geometry.enable_page_ages();
                     }
@@ -822,7 +833,11 @@ mod tests {
             directory.apply(
                 block,
                 StoreKind::Paged,
-                &Operation::Put { page, len: 32 },
+                &Operation::Put {
+                    page,
+                    len: 32,
+                    checksum: None,
+                },
                 None,
                 Some(16),
             );

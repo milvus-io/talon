@@ -367,6 +367,32 @@ impl KtlsStream {
     }
 }
 
+impl super::body::OriginIo for KtlsStream {
+    async fn line(&mut self, output: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+        KtlsStream::line(self, output, limit).await
+    }
+
+    fn page_checksums(
+        download: &talon_uring::Download,
+        offset: u64,
+        len: usize,
+        response: &http::response::Parts,
+    ) -> Option<Box<talon_uring::PageChecksums>> {
+        let checksums = match response.status {
+            http::StatusCode::OK => return download.page_checksums(offset, len, 0),
+            http::StatusCode::PARTIAL_CONTENT => download.page_checksums(offset, len, offset)?,
+            _ => return None,
+        };
+        if let Some(header) = response.headers.get(http::header::CONTENT_RANGE) {
+            let range = crate::http::parse_content_range(header.to_str().ok()?).ok()?;
+            if range.start != offset || range.end - range.start != (len - 1) as u64 {
+                return None;
+            }
+        }
+        Some(checksums)
+    }
+}
+
 impl AsyncReadRent for KtlsStream {
     async fn read<T: IoBufMut>(&mut self, mut buffer: T) -> BufResult<usize, T> {
         if buffer.bytes_total() == 0 || self.closed {
@@ -488,6 +514,7 @@ unsafe impl<T: IoVecBuf> IoBuf for First<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monoio_client::body::OriginIo;
     #[test]
     fn tls12_handoff_never_reuses_a_handshake_nonce() {
         for base in [0, 1, 2, 0xabcdef0123456789, u64::MAX, 1 << 63] {
@@ -498,5 +525,38 @@ mod tests {
                 assert_ne!(before >> 63, (first + RECORD_BUDGET - 1) >> 63);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn checksum_capture_requires_matching_response_range() {
+        use std::num::NonZeroUsize;
+        use talon_uring::Download;
+
+        Download::capture_paged(None, 32, 8, NonZeroUsize::new(4).unwrap(), async {
+            let capture = Download::current().unwrap();
+            for (status, header, expected) in [
+                (206, Some("bytes 32-39/64"), true),
+                (206, Some("bytes 31-38/64"), false),
+                (206, Some("bytes 32-38/64"), false),
+                (206, Some("invalid"), false),
+                (206, None, true),
+                (200, None, true),
+                (201, None, false),
+            ] {
+                let mut response = http::Response::builder().status(status);
+                if let Some(header) = header {
+                    response = response.header(http::header::CONTENT_RANGE, header);
+                }
+                let (parts, ()) = response.body(()).unwrap().into_parts();
+                assert_eq!(
+                    KtlsStream::page_checksums(&capture, 32, 8, &parts).is_some(),
+                    expected,
+                    "status {status}, Content-Range {header:?}"
+                );
+            }
+            Ok::<_, ()>(bytes::Bytes::new())
+        })
+        .await
+        .unwrap();
     }
 }

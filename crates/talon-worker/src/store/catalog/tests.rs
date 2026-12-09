@@ -72,13 +72,14 @@ fn descending_large_page_map_roundtrips_a_frozen_snapshot() {
     let mut id = block(0);
     id.block_size = BLOCK + 2 * PAGE;
     let disk_id = Some(DiskId::new(2, 0).unwrap());
-    let put = |directory: &mut crate::index::access::Directory, page, bytes| {
+    let put = |directory: &mut crate::index::access::Directory, page, bytes, checksum| {
         directory.apply(
             &id,
             StoreKind::Paged,
             &Operation::Put {
                 page,
                 len: u64::from(BLOCK),
+                checksum,
             },
             disk_id,
             Some(bytes),
@@ -87,9 +88,14 @@ fn descending_large_page_map_roundtrips_a_frozen_snapshot() {
     {
         let mut directory = state.live.directory.write().unwrap();
         for page in (0..COUNT).rev() {
-            put(&mut directory, page, u64::from(PAGE));
+            put(
+                &mut directory,
+                page,
+                u64::from(PAGE),
+                (page == 255 || page == COUNT - 1).then_some(u64::from(page)),
+            );
         }
-        put(&mut directory, COUNT + 1, u64::MAX);
+        put(&mut directory, COUNT + 1, u64::MAX, None);
     }
     let frozen = state.snapshot().unwrap();
     {
@@ -101,10 +107,12 @@ fn descending_large_page_map_roundtrips_a_frozen_snapshot() {
             disk_id,
             Some(0),
         );
-        put(&mut directory, 256, 2 * u64::from(PAGE));
+        put(&mut directory, 256, 2 * u64::from(PAGE), Some(9));
         let live = directory.store_geometry(StoreKind::Paged, &id).unwrap();
         assert_eq!(live.allocation(255), None);
         assert_eq!(live.allocation(256), Some(8192));
+        assert_eq!(live.page_checksum(255), None);
+        assert_eq!(live.page_checksum(256), Some(9));
     }
     let mut restored = State::default();
     for bytes in frozen {
@@ -117,6 +125,9 @@ fn descending_large_page_map_roundtrips_a_frozen_snapshot() {
     assert_eq!(row.page_count(), COUNT as usize + 1);
     assert_eq!(row.last_page(), COUNT + 1);
     assert_eq!(row.disk_id(), disk_id);
+    assert_eq!(row.page_checksum(255), Some(255));
+    assert_eq!(row.page_checksum(256), None);
+    assert_eq!(row.page_checksum(COUNT - 1), Some(u64::from(COUNT - 1)));
     assert!(row.pages_after(None).eq((0..COUNT)
         .map(|page| (page, 4096))
         .chain([(COUNT + 1, u64::MAX)])));
@@ -143,6 +154,7 @@ fn range_pins_survive_chunk_promotion_and_exclude_page_deletion() {
             &Operation::Put {
                 page,
                 len: u64::from(id.block_size),
+                checksum: None,
             },
             None,
             Some(4096),
@@ -217,6 +229,7 @@ async fn wide_catalog_block_claim_allows_unrelated_reads_and_durable_publication
                 &Operation::Put {
                     page,
                     len: u64::from(wide.block_size),
+                    checksum: None,
                 },
                 None,
                 Some(4),
@@ -355,7 +368,11 @@ fn frozen_snapshot_preserves_pages_and_pending_transaction_ids() {
         intent: Intent {
             store: "paged".into(),
             block: block(0),
-            operation: Operation::Put { page: 0, len: 16 },
+            operation: Operation::Put {
+                page: 0,
+                len: 16,
+                checksum: None,
+            },
             shard: Some(0),
             disk_id: None,
         },
@@ -433,15 +450,39 @@ async fn sibling_begins_share_the_same_disk_id_before_either_completes() {
     let paged = store(&catalog);
     let key = block(0);
     let first = catalog
-        .begin("paged", &key, Operation::Put { page: 0, len: 16 })
+        .begin(
+            "paged",
+            &key,
+            Operation::Put {
+                page: 0,
+                len: 16,
+                checksum: None,
+            },
+        )
         .await
         .unwrap();
     let sibling = catalog
-        .begin("paged", &key, Operation::Put { page: 1, len: 16 })
+        .begin(
+            "paged",
+            &key,
+            Operation::Put {
+                page: 1,
+                len: 16,
+                checksum: None,
+            },
+        )
         .await
         .unwrap();
     let other = catalog
-        .begin("paged", &block(1), Operation::Put { page: 0, len: 16 })
+        .begin(
+            "paged",
+            &block(1),
+            Operation::Put {
+                page: 0,
+                len: 16,
+                checksum: None,
+            },
+        )
         .await
         .unwrap();
     let disk_id = first.disk_id;
@@ -468,7 +509,15 @@ async fn sibling_begins_share_the_same_disk_id_before_either_completes() {
         b"kept"
     );
     let rebound = catalog
-        .begin("paged", &key, Operation::Put { page: 0, len: 16 })
+        .begin(
+            "paged",
+            &key,
+            Operation::Put {
+                page: 0,
+                len: 16,
+                checksum: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(rebound.disk_id, disk_id);
@@ -486,7 +535,16 @@ fn pending_overlap_index_is_restored_and_cleared_by_transaction() {
             disk_id: None,
         },
     };
-    let put = |page| begin("paged", Operation::Put { page, len: 16 });
+    let put = |page| {
+        begin(
+            "paged",
+            Operation::Put {
+                page,
+                len: 16,
+                checksum: None,
+            },
+        )
+    };
     let mut state = State::default();
     state
         .apply(
@@ -927,7 +985,11 @@ fn many_pending_intents_reconcile_inside_tokio_startup() {
             futures::executor::block_on(catalog.begin(
                 path,
                 &block(n),
-                Operation::Put { page: 0, len: 4 },
+                Operation::Put {
+                    page: 0,
+                    len: 4,
+                    checksum: None,
+                },
             ))
             .unwrap();
         }
@@ -1019,10 +1081,26 @@ async fn scoped_catalogs_share_transaction_admission() {
     }
     let block = block(0);
     let first = catalogs[0]
-        .begin("paged", &block, Operation::Put { page: 0, len: 16 })
+        .begin(
+            "paged",
+            &block,
+            Operation::Put {
+                page: 0,
+                len: 16,
+                checksum: None,
+            },
+        )
         .await
         .unwrap();
-    let second = catalogs[1].begin("paged", &block, Operation::Put { page: 0, len: 16 });
+    let second = catalogs[1].begin(
+        "paged",
+        &block,
+        Operation::Put {
+            page: 0,
+            len: 16,
+            checksum: None,
+        },
+    );
     tokio::pin!(second);
     assert!(futures::poll!(&mut second).is_pending());
     catalogs[0].complete(first, 4096).await.unwrap();
@@ -1053,8 +1131,20 @@ async fn replay_restores_exact_residency_and_allocation_without_listing_data() {
     let policy = index.restore_lru();
     let id = block(0);
     let (first, sibling) = tokio::join!(
-        paged.commit_page_payload(&id, PageIndex(0), 16, Bytes::from_static(b"aaaa").into()),
-        paged.commit_page_payload(&id, PageIndex(2), 16, Bytes::from_static(b"bbbb").into()),
+        paged.commit_page_payload(
+            &id,
+            PageIndex(0),
+            16,
+            Bytes::from_static(b"aaaa").into(),
+            None
+        ),
+        paged.commit_page_payload(
+            &id,
+            PageIndex(2),
+            16,
+            Bytes::from_static(b"bbbb").into(),
+            None
+        ),
     );
     let (first, _) = first.unwrap();
     let (sibling, _) = sibling.unwrap();
@@ -1076,6 +1166,7 @@ async fn replay_restores_exact_residency_and_allocation_without_listing_data() {
             PageIndex(1),
             12,
             Bytes::from_static(b"cccc").into(),
+            None,
         )
         .await
         .unwrap();
@@ -1161,6 +1252,7 @@ async fn shared_slots_keep_store_addresses_and_reused_generations_distinct() {
             PageIndex(1),
             whole_data.len() as u64,
             Bytes::from_static(b"efgh").into(),
+            None,
         )
         .await
         .unwrap();
@@ -1249,7 +1341,15 @@ async fn pending_put_is_cleaned_by_exact_path_including_replaced_page() {
             .await
             .unwrap();
         let id = catalog
-            .begin("paged", &block(0), Operation::Put { page: 0, len: 16 })
+            .begin(
+                "paged",
+                &block(0),
+                Operation::Put {
+                    page: 0,
+                    len: 16,
+                    checksum: None,
+                },
+            )
             .await
             .unwrap();
         let dir = paged.catalog_dir_for(&block(0)).unwrap();
@@ -1279,6 +1379,227 @@ async fn pending_put_is_cleaned_by_exact_path_including_replaced_page() {
         assert_eq!(catalog.recover("paged").unwrap().unwrap().len(), 1);
         assert_eq!(std::fs::read(refill.join("0.page")).unwrap(), b"new!");
     }
+}
+
+#[tokio::test]
+async fn paged_refills_publish_streaming_checksums_through_checkpoint() {
+    use monoio::buf::IoBufMut;
+    use talon_core::{BackendStore, ObjectStat};
+    use talon_transport::data::RangeRequest;
+    use talon_uring::{AlignedBuf, Download};
+    use xxhash_rust::xxh3::xxh3_64;
+
+    struct Origin;
+
+    #[async_trait::async_trait]
+    impl BackendStore for Origin {
+        async fn fetch_range(
+            &self,
+            _: &ObjectId,
+            offset: u64,
+            len: u64,
+        ) -> talon_core::Result<Bytes> {
+            let len = len as usize;
+            let download = Download::current().expect("paged download context");
+            let mut checksums = download.page_checksums(offset, len, offset).unwrap();
+            let mut buffer = AlignedBuf::new(len, download.alignment())?;
+            for (i, bytes) in b"firstail!!"[(offset as usize - 64)..][..len]
+                .chunks(3)
+                .enumerate()
+            {
+                // SAFETY: These disjoint fragments fit in the initialized allocation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buffer.write_ptr().add(i * 3),
+                        bytes.len(),
+                    )
+                };
+                checksums.update(&buffer.as_ref()[i * 3..i * 3 + bytes.len()]);
+                tokio::task::yield_now().await;
+            }
+            Ok(download.finish_body(buffer, len, Some(checksums)))
+        }
+
+        async fn fetch_range_if_match(
+            &self,
+            object: &ObjectId,
+            offset: u64,
+            len: u64,
+            version: Option<&Version>,
+        ) -> talon_core::Result<Bytes> {
+            assert_eq!(version, Some(&Version::new("v1")));
+            self.fetch_range(object, offset, len).await
+        }
+
+        async fn head(&self, _: &ObjectId) -> talon_core::Result<ObjectStat> {
+            Ok(ObjectStat {
+                len: 74,
+                version: Version::new("v1"),
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let catalog = open(root.path());
+    catalog.register("paged", 4).unwrap();
+    let paged = PagedBlockStore::open(root.path().join("paged"), 4)
+        .unwrap()
+        .with_catalog(catalog.clone(), "paged".into());
+    let runtime = crate::WorkerRuntime::new_with_l1(
+        crate::WholeBlockStore::open(root.path().join("whole")).unwrap(),
+        Some(paged),
+        Arc::new(catalog.index(4)),
+        Arc::new(crate::InFlightLoads::new()),
+        Arc::new(Origin),
+        64,
+        1 << 20,
+        0,
+        0,
+        crate::WorkerMetrics::new(1 << 20),
+    );
+    let mut id = block(0);
+    id.offset = 64;
+    let request = RangeRequest {
+        object: id.object.clone(),
+        offset: 68,
+        len: 6,
+    };
+    assert_eq!(&runtime.serve_range(&request).await.unwrap()[..], b"tail!!");
+    runtime.load_block(&id, 10).await.unwrap();
+    let disk_id = catalog.disk_id("paged", &id).unwrap().unwrap();
+    let dir = paged_paths::disk_dir(&root.path().join("paged"), disk_id);
+    let assert_pages = |catalog: &Catalog| {
+        let directory = catalog.live.directory.read().unwrap();
+        let geometry = directory.store_geometry(StoreKind::Paged, &id).unwrap();
+        for (page, data) in [b"firs".as_slice(), b"tail", b"!!"].into_iter().enumerate() {
+            assert_eq!(geometry.page_checksum(page as u32), Some(xxh3_64(data)));
+            assert_eq!(
+                std::fs::read(dir.join(format!("{page}.page"))).unwrap(),
+                data
+            );
+        }
+    };
+    assert_pages(&catalog);
+    drop((runtime, catalog));
+    let catalog = open(root.path());
+    assert_pages(&catalog);
+    catalog.checkpoint().await.unwrap();
+    drop(catalog);
+    assert_pages(&open(root.path()));
+}
+
+#[tokio::test]
+async fn page_checksums_survive_wal_snapshot_and_exact_reconciliation() {
+    let root = tempfile::tempdir().unwrap();
+    let id = block(0);
+    let checksum = |catalog: &Catalog, page| {
+        catalog
+            .live
+            .directory
+            .read()
+            .unwrap()
+            .store_geometry(StoreKind::Paged, &id)
+            .and_then(|geometry| geometry.page_checksum(page))
+    };
+    let catalog = open(root.path());
+    let paged = store(&catalog);
+    paged
+        .commit_page(&id, PageIndex(1), 10, Bytes::from_static(b"base"))
+        .await
+        .unwrap();
+    catalog.checkpoint().await.unwrap();
+    drop((paged, catalog));
+
+    let catalog = open(root.path());
+    let paged = store(&catalog);
+    let invalid = paged
+        .commit_page_payload(
+            &id,
+            PageIndex(2),
+            10,
+            Bytes::from_static(b"too long").into(),
+            Some(3),
+        )
+        .await;
+    assert!(invalid.is_err());
+    assert_eq!(checksum(&catalog, 2), None);
+    for (page, bytes, value) in [(0, b"full".as_slice(), 0), (2, b"tl".as_slice(), u64::MAX)] {
+        paged
+            .commit_page_payload(
+                &id,
+                PageIndex(page),
+                10,
+                Bytes::from_static(bytes).into(),
+                Some(value),
+            )
+            .await
+            .unwrap();
+    }
+    let disk_id = catalog.disk_id("paged", &id).unwrap().unwrap();
+    let dir = paged_paths::disk_dir(paged.root(), disk_id);
+    drop((paged, catalog));
+
+    let assert_resident = |catalog: &Catalog| {
+        assert_eq!(catalog.disk_id("paged", &id).unwrap(), Some(disk_id));
+        assert_eq!(checksum(catalog, 0), Some(0));
+        assert_eq!(checksum(catalog, 1), None);
+        assert_eq!(checksum(catalog, 2), Some(u64::MAX));
+        assert_eq!(std::fs::read(dir.join("0.page")).unwrap(), b"full");
+        assert_eq!(std::fs::read(dir.join("2.page")).unwrap(), b"tl");
+    };
+    let catalog = open(root.path());
+    assert_resident(&catalog);
+    catalog.checkpoint().await.unwrap();
+    drop(catalog);
+
+    let catalog = open(root.path());
+    assert_resident(&catalog);
+    let pending = catalog
+        .begin(
+            "paged",
+            &id,
+            Operation::Put {
+                page: 0,
+                len: 10,
+                checksum: Some(17),
+            },
+        )
+        .await
+        .unwrap();
+    let staged = paged_paths::staged_file(&dir.join("0.page"), pending.id);
+    std::fs::write(&staged, b"new!").unwrap();
+    catalog.checkpoint().await.unwrap();
+    drop((pending, catalog));
+
+    let catalog = open(root.path());
+    let paged = store(&catalog);
+    assert_eq!(catalog.disk_id("paged", &id).unwrap(), Some(disk_id));
+    assert_eq!(checksum(&catalog, 0), None);
+    assert_eq!(checksum(&catalog, 2), Some(u64::MAX));
+    assert!(!staged.exists());
+    assert!(!dir.join("0.page").exists());
+    paged
+        .commit_page(&id, PageIndex(2), 10, Bytes::from_static(b"up"))
+        .await
+        .unwrap();
+    assert_eq!(checksum(&catalog, 2), None);
+    paged
+        .commit_page_payload(
+            &id,
+            PageIndex(2),
+            10,
+            Bytes::from_static(b"up").into(),
+            Some(42),
+        )
+        .await
+        .unwrap();
+    paged.evict_page_async(&id, PageIndex(2)).await.unwrap();
+    drop((paged, catalog));
+    let catalog = open(root.path());
+    assert_eq!(checksum(&catalog, 2), None);
+    assert!(!dir.join("2.page").exists());
+    assert_eq!(std::fs::read(dir.join("1.page")).unwrap(), b"base");
 }
 
 #[tokio::test]
@@ -1490,7 +1811,11 @@ fn whole_geometry_rejects_page_operations_and_malformed_snapshots() {
         )
         .unwrap();
     for operation in [
-        Operation::Put { page: 0, len: 4 },
+        Operation::Put {
+            page: 0,
+            len: 4,
+            checksum: None,
+        },
         Operation::DeletePage { page: 0 },
         Operation::PutWhole { len: 65 },
     ] {
@@ -1567,7 +1892,16 @@ fn binary_wal_lengths_are_exact_for_every_record_shape() {
         Record::Resolve { transaction: 19 },
     ];
     for operation in [
-        Operation::Put { page: 3, len: 16 },
+        Operation::Put {
+            page: 3,
+            len: 16,
+            checksum: None,
+        },
+        Operation::Put {
+            page: 3,
+            len: 16,
+            checksum: Some(u64::MAX),
+        },
         Operation::PutWhole { len: 16 },
         Operation::DeletePage { page: 3 },
         Operation::DeleteBlock,
@@ -1679,7 +2013,11 @@ async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint(
     let intent = |page| Intent {
         store: "paged".into(),
         block: id.clone(),
-        operation: Operation::Put { page, len: 16 },
+        operation: Operation::Put {
+            page,
+            len: 16,
+            checksum: None,
+        },
         shard: Some(shard),
         disk_id: None,
     };
@@ -1765,8 +2103,15 @@ async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint(
     let paged = store(&catalog);
     assert!(!staging.exists());
     assert!(!page_path.join("2.page").exists());
+    let new_checksum = xxhash_rust::xxh3::xxh3_64(b"new!");
     paged
-        .commit_page(&id, PageIndex(2), 16, Bytes::from_static(b"new!"))
+        .commit_page_payload(
+            &id,
+            PageIndex(2),
+            16,
+            Bytes::from_static(b"new!").into(),
+            Some(new_checksum),
+        )
         .await
         .unwrap();
     drop((paged, catalog));
@@ -1803,6 +2148,13 @@ async fn json_catalog_upgrades_in_place_through_mixed_wal_and_binary_checkpoint(
         async move {
             let paged = store(&catalog);
             assert_eq!(catalog.disk_id("paged", &id).unwrap(), Some(disk_id));
+            {
+                let directory = catalog.live.directory.read().unwrap();
+                let geometry = directory.store_geometry(StoreKind::Paged, &id).unwrap();
+                assert_eq!(geometry.page_checksum(0), None);
+                assert_eq!(geometry.page_checksum(1), None);
+                assert_eq!(geometry.page_checksum(2), Some(new_checksum));
+            }
             for (page, expected) in [(0, b"base"), (1, b"tail"), (2, b"new!")] {
                 assert_eq!(
                     paged.get_page_bytes(&id, PageIndex(page), 4).await.unwrap(),

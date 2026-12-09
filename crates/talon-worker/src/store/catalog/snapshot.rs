@@ -19,6 +19,8 @@ const BATCH_ROWS: usize = 1024;
 const MAX_PAYLOAD: usize = 16 << 20;
 const ROW_BYTES: usize = 1 + 2 + 8 + 4 + 8 + 4 + 2 + 2 * 4;
 const PAGE_BYTES: usize = 12;
+const CHECKSUM_BYTES: usize = 8;
+const CHECKSUM_FLAG: u8 = 4;
 const FRAME_HEADER: usize = 5;
 const PREFIX_BYTES: usize = 1 + 2 * 4;
 const SNAPSHOT_PAGES: usize = 1024;
@@ -64,6 +66,7 @@ impl Snapshot {
 
     fn batch(&mut self) -> io::Result<Option<Bytes>> {
         let mut rows = Vec::new();
+        let mut allocations = Vec::new();
         let mut dictionary = Vec::new();
         let mut prefixes = HashMap::new();
         let mut count = 0;
@@ -92,13 +95,34 @@ impl Snapshot {
                     + key.object.bucket.len()
                     + key.object.object_path.len()
                     + key.version.len();
-                let pages = (row.geometry.page_count() - self.written)
+                let max_pages = (row.geometry.page_count() - self.written)
                     .min(SNAPSHOT_PAGES)
                     .min(MAX_PAYLOAD.saturating_sub(FRAME_HEADER + key_bytes) / PAGE_BYTES);
+                allocations.clear();
+                let mut has_checksums = false;
+                let mut row_bytes = key_bytes;
+                for (page, bytes) in row.geometry.pages_after(self.after).take(max_pages) {
+                    let checksum = row.geometry.page_checksum(page);
+                    // Extended rows include one presence byte per page. Charge
+                    // the already collected pages when adding the first hash.
+                    let extra = match (has_checksums, checksum.is_some()) {
+                        (false, false) => 0,
+                        (true, false) => 1,
+                        (false, true) => allocations.len() + 1 + CHECKSUM_BYTES,
+                        (true, true) => 1 + CHECKSUM_BYTES,
+                    };
+                    let next = row_bytes + PAGE_BYTES + extra;
+                    if FRAME_HEADER + next > MAX_PAYLOAD {
+                        break;
+                    }
+                    has_checksums |= checksum.is_some();
+                    row_bytes = next;
+                    allocations.push((page, bytes, checksum));
+                }
+                let pages = allocations.len();
                 if pages == 0 {
                     return Err(invalid("catalog snapshot row exceeds frame limit"));
                 }
-                let row_bytes = key_bytes + PAGE_BYTES * pages;
                 if count != 0 && (count == BATCH_ROWS || expanded + row_bytes > BATCH_BYTES) {
                     break 'batch;
                 }
@@ -113,7 +137,11 @@ impl Snapshot {
                     }
                 };
                 let whole = row.geometry.kind() == Some(StoreKind::Whole);
-                rows.put_u8(u8::from(whole) | (u8::from(self.after.is_some()) << 1));
+                rows.put_u8(
+                    u8::from(whole)
+                        | (u8::from(self.after.is_some()) << 1)
+                        | (u8::from(has_checksums) * CHECKSUM_FLAG),
+                );
                 rows.put_u16_le(prefix_id);
                 rows.put_u64_le(key.offset);
                 rows.put_u32_le(key.block_size);
@@ -122,9 +150,15 @@ impl Snapshot {
                 put_text(&mut rows, suffix);
                 put_text(&mut rows, key.version);
                 rows.put_u16_le(pages as u16);
-                for (page, bytes) in row.geometry.pages_after(self.after).take(pages) {
+                for &(page, bytes, checksum) in &allocations {
                     rows.put_u32_le(page);
                     rows.put_u64_le(bytes);
+                    if has_checksums {
+                        rows.put_u8(u8::from(checksum.is_some()));
+                        if let Some(checksum) = checksum {
+                            rows.put_u64_le(checksum);
+                        }
+                    }
                     self.after = Some(page);
                 }
                 self.written += pages;
@@ -204,7 +238,7 @@ pub(super) struct Row {
     pub(super) id: BlockKey,
     pub(super) disk_id: DiskId,
     pub(super) len: u64,
-    pub(super) pages: Vec<(u32, u64)>,
+    pub(super) pages: Vec<(u32, u64, Option<u64>)>,
 }
 
 pub(super) fn decode(bytes: &[u8]) -> io::Result<Record> {
@@ -257,11 +291,13 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
         });
     }
     let mut expanded = FRAME_HEADER;
+    let expanded_limit = if count == 1 { MAX_PAYLOAD } else { BATCH_BYTES };
     let mut rows = Vec::with_capacity(count);
     let mut path = String::new();
     for _ in 0..count {
         let flags = input.byte()?;
-        if flags > 3 {
+        let has_checksums = flags & CHECKSUM_FLAG != 0;
+        if flags > 7 || (has_checksums && flags & 1 != 0) {
             return Err(invalid("invalid catalog snapshot row flags"));
         }
         let prefix = dictionary
@@ -274,7 +310,8 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
         let suffix = input.string()?;
         let version = input.string()?;
         let pages = usize::from(input.u16()?);
-        if pages == 0 || pages > SNAPSHOT_PAGES || input.0.len() < pages * PAGE_BYTES {
+        let page_bytes = PAGE_BYTES + usize::from(has_checksums);
+        if pages == 0 || pages > SNAPSHOT_PAGES || input.0.len() < pages * page_bytes {
             return Err(invalid("catalog snapshot page chunk bounds"));
         }
         expanded += ROW_BYTES
@@ -283,8 +320,8 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
             + prefix.object_path.len()
             + suffix.len()
             + version.len()
-            + pages * PAGE_BYTES;
-        if expanded > if count == 1 { MAX_PAYLOAD } else { BATCH_BYTES } {
+            + pages * page_bytes;
+        if expanded > expanded_limit {
             return Err(invalid("catalog snapshot expanded batch exceeds limit"));
         }
         path.clear();
@@ -303,10 +340,25 @@ fn decode_rows(input: &mut Input<'_>) -> io::Result<Vec<Row>> {
         for _ in 0..pages {
             let page = input.u32()?;
             let bytes = input.u64()?;
-            if allocations.last().is_some_and(|&(last, _)| page <= last) {
+            if allocations.last().is_some_and(|&(last, _, _)| page <= last) {
                 return Err(invalid("catalog snapshot pages out of order"));
             }
-            allocations.push((page, bytes));
+            let checksum = if has_checksums {
+                match input.byte()? {
+                    0 => None,
+                    1 => {
+                        expanded += CHECKSUM_BYTES;
+                        Some(input.u64()?)
+                    }
+                    _ => return Err(invalid("invalid catalog snapshot checksum presence")),
+                }
+            } else {
+                None
+            };
+            allocations.push((page, bytes, checksum));
+        }
+        if expanded > expanded_limit {
+            return Err(invalid("catalog snapshot expanded batch exceeds limit"));
         }
         rows.push(Row {
             kind: if flags & 1 != 0 {
@@ -354,7 +406,11 @@ mod tests {
             state.live.directory.write().unwrap().apply(
                 &id,
                 StoreKind::Paged,
-                &Operation::Put { page: 0, len: 16 },
+                &Operation::Put {
+                    page: 0,
+                    len: 16,
+                    checksum: None,
+                },
                 DiskId::new(2 + index, 0).ok(),
                 Some(4096),
             );

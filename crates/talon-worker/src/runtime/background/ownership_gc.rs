@@ -631,7 +631,11 @@ mod tests {
             rows.apply(
                 id,
                 StoreKind::Paged,
-                &Operation::Put { page, len: 32 },
+                &Operation::Put {
+                    page,
+                    len: 32,
+                    checksum: None,
+                },
                 None,
                 Some(16),
             );
@@ -917,7 +921,11 @@ mod tests {
                 directory.apply(
                     id,
                     crate::store::catalog::StoreKind::Paged,
-                    &crate::store::catalog::Operation::Put { page: 0, len: 32 },
+                    &crate::store::catalog::Operation::Put {
+                        page: 0,
+                        len: 32,
+                        checksum: None,
+                    },
                     None,
                     Some(16),
                 );
@@ -940,7 +948,11 @@ mod tests {
             directory.apply(
                 &refill,
                 crate::store::catalog::StoreKind::Paged,
-                &crate::store::catalog::Operation::Put { page: 1, len: 32 },
+                &crate::store::catalog::Operation::Put {
+                    page: 1,
+                    len: 32,
+                    checksum: None,
+                },
                 None,
                 Some(16),
             );

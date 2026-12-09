@@ -49,6 +49,7 @@ tracing-opentelemetry = { version = "=0.29.0", default-features = false }
 tracing-subscriber.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+xxhash-rust.workspace = true
 
 [features]
 uring = ["dep:monoio-codec", "dep:libc", "dep:talon-uring", "dep:monoio", "dep:monoio-http", "dep:zeroize", "dep:webpki-roots", "dep:http"]
