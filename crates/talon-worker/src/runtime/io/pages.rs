@@ -121,13 +121,8 @@ impl WorkerRuntime {
                         if !paged.journaled() && runtime.index.has_journaled_pages(&id) {
                             return Ok(());
                         }
-                        let value = bytes.clone();
-                        let checksum = id
-                            .offset
-                            .checked_add(u64::from(page.0) * u64::from(paged.page_size()))
-                            .and_then(|offset| value.page_checksum(offset));
                         let (allocated, disk_id) = paged
-                            .commit_page_payload(&id, page, block_len, value, checksum)
+                            .commit_page_payload(&id, page, block_len, bytes.clone())
                             .await?;
                         if !publishes {
                             runtime.index.publish_page(

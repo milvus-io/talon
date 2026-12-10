@@ -356,18 +356,15 @@ async fn exchange<IO: OriginIo>(
         bytes::Bytes::new()
     } else {
         let range = range.filter(|_| parts.status.is_success());
-        let checksums = match (get, download, range) {
-            (true, Some(download), Some((offset, len))) => {
-                IO::page_checksums(download, offset, len, &parts)
-            }
-            _ => None,
-        };
+        let checksum_range = range.filter(|&(offset, len)| {
+            get && download.is_some() && IO::checksum_response(offset, len, &parts)
+        });
         body::payload(
             io,
             &parts.headers,
             range.map(|(_, len)| len),
             download,
-            checksums,
+            checksum_range,
         )
         .await?
     };

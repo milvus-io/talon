@@ -1232,7 +1232,12 @@ fn aligned_http_bodies_and_paged_commits_preserve_payload() {
                         assert_eq!(response.as_ptr() as usize % alignment.memory(), 0);
                         let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
                         assert_eq!(&response[..], expected);
-                        assert_eq!(response.slice(0..len.min(4096)).page_checksum(0), None);
+                        assert_eq!(
+                            response
+                                .slice(0..len.min(4096))
+                                .page_checksum(0, len.min(4096) as u64),
+                            None
+                        );
                     }
                 }
                 for (page_size, l1_capacity) in [(0, 0), (0, 65536), (4096, 0), (4096, 65536)] {
@@ -1479,7 +1484,7 @@ fn uring_ktls_auto_preserves_tls_and_rejects_untrusted_certificates() {
 
 #[test]
 #[ignore = "requires native io_uring and kTLS TLS 1.2 AES128-GCM"]
-fn uring_ktls_tls12_streams_page_checksums() {
+fn uring_ktls_required_tls12_streams_page_checksums() {
     on_native_ring(async {
         use rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
         use std::num::NonZeroUsize;
@@ -1529,7 +1534,7 @@ fn uring_ktls_tls12_streams_page_checksums() {
                 let start = i * page_size.get();
                 let page = body.slice(start..start + expected.len());
                 assert_eq!(
-                    page.page_checksum(offset + start as u64),
+                    page.page_checksum(offset + start as u64, expected.len() as u64),
                     Some(xxh3_64(expected))
                 );
                 assert_eq!(page.as_ptr(), body.as_ptr().wrapping_add(start));

@@ -2,6 +2,7 @@
 use crate::direct::DirectIoAlignment;
 use bytes::Bytes;
 use monoio::buf::{IoBuf, IoBufMut};
+use monoio::io::{AsyncReadRent, AsyncReadRentExt};
 use std::{
     io,
     num::NonZeroUsize,
@@ -49,7 +50,7 @@ impl Payload {
     }
 
     /// Get the streaming checksum only for this exact page view and object offset.
-    pub fn page_checksum(&self, object_offset: u64) -> Option<u64> {
+    pub fn page_checksum(&self, object_offset: u64, logical_len: u64) -> Option<u64> {
         let checksums = self.checksums.as_ref()?;
         let (backing, _) = self.backing.as_ref()?;
         let offset = usize::try_from(object_offset.checked_sub(checksums.object_offset)?).ok()?;
@@ -63,8 +64,9 @@ impl Payload {
         };
         let start = (self.bytes.as_ptr() as usize).checked_sub(backing.as_ptr() as usize)?;
         (offset % page_size == 0
-            && start.checked_sub(checksums.body_start) == Some(offset)
-            && self.len() == len)
+            && start == offset
+            && self.len() == len
+            && self.len() as u64 == logical_len)
             .then_some(checksum)
     }
 
@@ -92,7 +94,6 @@ impl Payload {
 
 struct PageDigests {
     object_offset: u64,
-    body_start: usize,
     page_size: NonZeroUsize,
     digests: Vec<u64>,
     last_len: usize,
@@ -100,21 +101,15 @@ struct PageDigests {
 
 /// Hashes the requested page run as its payload arrives in wire order.
 /// Owned by one HTTP body attempt. A failed attempt drops all partial state.
-pub struct PageChecksums {
+struct PageChecksums {
     pages: PageDigests,
-    skip: usize,
     remaining: usize,
     in_page: usize,
     hash: Xxh3,
 }
 
 impl PageChecksums {
-    /// Consume only completed payload bytes, before the next I/O submission.
-    pub fn update(&mut self, bytes: &[u8]) {
-        let skip = self.skip.min(bytes.len());
-        self.skip -= skip;
-        let bytes = &bytes[skip..];
-        let mut bytes = &bytes[..self.remaining.min(bytes.len())];
+    fn update(&mut self, mut bytes: &[u8]) {
         let page_size = self.pages.page_size.get();
         while !bytes.is_empty() {
             let take = (page_size - self.in_page).min(bytes.len());
@@ -159,63 +154,9 @@ impl Download {
     pub fn current() -> Option<Self> {
         DOWNLOAD.try_with(Clone::clone).ok()
     }
-    /// Geometry selected by the destination cache store.
-    pub fn alignment(&self) -> DirectIoAlignment {
-        self.alignment
-    }
-
     /// Release the previous response before receiving a retry's allocation.
     pub fn reset(&self) {
         self.received.lock().unwrap().take();
-    }
-
-    /// Retain the completed receive allocation and return its logical bytes.
-    pub fn finish(&self, buffer: AlignedBuf, len: usize) -> Bytes {
-        self.finish_body(buffer, len, None)
-    }
-
-    /// Publish the receive allocation and any completed page checksums together.
-    pub fn finish_body(
-        &self,
-        buffer: AlignedBuf,
-        len: usize,
-        checksums: Option<Box<PageChecksums>>,
-    ) -> Bytes {
-        let mut payload = buffer.freeze(len);
-        payload.checksums = checksums.and_then(|checksums| checksums.finish());
-        let bytes = payload.bytes.clone();
-        *self.received.lock().unwrap() = Some(payload);
-        bytes
-    }
-
-    /// Start checksum production for the matching origin range. A 200 response
-    /// starts at object offset zero and may include bytes before the page run.
-    pub fn page_checksums(
-        &self,
-        request_offset: u64,
-        request_len: usize,
-        body_offset: u64,
-    ) -> Option<Box<PageChecksums>> {
-        let paged = self.paged?;
-        if (request_offset, request_len) != (paged.offset, paged.len) || paged.len == 0 {
-            return None;
-        }
-        let start = usize::try_from(paged.offset.checked_sub(body_offset)?).ok()?;
-        start.checked_add(paged.len)?;
-        // Keep the hasher out of the HTTP future when no checksum was requested.
-        Some(Box::new(PageChecksums {
-            pages: PageDigests {
-                object_offset: paged.offset,
-                body_start: start,
-                page_size: paged.page_size,
-                digests: Vec::new(),
-                last_len: 0,
-            },
-            skip: start,
-            remaining: paged.len,
-            in_page: 0,
-            hash: Xxh3::new(),
-        }))
     }
 
     /// Run a backend fetch and retain padding only for bytes from its response.
@@ -271,6 +212,103 @@ impl Download {
             }
         }
         Ok(bytes.into())
+    }
+}
+
+/// Owns one bounded HTTP body receive, including its optional checksum state.
+/// The buffer is writable only during reads, and a failed read consumes the attempt.
+pub struct DownloadBody<'a> {
+    download: Option<&'a Download>,
+    buffer: AlignedBuf,
+    written: usize,
+    checksums: Option<Box<PageChecksums>>,
+}
+
+impl<'a> DownloadBody<'a> {
+    /// `range` is set by a checksum-capable transport for an eligible response.
+    pub fn new(
+        download: Option<&'a Download>,
+        capacity: usize,
+        range: Option<(u64, usize)>,
+    ) -> io::Result<Self> {
+        let alignment = download
+            .map(|download| download.alignment)
+            .unwrap_or_else(|| DirectIoAlignment::new(1, 1).unwrap());
+        let buffer = AlignedBuf::new(capacity, alignment)?;
+        let checksums = download
+            .and_then(|download| download.paged)
+            .filter(|paged| {
+                range == Some((paged.offset, paged.len)) && capacity <= paged.len && capacity != 0
+            })
+            .map(|paged| {
+                // Keep the hasher out of the HTTP future for checksum-free reads.
+                Box::new(PageChecksums {
+                    pages: PageDigests {
+                        object_offset: paged.offset,
+                        page_size: paged.page_size,
+                        digests: Vec::new(),
+                        last_len: 0,
+                    },
+                    remaining: paged.len,
+                    in_page: 0,
+                    hash: Xxh3::new(),
+                })
+            });
+        Ok(Self {
+            download,
+            buffer,
+            written: 0,
+            checksums,
+        })
+    }
+
+    /// Read the next fixed body or chunk payload up to its HTTP boundary.
+    pub async fn read(mut self, io: &mut impl AsyncReadRent, len: usize) -> io::Result<Self> {
+        const RECEIVE_WINDOW: usize = 128 * 1024;
+        let end = self
+            .written
+            .checked_add(len)
+            .filter(|end| *end <= self.buffer.len)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if let Some(checksums) = &mut self.checksums {
+            while self.written < end {
+                // The window can hold whole TLS records when the HTTP span
+                // permits, without consuming chunk framing or the next response.
+                let capacity = (end - self.written).min(RECEIVE_WINDOW);
+                let (result, slice) = io
+                    .read(self.buffer.slice_mut(self.written..self.written + capacity))
+                    .await;
+                self.buffer = slice.into_inner();
+                let n = result?;
+                if n == 0 || n > capacity {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let next = self.written + n;
+                checksums.update(&self.buffer.as_ref()[self.written..next]);
+                self.written = next;
+            }
+        } else if len != 0 {
+            let (result, slice) = io
+                .read_exact(self.buffer.slice_mut(self.written..end))
+                .await;
+            result?;
+            self.buffer = slice.into_inner();
+            self.written = end;
+        }
+        Ok(self)
+    }
+
+    /// Publish the immutable body and any completed checksums after HTTP validation.
+    pub fn finish(self) -> Bytes {
+        let mut payload = self.buffer.freeze(self.written);
+        if let Some(download) = self.download {
+            payload.checksums = self.checksums.and_then(|checksums| checksums.finish());
+            let bytes = payload.bytes.clone();
+            *download.received.lock().unwrap() = Some(payload);
+            bytes
+        } else {
+            payload.into_bytes()
+        }
     }
 }
 
@@ -398,8 +436,19 @@ mod tests {
                 let capture = Download::current().unwrap();
                 tokio::task::yield_now().await;
                 // A retry replaces the previous attempt's retained allocation.
-                capture.finish(AlignedBuf::new(100, alignment).unwrap(), 100);
-                let bytes = capture.finish(AlignedBuf::new(6000, alignment).unwrap(), 6000);
+                let receive = |len| {
+                    let capture = &capture;
+                    async move {
+                        DownloadBody::new(Some(capture), len, None)
+                            .unwrap()
+                            .read(&mut &[0; 6000][..len], len)
+                            .await
+                            .unwrap()
+                            .finish()
+                    }
+                };
+                receive(100).await;
+                let bytes = receive(6000).await;
                 tokio::task::yield_now().await;
                 Ok::<_, ()>(Bytes::slice(&bytes, 512..))
             })
@@ -410,9 +459,13 @@ mod tests {
         assert_ne!(a.as_ptr(), b.as_ptr());
         assert!(Download::current().is_none());
         let foreign = Download::capture(Some(alignment), async {
-            Download::current()
+            let download = Download::current().unwrap();
+            DownloadBody::new(Some(&download), 4, None)
                 .unwrap()
-                .finish(AlignedBuf::new(6000, alignment).unwrap(), 6000);
+                .read(&mut b"data".as_slice(), 4)
+                .await
+                .unwrap()
+                .finish();
             Ok::<_, ()>(Bytes::from_static(b"other"))
         })
         .await
@@ -424,58 +477,66 @@ mod tests {
     async fn page_checksums_follow_exact_views_of_the_current_response() {
         use xxhash_rust::xxh3::xxh3_64;
 
-        let body = b"pre0123abcdxyend";
-        let capture = |returned: fn(&Download, Bytes) -> Bytes, received_len| {
+        let capture = |returned: fn(&Download, Bytes) -> Bytes, received_len, range| {
             Download::capture_paged(None, 3, 10, NonZeroUsize::new(4).unwrap(), async move {
                 let download = Download::current().unwrap();
-                assert!(download.page_checksums(4, 10, 0).is_none());
-                assert!(download.page_checksums(3, 11, 0).is_none());
-                assert!(download.page_checksums(3, 10, 4).is_none());
-                let mut checksums = download.page_checksums(3, 10, 0).unwrap();
-                let mut buffer = AlignedBuf::new(received_len, download.alignment()).unwrap();
-                buffer.allocation[..received_len].copy_from_slice(&body[..received_len]);
-                for fragment in buffer.as_ref().chunks(2) {
-                    checksums.update(fragment);
+                let mut input = &b"0123abcdxy"[..received_len];
+                let mut body = DownloadBody::new(Some(&download), 10, range).unwrap();
+                while !input.is_empty() {
+                    let len = input.len().min(2);
+                    body = body.read(&mut input, len).await.unwrap();
                 }
-                let bytes = download.finish_body(buffer, received_len, Some(checksums));
-                Ok::<_, ()>(returned(&download, bytes))
+                Ok::<_, ()>(returned(&download, body.finish()))
             })
         };
-        let pages = capture(|_, bytes| Bytes::slice(&bytes, 3..13), body.len())
-            .await
-            .unwrap();
+        let range = Some((3, 10));
+        let pages = capture(|_, bytes| bytes, 10, range).await.unwrap();
         assert_eq!(&pages[..], b"0123abcdxy");
-        for (range, offset, data) in [
+        for (view, offset, data) in [
             (0..4, 3, b"0123".as_slice()),
             (4..8, 7, b"abcd".as_slice()),
             (8..10, 11, b"xy".as_slice()),
         ] {
-            let page = pages.slice(range);
-            assert_eq!(page.page_checksum(offset), Some(xxh3_64(data)));
-            assert_eq!(page.page_checksum(offset + 4), None);
+            let page = pages.slice(view);
+            let len = data.len() as u64;
+            assert_eq!(page.page_checksum(offset, len), Some(xxh3_64(data)));
+            assert_eq!(page.page_checksum(offset + 4, len), None);
+            assert_eq!(page.page_checksum(offset, len + 1), None);
+            assert_eq!(
+                Payload::from(page.into_bytes()).page_checksum(offset, len),
+                None
+            );
         }
-        assert_eq!(pages.slice(4..7).page_checksum(7), None);
-        assert_eq!(pages.slice(1..5).page_checksum(3), None);
-        assert_eq!(pages.slice(4..8).page_checksum(8), None);
+        assert_eq!(pages.slice(4..7).page_checksum(7, 3), None);
+        assert_eq!(pages.slice(1..5).page_checksum(3, 4), None);
+        assert_eq!(pages.slice(4..8).page_checksum(8, 4), None);
 
-        let foreign = capture(|_, bytes| Bytes::copy_from_slice(&bytes[3..7]), body.len())
+        let foreign = capture(|_, bytes| Bytes::copy_from_slice(&bytes[..4]), 10, range)
             .await
             .unwrap();
         assert_eq!(&foreign[..], b"0123");
-        assert_eq!(foreign.page_checksum(3), None);
+        assert_eq!(foreign.page_checksum(3, 4), None);
         let reset = capture(
             |download, bytes| {
                 download.reset();
-                Bytes::slice(&bytes, 3..7)
+                Bytes::slice(&bytes, ..4)
             },
-            body.len(),
+            10,
+            range,
         )
         .await
         .unwrap();
-        assert_eq!(reset.page_checksum(3), None);
-        let truncated = capture(|_, bytes| Bytes::slice(&bytes, 3..7), 12)
-            .await
-            .unwrap();
-        assert_eq!(truncated.page_checksum(3), None);
+        assert_eq!(reset.page_checksum(3, 4), None);
+        for (received_len, range) in [
+            (9, range),
+            (10, Some((4, 10))),
+            (10, Some((3, 9))),
+            (10, None),
+        ] {
+            let ineligible = capture(|_, bytes| Bytes::slice(&bytes, ..4), received_len, range)
+                .await
+                .unwrap();
+            assert_eq!(ineligible.page_checksum(3, 4), None);
+        }
     }
 }

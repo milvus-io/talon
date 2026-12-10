@@ -616,7 +616,10 @@ impl Directory {
             ) => {
                 if let Some(row) = self.rows.geometry_mut(handle, kind) {
                     debug_assert_eq!(row.disk_id(), disk_id);
-                    let age = self.inline_ages.as_ref().and_then(|ages| ages.get(slot));
+                    let age = self
+                        .inline_ages
+                        .as_mut()
+                        .and_then(|ages| ages.get_mut(slot));
                     row.put(*len, *page, bytes, age, *checksum);
                 } else {
                     if let Some(age) = self

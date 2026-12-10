@@ -6,7 +6,7 @@ use std::{
 };
 
 mod aligned;
-pub use aligned::{AlignedBuf, Download, PageChecksums, Payload};
+pub use aligned::{AlignedBuf, Download, DownloadBody, Payload};
 mod direct;
 pub use direct::DirectIoAlignment;
 mod read;

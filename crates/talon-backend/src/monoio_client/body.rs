@@ -6,19 +6,14 @@ use monoio::{
 };
 use monoio_codec::{Decoded, Decoder};
 use monoio_http::h1::codec::decoder::ResponseHeadDecoder;
-use std::{future::Future, io, ops::Range};
-use talon_uring::{AlignedBuf, Download, PageChecksums};
+use std::{future::Future, io};
+use talon_uring::{Download, DownloadBody};
 
 pub(super) trait OriginIo: AsyncReadRent + AsyncWriteRent {
     fn line(&mut self, output: &mut Vec<u8>, limit: usize) -> impl Future<Output = io::Result<()>>;
 
-    fn page_checksums(
-        _download: &Download,
-        _offset: u64,
-        _len: usize,
-        _response: &http::response::Parts,
-    ) -> Option<Box<PageChecksums>> {
-        None
+    fn checksum_response(_offset: u64, _len: usize, _response: &http::response::Parts) -> bool {
+        false
     }
 }
 impl OriginIo for super::tls::TlsStream {
@@ -104,15 +99,9 @@ pub(super) async fn payload<IO: OriginIo>(
     headers: &http::HeaderMap,
     bound: Option<usize>,
     download: Option<&Download>,
-    mut checksums: Option<Box<PageChecksums>>,
+    checksum_range: Option<(u64, usize)>,
 ) -> Result<Bytes, String> {
-    let alignment = download
-        .map(|d| d.alignment())
-        .unwrap_or(talon_uring::DirectIoAlignment::new(1, 1).unwrap());
-    let freeze = |buffer: AlignedBuf, len, checksums| match download {
-        Some(download) => download.finish_body(buffer, len, checksums),
-        None => buffer.freeze(len).into_bytes(),
-    };
+    let receive = |len| DownloadBody::new(download, len, checksum_range);
     if let Some(length) = headers.get(http::header::CONTENT_LENGTH) {
         let len: usize = length
             .to_str()
@@ -122,15 +111,12 @@ pub(super) async fn payload<IO: OriginIo>(
         if bound.is_some_and(|bound| len > bound) {
             return Err("origin body exceeds requested range".into());
         }
-        let buffer = AlignedBuf::new(len, alignment).map_err(|e| e.to_string())?;
-        let buffer = if let Some(checksums) = &mut checksums {
-            read_paged_span(io, buffer, 0..len, checksums).await?
-        } else {
-            let (result, buffer) = io.read_exact(buffer).await;
-            result.map_err(|_| "origin HTTP body truncated or invalid")?;
-            buffer
-        };
-        return Ok(freeze(buffer, len, checksums));
+        let buffer = receive(len).map_err(|e| e.to_string())?;
+        return Ok(buffer
+            .read(io, len)
+            .await
+            .map_err(|_| "origin HTTP body truncated or invalid")?
+            .finish());
     }
     let encodings: Vec<_> = headers
         .get_all(http::header::TRANSFER_ENCODING)
@@ -145,10 +131,7 @@ pub(super) async fn payload<IO: OriginIo>(
     }
     // Range requests give the capacity in advance, including chunked responses.
     // Chunk boundaries only change where we read into this single allocation.
-    let mut buffer = bound
-        .map(|len| AlignedBuf::new(len, alignment))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let mut buffer = bound.map(receive).transpose().map_err(|e| e.to_string())?;
     let mut unbounded = Vec::new();
     let mut written = 0usize;
     loop {
@@ -185,7 +168,7 @@ pub(super) async fn payload<IO: OriginIo>(
                 }
             }
             return Ok(match buffer {
-                Some(buffer) => freeze(buffer, written, checksums),
+                Some(buffer) => buffer.finish(),
                 None => Bytes::from(unbounded),
             });
         }
@@ -196,13 +179,12 @@ pub(super) async fn payload<IO: OriginIo>(
             if end > bound.expect("bounded buffer") {
                 return Err("origin body exceeds requested range".into());
             }
-            buffer = Some(if let Some(checksums) = &mut checksums {
-                read_paged_span(io, owned, written..end, checksums).await?
-            } else {
-                let (result, slice) = io.read_exact(owned.slice_mut(written..end)).await;
-                result.map_err(|_| "origin HTTP body truncated or invalid")?;
-                slice.into_inner()
-            });
+            buffer = Some(
+                owned
+                    .read(io, size)
+                    .await
+                    .map_err(|_| "origin HTTP body truncated or invalid")?,
+            );
         } else {
             // Non-Range APIs (e.g. listings) retain their growable-body contract.
             unbounded
@@ -220,31 +202,6 @@ pub(super) async fn payload<IO: OriginIo>(
         }
         written = end;
     }
-}
-
-async fn read_paged_span<IO: OriginIo>(
-    io: &mut IO,
-    mut buffer: AlignedBuf,
-    span: Range<usize>,
-    checksums: &mut PageChecksums,
-) -> Result<AlignedBuf, String> {
-    const RECEIVE_WINDOW: usize = 128 * 1024;
-    let mut cursor = span.start;
-    while cursor < span.end {
-        // Leave room for whole 16 KiB TLS records while the HTTP span permits
-        // it. Short suffixes may be buffered by kTLS. Reading further could
-        // consume chunk framing or bytes belonging to the next HTTP response.
-        let capacity = (span.end - cursor).min(RECEIVE_WINDOW);
-        let (result, owner) = io.read(buffer.slice_mut(cursor..cursor + capacity)).await;
-        buffer = owner.into_inner();
-        let n = result.map_err(|_| "origin HTTP body truncated or invalid")?;
-        if n == 0 || n > capacity {
-            return Err("origin HTTP body truncated or invalid".into());
-        }
-        checksums.update(&buffer.as_ref()[cursor..cursor + n]);
-        cursor += n;
-    }
-    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -322,6 +279,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checksum_capture_uses_matching_range_with_existing_http_body_cap() {
+        use crate::monoio_client::ktls::KtlsStream;
+
+        for (status, offset, content_range, captured) in [
+            (206, 4, Some("bytes 4-11/16"), true),
+            (206, 4, Some("bytes 3-10/16"), false),
+            (206, 4, Some("bytes 4-10/16"), false),
+            (206, 4, Some("invalid"), false),
+            (206, 4, None, true),
+            (200, 0, None, true),
+            (200, 4, None, false),
+            (201, 0, None, false),
+        ] {
+            let mut response = http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_LENGTH, 8);
+            if let Some(value) = content_range {
+                response = response.header(http::header::CONTENT_RANGE, value);
+            }
+            let (parts, ()) = response.body(()).unwrap().into_parts();
+            let body =
+                Download::capture_paged(None, offset, 8, NonZeroUsize::new(4).unwrap(), async {
+                    let download = Download::current().unwrap();
+                    let mut origin = ScriptedOrigin {
+                        wire: b"abcdefgh".to_vec(),
+                        ..Default::default()
+                    };
+                    let range =
+                        KtlsStream::checksum_response(offset, 8, &parts).then_some((offset, 8));
+                    let body =
+                        payload(&mut origin, &parts.headers, Some(8), Some(&download), range)
+                            .await?;
+                    if status == 200 {
+                        crate::http::range_body(status, body, offset, 8, None)
+                    } else {
+                        Ok(body)
+                    }
+                })
+                .await
+                .unwrap();
+            let first = if status == 200 && offset != 0 {
+                b"efgh"
+            } else {
+                b"abcd"
+            };
+            assert_eq!(&body[..4], first);
+            assert_eq!(
+                body.slice(0..4).page_checksum(offset, 4),
+                captured.then(|| xxh3_64(first)),
+                "status {status}, offset {offset}, Content-Range {content_range:?}"
+            );
+        }
+
+        for (header, value, wire) in [
+            (
+                http::header::CONTENT_LENGTH,
+                "12",
+                b"abcdefghijkl".as_slice(),
+            ),
+            (
+                http::header::TRANSFER_ENCODING,
+                "chunked",
+                b"c\r\nabcdefghijkl\r\n0\r\n\r\n",
+            ),
+        ] {
+            let (parts, ()) = http::Response::builder()
+                .status(200)
+                .header(header, value)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let mut origin = ScriptedOrigin {
+                wire: wire.to_vec(),
+                ..Default::default()
+            };
+            let range = KtlsStream::checksum_response(4, 8, &parts).then_some((4, 8));
+            assert_eq!(
+                payload(&mut origin, &parts.headers, Some(8), None, range)
+                    .await
+                    .unwrap_err(),
+                "origin body exceeds requested range"
+            );
+            assert!(origin.reads.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn short_fixed_paged_body_keeps_the_receive_window_and_discards_checksums() {
+        const WINDOW: usize = 128 * 1024;
+        let mut origin = ScriptedOrigin {
+            wire: vec![1; WINDOW + 4096],
+            ..Default::default()
+        };
+        let expected = origin.wire.len() + 4096;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            origin.wire.len().to_string().parse().unwrap(),
+        );
+        let body =
+            Download::capture_paged(None, 0, expected, NonZeroUsize::new(4096).unwrap(), async {
+                let download = Download::current().unwrap();
+                payload(
+                    &mut origin,
+                    &headers,
+                    Some(expected),
+                    Some(&download),
+                    Some((0, expected)),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(origin.reads[0].1, WINDOW);
+        assert_eq!(body.len(), origin.wire.len());
+        assert_eq!(body.slice(0..4096).page_checksum(0, 4096), None);
+    }
+
+    #[tokio::test]
     async fn paged_reads_use_bounded_windows_and_hash_every_fragment() {
         const PAGE: usize = 32 * 1024;
         const OFFSET: u64 = 43_236;
@@ -362,7 +438,7 @@ mod tests {
                 NonZeroUsize::new(PAGE).unwrap(),
                 async {
                     let download = Download::current().unwrap();
-                    let checksums = download.page_checksums(OFFSET, data.len(), OFFSET);
+                    let checksums = Some((OFFSET, data.len()));
                     payload(
                         &mut origin,
                         &headers,
@@ -395,7 +471,7 @@ mod tests {
                 let start = i * PAGE;
                 assert_eq!(
                     body.slice(start..start + page.len())
-                        .page_checksum(OFFSET + start as u64),
+                        .page_checksum(OFFSET + start as u64, page.len() as u64),
                     Some(xxh3_64(page))
                 );
             }
@@ -412,7 +488,7 @@ mod tests {
                 wire: b"8\r\nold-databad delimiter".to_vec(),
                 ..Default::default()
             };
-            let checksums = download.page_checksums(0, 8, 0);
+            let checksums = Some((0, 8));
             assert_eq!(
                 payload(&mut bad, &headers, Some(8), Some(&download), checksums)
                     .await
@@ -423,13 +499,13 @@ mod tests {
                 wire: b"8\r\nnew-data\r\n0\r\n\r\n".to_vec(),
                 ..Default::default()
             };
-            let checksums = download.page_checksums(0, 8, 0);
+            let checksums = Some((0, 8));
             payload(&mut retry, &headers, Some(8), Some(&download), checksums).await
         })
         .await
         .unwrap();
         assert_eq!(&body[..], b"new-data");
-        assert_eq!(body.slice(0..4).page_checksum(0), Some(xxh3_64(b"new-")));
-        assert_eq!(body.slice(4..8).page_checksum(4), Some(xxh3_64(b"data")));
+        assert_eq!(body.slice(0..4).page_checksum(0, 4), Some(xxh3_64(b"new-")));
+        assert_eq!(body.slice(4..8).page_checksum(4, 4), Some(xxh3_64(b"data")));
     }
 }

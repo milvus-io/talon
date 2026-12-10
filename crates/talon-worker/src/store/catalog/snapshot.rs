@@ -101,8 +101,11 @@ impl Snapshot {
                 allocations.clear();
                 let mut has_checksums = false;
                 let mut row_bytes = key_bytes;
-                for (page, bytes) in row.geometry.pages_after(self.after).take(max_pages) {
-                    let checksum = row.geometry.page_checksum(page);
+                for (page, bytes, checksum) in row
+                    .geometry
+                    .pages_with_checksums_after(self.after)
+                    .take(max_pages)
+                {
                     // Extended rows include one presence byte per page. Charge
                     // the already collected pages when adding the first hash.
                     let extra = match (has_checksums, checksum.is_some()) {
