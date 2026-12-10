@@ -155,6 +155,21 @@ in place. With the setting enabled, the usual incompatible-cache reset discards
 cached payloads and metadata while preserving Worker identity. Use a separate
 empty cache root for a rollback that keeps the upgraded cache available.
 
+Paged puts can carry an optional xxh3-64 checksum in the Catalog. The kTLS
+origin reader computes it incrementally over each page's logical bytes on the
+ring. It receives into the cache write allocation, with up to 128 KiB per read
+within each Content-Length body or chunk. Short suffixes use exact reads and
+may use kernel-buffered decryption. The checksum is published with the
+completed page and stored in the snapshot row. Recovery
+discards the checksum along with the page when it reconciles an unfinished
+replacement. The payload file and its Disk ID use the existing layout.
+
+Workers that read the earlier binary format can open recovery sets containing
+only the earlier record shapes. They reject a checksummed paged put in the WAL
+or a checkpointed pending intent, and they reject a snapshot row with a page
+checksum. The same incompatible-cache reset behavior applies. Successful
+recovery with an earlier binary requires a recovery set without those records.
+
 Recovery loads the snapshot, replays consecutive journal LSNs, then reconciles
 unfinished intents before serving traffic:
 

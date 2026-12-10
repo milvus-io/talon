@@ -122,7 +122,7 @@ impl Intent {
     pub(super) fn binary_len(&self) -> usize {
         let key = self.block.view();
         let operation = match self.operation {
-            Operation::Put { .. } => 12,
+            Operation::Put { checksum, .. } => 12 + 8 * usize::from(checksum.is_some()),
             Operation::PutWhole { .. } => 8,
             Operation::DeletePage { .. } => 4,
             Operation::DeleteBlock => 0,
@@ -148,10 +148,17 @@ impl Intent {
         out.put_u64_le(key.offset);
         out.put_u32_le(key.block_size);
         match self.operation {
-            Operation::Put { page, len } => {
-                out.put_u8(0);
+            Operation::Put {
+                page,
+                len,
+                checksum,
+            } => {
+                out.put_u8(if checksum.is_some() { 4 } else { 0 });
                 out.put_u32_le(page);
                 out.put_u64_le(len);
+                if let Some(checksum) = checksum {
+                    out.put_u64_le(checksum);
+                }
             }
             Operation::PutWhole { len } => {
                 out.put_u8(1);
@@ -184,10 +191,12 @@ impl Intent {
             offset: input.u64()?,
             block_size: input.u32()?,
         };
-        let operation = match input.byte()? {
-            0 => Operation::Put {
+        let tag = input.byte()?;
+        let operation = match tag {
+            0 | 4 => Operation::Put {
                 page: input.u32()?,
                 len: input.u64()?,
+                checksum: (tag == 4).then(|| input.u64()).transpose()?,
             },
             1 => Operation::PutWhole { len: input.u64()? },
             2 => Operation::DeletePage { page: input.u32()? },

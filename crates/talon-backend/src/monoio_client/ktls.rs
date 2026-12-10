@@ -367,6 +367,34 @@ impl KtlsStream {
     }
 }
 
+impl super::body::OriginIo for KtlsStream {
+    async fn line(&mut self, output: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+        KtlsStream::line(self, output, limit).await
+    }
+
+    fn checksum_response(offset: u64, len: usize, response: &http::response::Parts) -> bool {
+        match response.status {
+            // The existing Range body cap leaves no room for a nonzero prefix.
+            http::StatusCode::OK => offset == 0,
+            http::StatusCode::PARTIAL_CONTENT => response
+                .headers
+                .get(http::header::CONTENT_RANGE)
+                .map_or(true, |header| {
+                    header
+                        .to_str()
+                        .ok()
+                        .and_then(|header| crate::http::parse_content_range(header).ok())
+                        .is_some_and(|range| {
+                            range.start == offset
+                                && len.checked_sub(1).map(|last| last as u64)
+                                    == Some(range.end - range.start)
+                        })
+                }),
+            _ => false,
+        }
+    }
+}
+
 impl AsyncReadRent for KtlsStream {
     async fn read<T: IoBufMut>(&mut self, mut buffer: T) -> BufResult<usize, T> {
         if buffer.bytes_total() == 0 || self.closed {

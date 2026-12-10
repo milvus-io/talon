@@ -1227,6 +1227,7 @@ mod tests {
                 &Operation::Put {
                     page,
                     len: u64::from(BLOCK),
+                    checksum: None,
                 },
                 None,
                 Some(u64::from(PAGE)),

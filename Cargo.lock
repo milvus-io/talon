@@ -3910,6 +3910,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "webpki-roots 0.26.11",
+ "xxhash-rust",
  "zeroize",
 ]
 
@@ -4183,6 +4184,7 @@ dependencies = [
  "monoio",
  "tempfile",
  "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]

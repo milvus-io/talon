@@ -246,6 +246,11 @@ impl WorkerRuntime {
                 .checked_add(talon_core::page_len(block_len, page_size, last))
                 .and_then(|end| end.checked_sub(page_start))
                 .ok_or_else(|| anyhow::anyhow!("paged backend range overflows u64"))?;
+            let expected = usize::try_from(want).map_err(|_| {
+                anyhow::anyhow!("paged backend range is too large for this platform")
+            })?;
+            let origin_offset = block.offset.checked_add(page_start)
+                .ok_or_else(|| anyhow::anyhow!("paged backend offset overflows u64"))?;
             tracing::info!(
                 target: "talon_worker::runtime", req = talon_backend::http::worker_request_id().map(tracing::field::display),
                 block_offset = block.offset,
@@ -254,28 +259,37 @@ impl WorkerRuntime {
                 bytes = want,
                 "MISS -> backend page fetch"
             );
-            talon_telemetry::record("talon.range.offset", block.offset + page_start);
+            talon_telemetry::record("talon.range.offset", origin_offset);
             talon_telemetry::record("talon.range.length", want);
             let started = Instant::now();
             // Same If-Match precondition as the whole-block path: an overwrite
             // between version resolution and this GET must be rejected rather than
             // committing newer bytes under the older version's key (issue #163).
-            let fetched = talon_telemetry::observe(
-                "talon.origin.fetch",
-                "internal",
-                talon_uring::Download::capture(
-                    self.paged.as_ref().and_then(|p| p.direct_alignment()),
-                    origin_result(
-                        self.backend()?.fetch_range_if_match(
-                            &request.object,
-                            block.offset + page_start,
-                            want,
-                            (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
-                        ),
-                        anyhow::Error::new,
-                    ),
+            let paged = self.paged.as_ref().expect("paged store");
+            let alignment = paged.direct_alignment();
+            let fetch = origin_result(
+                self.backend()?.fetch_range_if_match(
+                    &request.object,
+                    origin_offset,
+                    want,
+                    (block.version.as_str() != UNCHECKED_VERSION).then_some(&block.version),
                 ),
-            )
+                anyhow::Error::new,
+            );
+            let fetched = talon_telemetry::observe("talon.origin.fetch", "internal", async {
+                if paged.journaled() {
+                    talon_uring::Download::capture_paged(
+                        alignment,
+                        origin_offset,
+                        expected,
+                        std::num::NonZeroUsize::new(page_size as usize).expect("nonzero page size"),
+                        fetch,
+                    )
+                    .await
+                } else {
+                    talon_uring::Download::capture(alignment, fetch).await
+                }
+            })
             .await;
             let bytes = match fetched {
                 Ok(bytes) => {
@@ -289,9 +303,6 @@ impl WorkerRuntime {
                 }
             };
 
-            let expected = usize::try_from(want).map_err(|_| {
-                anyhow::anyhow!("paged backend range is too large for this platform")
-            })?;
             if bytes.len() != expected {
                 anyhow::bail!(
                     "backend returned {} bytes for paged range of {} bytes",

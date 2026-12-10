@@ -270,16 +270,16 @@ pub fn range_body(
 }
 
 /// A parsed `Content-Range: bytes <start>-<end>/<total>` header (RFC 7233).
-struct ContentRange {
-    start: u64,
-    end: u64,
+pub(crate) struct ContentRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
     /// The object's total length, or `None` if the server sent `*`.
     total: Option<u64>,
 }
 
 /// Parse a `Content-Range` response header value. Accepts `bytes 0-99/1234` and
 /// `bytes 0-99/*`; rejects anything else.
-fn parse_content_range(value: &str) -> Result<ContentRange, String> {
+pub(crate) fn parse_content_range(value: &str) -> Result<ContentRange, String> {
     let malformed = || "malformed Content-Range".to_owned();
     let rest = value.trim().strip_prefix("bytes ").ok_or_else(malformed)?;
     let (range, total) = rest.split_once('/').ok_or_else(malformed)?;

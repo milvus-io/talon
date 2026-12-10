@@ -121,9 +121,8 @@ impl WorkerRuntime {
                         if !paged.journaled() && runtime.index.has_journaled_pages(&id) {
                             return Ok(());
                         }
-                        let value = bytes.clone();
                         let (allocated, disk_id) = paged
-                            .commit_page_payload(&id, page, block_len, value)
+                            .commit_page_payload(&id, page, block_len, bytes.clone())
                             .await?;
                         if !publishes {
                             runtime.index.publish_page(

@@ -233,7 +233,11 @@ async fn checkpoint_membership_scheduled_full_ticks_share_sparse_inventory() {
         directory.write().unwrap().apply(
             block,
             StoreKind::Paged,
-            &Operation::Put { page: 0, len: 4096 },
+            &Operation::Put {
+                page: 0,
+                len: 4096,
+                checksum: None,
+            },
             None,
             Some(512),
         );

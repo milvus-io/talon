@@ -138,11 +138,21 @@ impl PagedBlockStore {
         payload: talon_uring::Payload,
     ) -> Result<(u64, Option<DiskId>)> {
         let (catalog, store) = self.catalog.as_ref().unwrap();
+        let checksum = id
+            .offset
+            .checked_add(u64::from(page.0) * u64::from(self.page_size))
+            .and_then(|offset| {
+                payload.page_checksum(offset, talon_core::page_len(len, self.page_size, page))
+            });
         let transaction = catalog
             .begin(
                 store,
                 id,
-                crate::store::catalog::Operation::Put { page: page.0, len },
+                crate::store::catalog::Operation::Put {
+                    page: page.0,
+                    len,
+                    checksum,
+                },
             )
             .await
             .map_err(catalog_error)?;

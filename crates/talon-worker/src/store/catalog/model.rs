@@ -193,11 +193,18 @@ impl State {
                     .stores
                     .get(&intent.store)
                     .ok_or_else(|| anyhow::anyhow!("unknown catalog store"))?;
-                if let Operation::Put { page, len } = intent.operation {
+                if let Operation::Put {
+                    page,
+                    len,
+                    checksum,
+                } = intent.operation
+                {
                     anyhow::ensure!(
                         store.page_size > 0
                             && page < intent.block.page_count(store.page_size)
-                            && len <= u64::from(intent.block.block_size),
+                            && len <= u64::from(intent.block.block_size)
+                            && (checksum.is_none()
+                                || talon_core::page_len(len, store.page_size, PageIndex(page)) > 0),
                         "invalid page intent"
                     );
                 }
@@ -398,9 +405,14 @@ impl State {
                             .ok_or_else(|| invalid("catalog snapshot block count"))?;
                     }
                     if if page_size == 0 {
-                        row.pages.len() != 1 || row.pages[0].0 != 0
+                        row.pages.len() != 1 || row.pages[0].0 != 0 || row.pages[0].2.is_some()
                     } else {
                         row.pages.last().unwrap().0 >= row.id.view().page_count(page_size)
+                            || row.pages.iter().any(|&(page, _, checksum)| {
+                                checksum.is_some()
+                                    && talon_core::page_len(row.len, page_size, PageIndex(page))
+                                        == 0
+                            })
                     } {
                         return Err(invalid("invalid snapshot block page geometry"));
                     }
@@ -542,7 +554,10 @@ impl Machine for State {
                         block.id,
                         (block.disk_id, block.len),
                         continuation,
-                        block.pages.into_iter(),
+                        block
+                            .pages
+                            .into_iter()
+                            .map(|(page, bytes)| (page, bytes, None)),
                     )
                     .map(|_| ())
             }

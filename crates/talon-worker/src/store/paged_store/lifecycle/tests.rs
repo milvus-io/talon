@@ -414,7 +414,11 @@ fn catalog_delta_sampling_allows_independent_reads_between_batches() {
                 directory.apply(
                     id,
                     StoreKind::Paged,
-                    &Operation::Put { page, len },
+                    &Operation::Put {
+                        page,
+                        len,
+                        checksum: None,
+                    },
                     disk,
                     Some(512),
                 );
