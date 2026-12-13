@@ -9,7 +9,6 @@ import unittest
 
 import talon
 
-
 def string(value):
     value = value.encode()
     return struct.pack("<Q", len(value)) + value
@@ -19,7 +18,7 @@ class Peer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self):
+    def __init__(self, *, zone_affinity=False):
         super().__init__(("127.0.0.1", 0), Handler)
         self.frames = []
         self.namespaces = []
@@ -27,6 +26,7 @@ class Peer(socketserver.ThreadingTCPServer):
         self.errors = []
         self.reject = False
         self.drop_reply = False
+        self.zone_affinity = zone_affinity
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -89,20 +89,21 @@ class Handler(socketserver.StreamRequestHandler):
                     self.wfile.flush()
                     continue
                 schema, tag = struct.unpack("<HI", body.read(6))
-                assert schema == 6
+                assert schema == (6 if tag in (19, 20) else 7)
                 if tag != 4:
                     self.server.brokers.append((tag, namespace, broker))
                 if tag == 4:
-                    reply = struct.pack("<HIQQQQ", 6, 5, 1, 1, 500, 1)
+                    reply = struct.pack("<HIQQQ??Q", schema, 5, 1, 1, 500,
+                                        self.server.zone_affinity, False, 1)
                     reply += string("worker") + b"\0\0" + struct.pack("<I", 2)
                     reply += string("instance") + string(self.server.address)
                 elif tag == 8:
                     assert struct.unpack("<I", body.read(4))[0] == 0
                     assert (read_string(), read_string()) == ("bucket", "file")
-                    reply = struct.pack("<HIQ", 6, 9, 3) + string(namespace)
+                    reply = struct.pack("<HIQ", schema, 9, 3) + string(namespace)
                 elif tag == 10:
                     assert read_string() == "s3/bucket"
-                    reply = struct.pack("<HIQ", 6, 11, 1) + string(namespace) + struct.pack("<Q", 3)
+                    reply = struct.pack("<HIQ", schema, 11, 1) + string(namespace) + struct.pack("<Q", 3)
                 else:
                     assert tag in (19, 20), "unexpected metadata or non-load request"
                     count = struct.unpack("<Q", body.read(8))[0] if tag == 20 else 1
@@ -121,11 +122,11 @@ class Handler(socketserver.StreamRequestHandler):
                         return
                     if tag == 20 and not self.server.reject:
                         failures = [(i, e) for i, e in enumerate(entries) if e[2] == "bad"]
-                        reply = struct.pack("<HIQ", 6, 21, len(failures))
+                        reply = struct.pack("<HIQ", schema, 21, len(failures))
                         for i, _ in failures:
                             reply += struct.pack("<I", i) + string("origin failure")
                     else:
-                        reply = struct.pack("<HI", 6, 6)
+                        reply = struct.pack("<HI", schema, 6)
                         reply += b"\0\1" + string("origin unavailable") if self.server.reject else b"\1\0"
                 self.wfile.write(struct.pack(">HBBHHII", 0x544C, 1, 0, 0, 0, request_id, len(reply)) + reply)
                 self.wfile.flush()
@@ -134,6 +135,15 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 class LoadTests(unittest.TestCase):
+    def test_inherits_coordinator_affinity(self):
+        uri = "s3://bucket/file"
+        with Peer(zone_affinity=True) as peer:
+            client = talon.Client(peer.address, block_size=8)
+            with self.assertRaises(talon.UnavailableError):
+                client.load(uri, version="v1", size=3)
+            self.assertFalse(peer.brokers)
+            self.assertFalse(peer.errors)
+
     def test_namespace_and_broker_are_sent_together_for_every_operation(self):
         broker = {"url": "http://localhost/broker", "request": {
             "csp": "aws", "region": "us-west-2", "bucket": "bucket", "roleArn": "fixture"},

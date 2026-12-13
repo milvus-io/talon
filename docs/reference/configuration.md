@@ -94,6 +94,14 @@ Mounted static object namespace authorization policy (TOML).
 - **Default:** none
 - **CLI flag:** not settable via CLI (config file or environment only)
 
+### `zone_affinity`
+
+Enable client zone affinity in Worker discovery. In Kubernetes, the Coordinator uses the in-cluster API to list and watch Pods and Nodes across the cluster, independently of the state backend. Grant its service account list/watch permissions for both resources. A zone hint requires the original Pod source IP and both watches to be current.
+
+- **Environment variable:** `TALON_COORDINATOR_ZONE_AFFINITY`
+- **Default:** `false`
+- **CLI flag:** not settable via CLI (config file or environment only)
+
 ### `state_backend`
 
 Shared-state backend: memory | etcd | kubernetes.

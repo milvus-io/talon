@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use super::*;
 
 #[derive(Clone)]
@@ -126,6 +128,7 @@ pub(super) async fn serve_worker_control(
                     authenticated.stream,
                     state,
                     ControlAccess::WorkerService(authenticated.identity),
+                    peer.ip(),
                 )
                 .await
             }
@@ -148,6 +151,7 @@ pub(super) async fn handle_conn<S>(
     mut stream: S,
     state: Arc<Coordinator>,
     access: ControlAccess,
+    peer_ip: IpAddr,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -156,7 +160,7 @@ where
     tokio::pin!(stopped);
     let _connection = state.observability.metrics().track_connection();
     loop {
-        let (header, message, metadata) = match tokio::select! {
+        let (header, schema, message, metadata) = match tokio::select! {
             biased;
             _ = &mut stopped => return Ok(()),
             frame = read_control(&mut stream) => frame,
@@ -178,7 +182,7 @@ where
                 let allowed = access.allows_message(&message);
                 let operation = talon_coordinator::ControlOperation::from_message(&message);
                 let started = Instant::now();
-                let reply = if !allowed {
+                let mut reply = if !allowed {
                     ControlMessage::Ack {
                         ok: false,
                         detail: Some("message is not allowed on this control listener".into()),
@@ -201,6 +205,9 @@ where
                         )
                         .await
                 };
+                if let ControlMessage::MembershipList { view } = &mut reply {
+                    state.zone_affinity.advertise(view, peer_ip);
+                }
                 let error = matches!(
                     &reply,
                     ControlMessage::Ack { ok: false, .. }
@@ -223,7 +230,7 @@ where
                         .record_placement(error, started.elapsed());
                 }
                 let buffer = talon_transport::envelope::response_version(
-                    codec::encode(header.request_id, &reply)?,
+                    codec::encode_reply_for_schema(header.request_id, reply, schema)?,
                     header.version,
                 );
                 stream.write_all(&buffer).await?;
@@ -241,6 +248,7 @@ pub(super) async fn read_control<S>(
 ) -> anyhow::Result<
     Option<(
         FrameHeader,
+        u16,
         ControlMessage,
         talon_transport::envelope::Metadata,
     )>,
@@ -258,10 +266,6 @@ where
             Err(talon_transport::ReadFrameError::Eof) => return Ok(None),
             Err(error) => return Err(anyhow::anyhow!(error)),
         };
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header.encode());
-    full.extend_from_slice(&payload);
-    let (metadata, _) = talon_transport::envelope::decode(&header, &payload)?;
-    let (header, message) = codec::decode_request(&full)?;
-    Ok(Some((header, message, metadata)))
+    let (schema, message, metadata) = codec::decode_request_parts(&header, &payload)?;
+    Ok(Some((header, schema, message, metadata)))
 }

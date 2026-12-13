@@ -395,6 +395,8 @@ impl Client {
     /// defaults to the worker default of 256 MiB.
     /// `max_idle_per_addr` is the positive idle connection limit per peer in
     /// both coordinator and worker pools; it does not limit active connections.
+    /// TALON_ZONE and TALON_ZONE_AFFINITY override Coordinator discovery.
+    /// Affinity requires a usable local owner for reads and loads.
     #[new]
     #[pyo3(signature = (coordinator, *, block_size = 256 << 20, max_idle_per_addr = 8))]
     fn new(coordinator: &str, block_size: u32, max_idle_per_addr: usize) -> PyResult<Self> {

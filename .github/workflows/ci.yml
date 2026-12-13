@@ -87,6 +87,8 @@ jobs:
               - 'crates/talon-gateway/**'
             deploy:
               - 'deploy/**'
+              - 'scripts/validate_*_deploy.py'
+              - '.github/workflows/ci.yml'
 
   fmt:
     name: rustfmt
@@ -451,22 +453,56 @@ jobs:
           done
       - name: Validate multi-AZ scheduling and RBAC for both HA backends
         run: |
-          for be in kubernetes etcd; do
-            helm lint deploy/helm/talon --strict --kube-version 1.30.0 \
-              -f deploy/helm/talon/values-multi-az.example.yaml --set coordinator.backend="$be"
-            helm template talon deploy/helm/talon --kube-version 1.30.0 -n talon \
-              -f deploy/helm/talon/values-multi-az.example.yaml --set coordinator.backend="$be" \
-              | python3 scripts/validate_multi_az_deploy.py
-          done
-          for args in '--set coordinator.backend=memory' '--set worker.replicas=1' '--kube-version 1.29.0'; do
-            if helm template talon deploy/helm/talon --kube-version 1.30.0 \
-                -f deploy/helm/talon/values-multi-az.example.yaml $args >/dev/null 2>&1; then
-              echo "invalid multi-AZ configuration accepted: $args"; exit 1
+          set -o pipefail
+          chart=deploy/helm/talon
+          example=(-f "$chart/values-multi-az.example.yaml")
+          listed=(--zones zone-a zone-b zone-c)
+          few=(--set coordinator.replicas=1 --set worker.replicas=1)
+          strict=(--set multiAz.strictSpread=true)
+          render() {
+            helm template talon "$chart" -n talon --set coordinator.backend="$be" "$@"
+          }
+          reject() {
+            local reason=$1 output
+            shift
+            if output=$(render "$@" 2>&1) || [[ "$output" != *"$reason"* ]]; then
+              printf 'Expected rejection (%s): %s\n%s\n' "$reason" "$*" "$output"
+              return 1
             fi
+          }
+          for be in kubernetes etcd; do
+            helm lint "$chart" --strict --kube-version 1.29.0 --set coordinator.backend="$be" "${example[@]}" "${few[@]}"
+            helm lint "$chart" --strict --kube-version 1.30.0 --set coordinator.backend="$be" "${example[@]}" "${strict[@]}"
+            validate=(python3 scripts/validate_multi_az_deploy.py "$be")
+            render -f - <<'YAML' | "${validate[@]}" disabled --worker-bytes 1048576 536870912 16777216 2097152
+          worker:
+            dynamicConfig:
+              enabled: false
+            blockSizeBytes: 1048576
+            capacityBytes: 536870912
+            l1CapacityBytes: 16777216
+            l1PageSizeBytes: 2097152
+          YAML
+            render --kube-version 1.29.0 --set multiAz.enabled=true "${few[@]}" | "${validate[@]}" adaptive --replicas 1 1
+            render --kube-version 1.29.0 "${example[@]}" "${few[@]}" | "${validate[@]}" adaptive "${listed[@]}" --replicas 1 1
+            render --kube-version 1.30.0 "${example[@]}" "${strict[@]}" | "${validate[@]}" strict "${listed[@]}"
+            render --kube-version 1.30.0 "${example[@]}" "${strict[@]}" --set worker.enabled=false \
+              --set 'multiAz.clientServiceAccounts[0].namespace=app,multiAz.clientServiceAccounts[0].name=reader' \
+              | "${validate[@]}" strict "${listed[@]}" --no-worker --legacy-reader
           done
+          reject 'requires Kubernetes 1.30+' --kube-version 1.29.0 "${example[@]}" "${strict[@]}"
+          reject 'requires at least two zones' --kube-version 1.30.0 --set multiAz.enabled=true "${strict[@]}"
+          reject 'at least one coordinator per zone' --kube-version 1.30.0 "${example[@]}" "${strict[@]}" --set coordinator.replicas=1
+          reject 'at least one worker per zone' --kube-version 1.30.0 "${example[@]}" "${strict[@]}" --set worker.replicas=1
+          reject 'entries must be distinct' "${example[@]}" --set 'multiAz.zones={zone-a,zone-a}'
+          reject 'valid nonempty Kubernetes label values' "${example[@]}" --set 'multiAz.zones={-invalid}'
+          reject 'at least one coordinator' "${example[@]}" --set coordinator.replicas=0
+          be=memory
+          reject 'requires an HA backend' "${example[@]}" --set coordinator.replicas=1
       - name: Validate raw rollout manifests
         run: |
           for be in kubernetes etcd; do
+            python3 scripts/validate_multi_az_deploy.py --raw "$be"
             python3 scripts/validate_rolling_upgrade_deploy.py \
               "deploy/kubernetes/coordinator-$be.yaml" deploy/kubernetes/worker.yaml
           done

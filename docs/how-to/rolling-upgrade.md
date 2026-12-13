@@ -9,10 +9,8 @@ within that read; background refresh publishes recovery for subsequent requests.
 exhaustion, an availability failure reaches the caller as `Unavailable` or
 `Timeout`, and the application decides whether to use origin fallback. Invalid
 requests, missing origin objects, version conflicts, rate limits and origin
-errors terminate the read without candidate fallback. A protocol error returned
-to the caller is not an availability failure. All binaries and clients must
-implement the same schema-6 contract; there is no membership-mode switch or
-compatibility fallback.
+errors terminate the read without candidate fallback. The caller receives
+protocol errors separately from availability failures.
 
 ## Prepare storage and migrate existing deployments
 
@@ -57,9 +55,14 @@ a new empty directory receives a new ID and changes topology.
 
 ## Prepare a compatible deployment
 
-1. Verify that all Coordinators, Workers and SDKs implement the same control
-   schema and persistent membership contract. The superseded lease-only protocol
-   is incompatible; it requires a coordinated replacement before serving traffic.
+1. Upgrade every Coordinator from v0.4.0 before upgrading Workers or clients.
+   Each upgraded Coordinator accepts control schemas 6 and 7 and replies in the
+   request's schema, including on reused connections. Wait for the Coordinator
+   rollout to finish, then upgrade Workers and clients in either order. Upgraded
+   clients use schema 7 with Coordinators without falling back to schema 6.
+   Worker LOAD and BatchLoad use schema 6. Automatic zone and affinity hints
+   require schema-7 membership. Keep explicit reader settings if strict local
+   placement must apply throughout, and preserve each Worker's ID and zone.
 2. Keep at least two Coordinators with `maxUnavailable: 0`, `maxSurge: 1`,
    readiness stabilization and spare capacity. Their readiness gate loads shared
    membership and binds the listeners before serving.
@@ -71,6 +74,11 @@ a new empty directory receives a new ID and changes topology.
    existing member records. HTTP 204 means success; HTTP 409 requires reloading
    and reviewing the registry before constructing a new update. This API imports,
    retires or explicitly reactivates members; it does not activate a mode.
+
+Helm defaults to the schema-6 `0.4.0` image. Set a tested schema-7 `image.tag`
+and follow the [staged Helm upgrade](../../deploy/helm/talon/README.md#staged-image-upgrades)
+before deploying new clients. To roll Coordinators back to schema 6, first
+return clients and Workers to the prior release.
 
 ## Replace one Worker at a time
 

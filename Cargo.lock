@@ -3935,6 +3935,7 @@ dependencies = [
  "futures",
  "opentelemetry",
  "opentelemetry_sdk",
+ "talon-backend",
  "talon-core",
  "talon-telemetry",
  "talon-transport",

@@ -94,7 +94,7 @@ spec:
         {{- include "talon.zoneSpread" (dict "root" . "component" "coordinator") | nindent 8 }}
         {{- end }}
       affinity:
-        {{- if .Values.multiAz.enabled }}
+        {{- if and .Values.multiAz.enabled .Values.multiAz.zones }}
         {{- include "talon.zoneNodeAffinity" . | nindent 8 }}
         {{- end }}
         podAntiAffinity:
@@ -135,6 +135,10 @@ spec:
               value: {{ .Values.coordinator.backend | quote }}
             - name: TALON_COORDINATOR_HA_ENABLED
               value: {{ $ha | quote }}
+            {{- if .Values.multiAz.enabled }}
+            - name: TALON_COORDINATOR_ZONE_AFFINITY
+              value: "true"
+            {{- end }}
             {{- if $ha }}
             - name: TALON_COORDINATOR_REPLICAS
               value: {{ include "talon.coordinatorReplicas" . | quote }}

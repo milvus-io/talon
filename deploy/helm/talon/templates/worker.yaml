@@ -59,7 +59,7 @@ spec:
         {{- if .Values.multiAz.enabled }}
         {{- include "talon.zoneSpread" (dict "root" . "component" "worker") | nindent 8 }}
         {{- end }}
-      {{- if .Values.multiAz.enabled }}
+      {{- if and .Values.multiAz.enabled .Values.multiAz.zones }}
       affinity:
         {{- include "talon.zoneNodeAffinity" . | nindent 8 }}
       {{- end }}
@@ -97,13 +97,13 @@ spec:
             - name: TALON_WORKER_CACHE_DIRS
               value: /var/cache/talon
             - name: TALON_WORKER_BLOCK_SIZE
-              value: {{ .Values.worker.blockSizeBytes | quote }}
+              value: {{ include "talon.workerByteEnv" .Values.worker.blockSizeBytes }}
             - name: TALON_WORKER_CAPACITY_BYTES
-              value: {{ .Values.worker.capacityBytes | quote }}
+              value: {{ include "talon.workerByteEnv" .Values.worker.capacityBytes }}
             - name: TALON_WORKER_L1_CAPACITY_BYTES
-              value: {{ .Values.worker.l1CapacityBytes | quote }}
+              value: {{ include "talon.workerByteEnv" .Values.worker.l1CapacityBytes }}
             - name: TALON_WORKER_L1_PAGE_SIZE_BYTES
-              value: {{ .Values.worker.l1PageSizeBytes | quote }}
+              value: {{ include "talon.workerByteEnv" .Values.worker.l1PageSizeBytes }}
             {{- end }}
             {{- if .Values.worker.dynamicConfig.enabled }}
             - name: TALON_WORKER_CONFIG

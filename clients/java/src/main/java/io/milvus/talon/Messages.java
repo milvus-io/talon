@@ -15,9 +15,9 @@ import java.util.List;
  */
 final class Messages {
 
-    /** The single control schema supported before the first deployment. */
-    static final int CONTROL_SCHEMA_VERSION = 6;
-    static final int MIN_CONTROL_SCHEMA_VERSION = CONTROL_SCHEMA_VERSION;
+    /** Latest control schema, with affinity hints in MembershipList. */
+    static final int CONTROL_SCHEMA_VERSION = 7;
+    static final int MIN_CONTROL_SCHEMA_VERSION = 6;
 
     // Variant tags, in Rust declaration order.
     static final int TAG_PLACEMENT_LOOKUP = 0;
@@ -108,16 +108,21 @@ final class Messages {
     private Messages() {}
 
     private static Bincode.Writer envelope(int tag) {
-        return new Bincode.Writer().u16(CONTROL_SCHEMA_VERSION).variant(tag);
+        return new Bincode.Writer().u16(MIN_CONTROL_SCHEMA_VERSION).variant(tag);
     }
 
     record DiscoveredWorker(String id, String zone, int state, String instance, String address) {}
-    record Discovery(long topology, long state, long validForMs, List<DiscoveredWorker> workers) {}
-    static Discovery readDiscovery(Bincode.Reader r) {
+    record Discovery(long topology, long state, long validForMs, boolean zoneAffinity,
+                     String clientZone, List<DiscoveredWorker> workers) {}
+    static Discovery readDiscovery(Response response) {
+        Bincode.Reader r = response.body;
         long topology = r.u64();
         long state = r.u64();
         long validity = r.u64();
         if (validity < 0) throw new ProtocolException("invalid discovery validity");
+        boolean hasHints = response.schema == CONTROL_SCHEMA_VERSION;
+        boolean zoneAffinity = hasHints && r.bool();
+        String clientZone = hasHints && r.bool() ? r.strictString("client zone", 256) : null;
         int count = r.seqLen();
         List<DiscoveredWorker> workers = new ArrayList<>(count);
         java.util.Set<String> ids = new java.util.HashSet<>();
@@ -132,7 +137,8 @@ final class Messages {
             workers.add(new DiscoveredWorker(id, zone, status, instance, address));
         }
         if (r.remaining() != 0) throw new ProtocolException("trailing discovery bytes");
-        return new Discovery(topology, state, Math.min(validity, 30_000), List.copyOf(workers));
+        return new Discovery(topology, state, Math.min(validity, 30_000),
+                zoneAffinity, clientZone, List.copyOf(workers));
     }
 
     /** Wrap a bincode body in a Control frame. */
@@ -198,7 +204,8 @@ final class Messages {
 
     /** {@code MembershipQuery {}} — a unit variant: the tag and nothing else. */
     static byte[] membershipQuery(int requestId) {
-        return framed(requestId, envelope(TAG_MEMBERSHIP_QUERY).toBytes());
+        return framed(requestId, new Bincode.Writer().u16(CONTROL_SCHEMA_VERSION)
+                .variant(TAG_MEMBERSHIP_QUERY).toBytes());
     }
 
     /** {@code StatObject { object }} */
@@ -240,10 +247,12 @@ final class Messages {
 
     /** A decoded control response. */
     static final class Response {
+        final int schema;
         final int tag;
         final Bincode.Reader body;
 
-        Response(int tag, Bincode.Reader body) {
+        Response(int schema, int tag, Bincode.Reader body) {
+            this.schema = schema;
             this.tag = tag;
             this.body = body;
         }
@@ -259,12 +268,12 @@ final class Messages {
     static Response decodeBody(byte[] payload) {
         Bincode.Reader r = new Bincode.Reader(payload);
         int schema = r.u16();
-        if (schema != CONTROL_SCHEMA_VERSION) {
+        if (schema < MIN_CONTROL_SCHEMA_VERSION || schema > CONTROL_SCHEMA_VERSION) {
             throw new ProtocolException(
-                    "server speaks control schema " + schema + "; this client requires "
-                            + CONTROL_SCHEMA_VERSION + " — upgrade the client");
+                    "unsupported control schema " + schema + "; supported range is "
+                            + MIN_CONTROL_SCHEMA_VERSION + ".." + CONTROL_SCHEMA_VERSION);
         }
-        return new Response(r.variant(), r);
+        return new Response(schema, r.variant(), r);
     }
 
     /** {@code PlacementResponse { owners, epoch }} */
@@ -276,30 +285,6 @@ final class Messages {
         }
         long epoch = r.u64();
         return new Placement(owners, epoch);
-    }
-
-    /** Project persistent membership to nodes while retaining unavailable owners. */
-    static List<NodeInfo> readMembershipList(Bincode.Reader r) {
-        r.u64(); // topology token
-        r.u64(); // instance-state token
-        r.u64(); // observation validity in milliseconds
-        int n = r.seqLen();
-        List<NodeInfo> nodes = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            String id = r.string();
-            if (r.bool()) r.string(); // optional zone
-            boolean retired = r.bool();
-            int state = r.variant();
-            String address = "";
-            if (state == 2) {
-                r.string(); // instance id
-                address = r.string();
-            } else if (state != 0 && state != 1) {
-                throw new ProtocolException("unknown worker instance state: " + state);
-            }
-            if (!retired) nodes.add(new NodeInfo(id, address, true));
-        }
-        return nodes;
     }
 
     /** {@code Ack { ok, detail }} — {@code detail} is an {@code Option<String>}. */
