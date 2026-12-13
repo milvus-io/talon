@@ -312,7 +312,8 @@ impl WorkerClient {
             _ => None,
         };
         let request_id = RequestId::next().0;
-        let mut output = talon_transport::codec::encode(request_id, message)?;
+        // Workers can still be running the previous release.
+        let mut output = talon_transport::encode_for_schema(request_id, message, 6)?;
         talon_transport::envelope::outbound_namespace(&mut output, &self.addr, &self.namespace)
             .map_err(talon_transport::CodecError::from)?;
         self.pool

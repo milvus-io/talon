@@ -72,7 +72,10 @@ for the format this implements.
 
 ## Rolling upgrades
 
-Schema-6 clusters with persistent membership preserve block owners while Workers restart. Reads select one logical owner and resolve its current process. A stale pooled connection can be retried once; this does not refresh discovery or switch owners. Availability failures return `TalonException` with `code()` equal to `UNAVAILABLE` or `TIMEOUT`. `fallbackEligible()` is advisory and never accesses origin storage. Version mismatch, rate limits, origin failures and protocol failures remain distinct. A daemon thread starts discovery at client creation and refreshes at half the remaining advertised lifetime (capped at 30 seconds), clamped to 100 ms through 5 seconds. Failed refreshes retry after 1 second and retain the last successful snapshot. Requests wait only for the initial attempt; afterward they use published availability without checking snapshot age or triggering refresh. `close()` cancels discovery and its active socket. Idle sockets belong to a single process incarnation.
+Upgrade every Coordinator to schema 7 before deploying this SDK. See the
+[rolling-upgrade guide](../../docs/how-to/rolling-upgrade.md).
+
+Persistent membership preserves block owners while Workers restart. Reads select one logical owner and resolve its current process. A stale pooled connection can be retried once; this does not refresh discovery or switch owners. Availability failures return `TalonException` with `code()` equal to `UNAVAILABLE` or `TIMEOUT`. `fallbackEligible()` is advisory and never accesses origin storage. Version mismatch, rate limits, origin failures and protocol failures remain distinct. A daemon thread starts discovery at client creation and refreshes at half the remaining advertised lifetime (capped at 30 seconds), clamped to 100 ms through 5 seconds. Failed refreshes retry after 1 second and retain the last successful snapshot. Requests wait only for the initial attempt; afterward they use published availability without checking snapshot age or triggering refresh. `close()` cancels discovery and its active socket. Idle sockets belong to a single process incarnation.
 
 ## Prewarm
 
@@ -116,14 +119,9 @@ try {
 
 ## Availability zones
 
-`connect` reads `TALON_ZONE` and `TALON_ZONE_AFFINITY` once. Affinity defaults
-to false. Without `TALON_ZONE`, it queries the Kubernetes Node using
-`TALON_NODE_NAME`, `KUBERNETES_SERVICE_HOST/PORT`, and the mounted ServiceAccount
-token and CA. Inject `spec.nodeName` as `TALON_NODE_NAME` and grant the Pod
-ServiceAccount `get nodes`. This is a startup-only HTTPS request with a 2-second
-connect timeout and 5-second request timeout. Missing configuration or failed
-lookup leaves the zone unknown; affinity remains enabled if requested.
-To override environment settings and bypass automatic discovery per client:
+`connect` reads `TALON_ZONE` and `TALON_ZONE_AFFINITY` once. Explicit settings
+override Coordinator hints. `ZoneOptions` replaces environment settings and
+skips legacy Node lookup. A `null` zone can still use the Coordinator hint.
 
 ```java
 TalonClient client = TalonClient.connect("talon-coordinator:7000", 256 << 20, 8,
@@ -131,6 +129,5 @@ TalonClient client = TalonClient.connect("talon-coordinator:7000", 256 << 20, 8,
 ```
 
 With affinity enabled, READ, LOAD and BatchLoad use only the same-zone primary.
-Missing/unknown local zones and offline/conflicting owners fail closed. All
-worker errors remain visible; there is no cross-zone retry option. Recovery
-uses the same local placement on the next read after discovery updates.
+Unknown zones or unavailable local owners fail closed. See
+[zone affinity](../../docs/operations/zone-affinity.md).

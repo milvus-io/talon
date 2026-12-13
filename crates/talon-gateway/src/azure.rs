@@ -109,6 +109,11 @@ impl AzureAdapterConfig {
 
 /// Cache streaming seam used by the production reader and focused adapter tests.
 pub trait AzureCache: Send + Sync + 'static {
+    /// Whether the published placement can serve cache-only reads.
+    fn has_serving_workers(&self) -> bool {
+        true
+    }
+
     /// Stream one exact object range from Talon.
     fn stream(&self, request: AzureCacheRequest<'_>) -> Result<CacheStream, CacheReadError>;
 
@@ -119,6 +124,10 @@ pub trait AzureCache: Send + Sync + 'static {
 }
 
 impl AzureCache for BlockReader {
+    fn has_serving_workers(&self) -> bool {
+        BlockReader::has_serving_workers(self)
+    }
+
     fn stream(&self, request: AzureCacheRequest<'_>) -> Result<CacheStream, CacheReadError> {
         let file = FileView {
             object: request.object,
@@ -429,7 +438,7 @@ impl AzureOrigin for AzureBackend {
 /// Azure protocol adapter over a Talon cache and scoped origin identity.
 pub struct AzureBlobAdapter {
     config: AzureAdapterConfig,
-    cache: Arc<dyn AzureCache>,
+    cache: Option<Arc<dyn AzureCache>>,
     origin: Arc<dyn AzureOrigin>,
     blocks: BlockRegistry,
 }
@@ -439,6 +448,25 @@ impl AzureBlobAdapter {
     pub fn new(
         config: AzureAdapterConfig,
         cache: Arc<dyn AzureCache>,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        Self::build(config, Some(cache), origin)
+    }
+
+    /// Construct an adapter for an origin route without a placement client.
+    pub fn origin_only(
+        config: AzureAdapterConfig,
+        origin: Arc<dyn AzureOrigin>,
+    ) -> Result<Self, String> {
+        if config.default_route != GatewayRoute::Origin {
+            return Err("an adapter without a cache requires the origin route".into());
+        }
+        Self::build(config, None, origin)
+    }
+
+    fn build(
+        config: AzureAdapterConfig,
+        cache: Option<Arc<dyn AzureCache>>,
         origin: Arc<dyn AzureOrigin>,
     ) -> Result<Self, String> {
         config.validate().map_err(|error| error.message)?;
@@ -2850,6 +2878,14 @@ impl GatewayAdapter for AzureBlobAdapter {
         ProviderProtocol::Azure
     }
 
+    fn cache_ready(&self) -> bool {
+        self.config.default_route != GatewayRoute::CacheOnly
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_serving_workers())
+    }
+
     fn access(
         &self,
         request: &Request,
@@ -3045,7 +3081,9 @@ impl AzureBlobAdapter {
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
             self.blocks.remove(&object);
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3109,7 +3147,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_buffered_response(
             response,
@@ -3142,7 +3182,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&destination);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&destination);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3173,7 +3215,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3198,7 +3242,9 @@ impl AzureBlobAdapter {
             .await
             .map_err(|_| AzureRequestError::indeterminate_commit())?;
         if response.is_success() || response.status == 404 {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_buffered_response(
             response,
@@ -3267,6 +3313,11 @@ impl AzureBlobAdapter {
         headers: &HeaderMap,
         context: &GatewayRequestContext,
     ) -> Result<GatewayResponse, AzureRequestError> {
+        if !self.cache_ready() {
+            return Err(cache_error(CacheReadError::Unavailable(
+                "no serving cache workers".into(),
+            )));
+        }
         let conditions = conditional_headers(headers)?;
         let metadata = self
             .origin
@@ -3302,15 +3353,19 @@ impl AzureBlobAdapter {
                 .await;
         }
 
-        let mut cache = match self.cache.stream(AzureCacheRequest {
-            object: &object,
-            version: &version,
-            object_size: size,
-            offset,
-            len,
-            block_size: self.config.block_size,
-            chunk_size: self.config.transfer_chunk_bytes,
-        }) {
+        let mut cache = match self
+            .cache
+            .as_ref()
+            .expect("cache route has a cache client")
+            .stream(AzureCacheRequest {
+                object: &object,
+                version: &version,
+                object_size: size,
+                offset,
+                len,
+                block_size: self.config.block_size,
+                chunk_size: self.config.transfer_chunk_bytes,
+            }) {
             Ok(cache) => cache,
             Err(error) if error.fallback_eligible() && route == GatewayRoute::Cache => {
                 return self

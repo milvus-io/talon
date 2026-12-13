@@ -29,20 +29,19 @@ impl Drop for Killer {
     }
 }
 
-/// Locate the sibling `talon-coordinator` binary next to this test's target
+/// Locate a sibling binary next to this test's target
 /// dir (`.../target/<profile>/deps/<test>` → `.../target/<profile>/`).
-fn coordinator_bin() -> std::path::PathBuf {
+fn sibling_bin(name: &str) -> std::path::PathBuf {
     let mut dir = std::env::current_exe().unwrap();
     dir.pop(); // drop test exe name
     if dir.ends_with("deps") {
         dir.pop();
     }
-    let exe = if cfg!(windows) {
-        "talon-coordinator.exe"
-    } else {
-        "talon-coordinator"
-    };
-    dir.join(exe)
+    let mut binary = dir.join(name);
+    if cfg!(windows) {
+        binary.set_extension("exe");
+    }
+    binary
 }
 
 async fn round_trip(addr: &str, msg: &ControlMessage) -> ControlMessage {
@@ -110,7 +109,7 @@ async fn cli_namespace_and_properties_reach_worker_without_tracing() {
             stream.write_all(&reply.encode()).await.unwrap();
             stream.write_all(b"data").await.unwrap();
         });
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_talon-client"));
+        let mut command = tokio::process::Command::new(sibling_bin("talon-client"));
         command
             .args([
                 "--namespace",
@@ -161,7 +160,7 @@ async fn cli_rejects_missing_origin_settings_before_dispatch() {
         let broker = format!(
             r#"credential_broker={{"url":"http://broker/PRIVATE_FIXTURE_MARKER","request":{{"csp":"aws","region":"broker-region"}}{suffix}}}"#
         );
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_talon-client"))
+        let output = tokio::process::Command::new(sibling_bin("talon-client"))
             .args([
                 "--worker",
                 "127.0.0.1:1",
@@ -188,7 +187,7 @@ async fn cli_rejects_missing_origin_settings_before_dispatch() {
 #[tokio::test]
 async fn control_path_register_lookup_resolve() {
     let addr = "127.0.0.1:7411";
-    let bin = coordinator_bin();
+    let bin = sibling_bin("talon-coordinator");
     let child = Command::new(&bin).args(["--listen", addr]).spawn().unwrap();
     let _killer = Killer(child);
 
@@ -285,6 +284,7 @@ async fn control_path_register_lookup_resolve() {
 async fn retained_cli(
     view: talon_core::worker_membership::WorkerDiscovery,
     args: &[&str],
+    overrides: &[(&str, &str)],
 ) -> std::process::Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -296,9 +296,8 @@ async fn retained_cli(
             let frame = FrameHeader::decode(&header).unwrap();
             let mut payload = vec![0; frame.length as usize];
             socket.read_exact(&mut payload).await.unwrap();
-            let mut full = header.to_vec();
-            full.extend(payload);
-            let (_, request) = codec::decode(&full).unwrap();
+            let (schema, request, _) = codec::decode_request_parts(&frame, &payload).unwrap();
+            assert_eq!(schema, 7);
             assert_eq!(request, ControlMessage::MembershipQuery {});
             let reply = ControlMessage::MembershipList { view };
             socket
@@ -308,21 +307,80 @@ async fn retained_cli(
         }
     });
     let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+    let overrides: Vec<_> = overrides
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(coordinator_bin().with_file_name(if cfg!(windows) {
-            "talon-client.exe"
-        } else {
-            "talon-client"
-        }))
-        .args(["--coordinator", &address])
-        .args(args)
-        .output()
-        .unwrap()
+        client_command()
+            .envs(overrides)
+            .args(["--coordinator", &address])
+            .args(args)
+            .output()
+            .unwrap()
     })
     .await
     .unwrap();
     server.await.unwrap();
     output
+}
+
+fn client_command() -> Command {
+    let mut command = Command::new(sibling_bin("talon-client"));
+    command
+        .env_remove("TALON_ZONE")
+        .env_remove("TALON_ZONE_AFFINITY")
+        .env_remove("TALON_NODE_NAME");
+    command
+}
+
+#[tokio::test]
+async fn cli_inherits_zone_routing_and_preserves_direct_worker_diagnostics() {
+    use talon_core::worker_membership::*;
+
+    let view = WorkerDiscovery {
+        topology_token: 1,
+        state_token: 1,
+        valid_for_ms: 500,
+        zone_affinity: true,
+        client_zone: Some("missing".into()),
+        workers: vec![DiscoveredWorker {
+            member: WorkerMember {
+                worker_id: "w1".into(),
+                zone: Some("local".into()),
+                retired: false,
+            },
+            state: InstanceState::Serving {
+                instance_id: "worker-instance".into(),
+                address: "127.0.0.1:1".into(),
+            },
+        }],
+    };
+    let args = [
+        "--path",
+        "/az/container/object",
+        "--len",
+        "4",
+        "--placement-only",
+    ];
+    assert!(!retained_cli(view.clone(), &args, &[])
+        .await
+        .status
+        .success());
+    assert!(
+        retained_cli(view, &args, &[("TALON_ZONE_AFFINITY", "false")])
+            .await
+            .status
+            .success()
+    );
+    let strict = client_command()
+        .env("TALON_ZONE_AFFINITY", "true")
+        .args(["--worker", "127.0.0.1:1"])
+        .args(["--path", "/az/container/object", "--len", "4"])
+        .output()
+        .unwrap();
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("cannot verify zone affinity"));
 }
 
 #[tokio::test]
@@ -334,6 +392,8 @@ async fn retained_cli_uses_published_availability_without_age_checks() {
         topology_token: 1,
         state_token: 1,
         valid_for_ms: 500,
+        zone_affinity: false,
+        client_zone: None,
         workers: ["w1", "w2"]
             .into_iter()
             .map(|id| DiscoveredWorker {
@@ -372,7 +432,7 @@ async fn retained_cli_uses_published_availability_without_age_checks() {
         .unwrap()
         .state = InstanceState::Offline;
 
-    let members = retained_cli(view.clone(), &["--membership-only"]).await;
+    let members = retained_cli(view.clone(), &["--membership-only"], &[]).await;
     assert!(members.status.success(), "{:?}", members);
     let stdout = String::from_utf8_lossy(&members.stdout);
     assert!(
@@ -382,7 +442,7 @@ async fn retained_cli_uses_published_availability_without_age_checks() {
     assert!(stdout.contains("member w1 ") && stdout.contains("member w2 "));
 
     let read_args = ["--path", "/az/container/object", "--len", "4"];
-    let offline = retained_cli(view.clone(), &read_args).await;
+    let offline = retained_cli(view.clone(), &read_args, &[]).await;
     assert!(!offline.status.success());
     let error = String::from_utf8_lossy(&offline.stderr);
     assert!(
@@ -420,7 +480,7 @@ async fn retained_cli_uses_published_availability_without_age_checks() {
         reply.extend([1, 2, 3, 4]);
         socket.write_all(&reply).await.unwrap();
     });
-    let recovered = retained_cli(view, &read_args).await;
+    let recovered = retained_cli(view, &read_args, &[]).await;
     assert!(recovered.status.success(), "{:?}", recovered);
     assert!(String::from_utf8_lossy(&recovered.stdout).contains("first 4 bytes (hex): 01020304"));
     worker.await.unwrap();

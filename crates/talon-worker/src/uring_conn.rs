@@ -916,26 +916,11 @@ async fn handle_control_frame(
     request_started: Instant,
 ) -> anyhow::Result<()> {
     let response_version = header.version;
-    let (h, message) = match talon_transport::codec::decode_request(&rejoin(header, payload)) {
+    let (schema, message, _) = match talon_transport::codec::decode_request_parts(header, payload) {
         Ok(v) => v,
         Err(e) => {
-            log_request_failure(
-                header,
-                DataErrorCode::InvalidRequest,
-                "invalid control request encoding",
-            );
-            let reply = talon_transport::codec::encode(
-                header.request_id,
-                &talon_transport::ControlMessage::Ack {
-                    ok: false,
-                    detail: Some(format!("bad control message: {e}")),
-                },
-            )?;
-            write_all(
-                stream,
-                talon_transport::envelope::response_version(reply, response_version),
-            )
-            .await?;
+            let reply = crate::data_error::encode_invalid_control_request(header, payload, e)?;
+            write_all(stream, reply).await?;
             observability
                 .metrics()
                 .record_request_error(request_started.elapsed());
@@ -1038,9 +1023,9 @@ async fn handle_control_frame(
         },
     };
 
-    let is_error = log_control_failure(&h, operation, &reply, diagnostic.as_deref());
+    let is_error = log_control_failure(header, operation, &reply, diagnostic.as_deref());
     let buf = talon_transport::envelope::response_version(
-        talon_transport::codec::encode(h.request_id, &reply)?,
+        talon_transport::codec::encode_reply_for_schema(header.request_id, reply, schema)?,
         response_version,
     );
     write_all(stream, buf).await?;
@@ -1513,6 +1498,60 @@ mod tests {
             Vec::new()
         };
         (header, body)
+    }
+
+    #[test]
+    fn tokio_and_uring_control_replies_echo_each_schema() {
+        use talon_transport::codec::{self, ControlMessage};
+
+        let root = tempfile::tempdir().unwrap();
+        run(async {
+            let (worker, obs) = build(root.path(), Arc::new(RampBackend), 16);
+            let tokio_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tokio_addr = tokio_listener.local_addr().unwrap();
+            let tokio_worker = Arc::clone(&worker);
+            let tokio_obs = Arc::clone(&obs);
+            let tokio_task = tokio::spawn(async move {
+                let (stream, _) = tokio_listener.accept().await.unwrap();
+                crate::tokio_conn::handle_conn(stream, tokio_worker, tokio_obs)
+                    .await
+                    .unwrap();
+            });
+
+            let uring_listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let uring_addr = uring_listener.local_addr().unwrap();
+            let uring_task = monoio::spawn(async move {
+                let (stream, _) = uring_listener.accept().await.unwrap();
+                handle_conn(stream, worker, obs).await.unwrap();
+            });
+
+            let stat = ControlMessage::StatObject {
+                object: ObjectId::new(talon_core::Backend::Azure, "c", "obj"),
+            };
+            for addr in [tokio_addr, uring_addr] {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                for (id, schema) in [(1, 6), (2, 7)] {
+                    let mut request = codec::encode_for_schema(id, &stat, schema).unwrap();
+                    talon_transport::envelope::encode_namespace(
+                        &mut request,
+                        &NamespaceId::default(),
+                    )
+                    .unwrap();
+                    client.write_all(request).await.0.unwrap();
+                    let (header, payload) = read_response(&mut client).await;
+                    assert_eq!((header.request_id, header.version), (id, 3));
+                    assert_eq!(
+                        codec::decode_reply_parts(&header, &payload, schema).unwrap(),
+                        ControlMessage::ObjectStat {
+                            size: u64::MAX,
+                            version: "v1".into()
+                        }
+                    );
+                }
+            }
+            tokio_task.await.unwrap();
+            uring_task.await;
+        });
     }
 
     fn splice_test_file(len: usize) -> Arc<std::os::fd::OwnedFd> {

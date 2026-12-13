@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 use crate::lock::RwLockExt;
-use crate::membership_cache::{MembershipCache, MembershipSnapshot};
+use crate::membership_cache::{MembershipCache, PublishedMembership};
 use crate::{BlockReadError, ConnectionPool, CoordinatorClient, CoordinatorError, PlacementCache};
 
 struct Config {
@@ -82,14 +82,27 @@ impl DiscoveryRefresh {
                         };
                         let delay = match result {
                             Ok(view) => {
-                                let config = background.read_recover();
-                                let snapshot =
-                                    config.membership.replace(view, observed, &config.workers);
-                                config.placement.clear();
-                                status_tx.send_replace(Status {
-                                    initialized: true,
-                                    error: None,
-                                });
+                                let snapshot = loop {
+                                    let membership = background.read_recover().membership.clone();
+                                    let zone = tokio::select! {
+                                        biased;
+                                        _ = &mut stopped => return,
+                                        zone = membership.resolve_zone(&view) => zone,
+                                    };
+                                    let config = background.read_recover();
+                                    // The builder may change policy during the deferred lookup.
+                                    if !Arc::ptr_eq(&membership, &config.membership) {
+                                        continue;
+                                    }
+                                    let snapshot =
+                                        membership.install(view, observed, &config.workers, zone);
+                                    config.placement.clear();
+                                    status_tx.send_replace(Status {
+                                        initialized: true,
+                                        error: None,
+                                    });
+                                    break snapshot;
+                                };
                                 (snapshot
                                     .valid_until
                                     .saturating_duration_since(Instant::now())
@@ -145,11 +158,11 @@ impl DiscoveryRefresh {
         self.reconfigured.send_replace(());
     }
 
-    pub(crate) async fn snapshot(&self) -> Result<MembershipSnapshot, BlockReadError> {
+    pub(crate) async fn snapshot(&self) -> Result<PublishedMembership, BlockReadError> {
         let mut status = self.status.clone();
         loop {
             let current = status.borrow_and_update().clone();
-            if let Some(snapshot) = self.config.read_recover().membership.last_good() {
+            if let Some(snapshot) = self.config.read_recover().membership.last_published() {
                 return Ok(snapshot);
             }
             if current.initialized {
@@ -269,7 +282,7 @@ mod tests {
         )
         .await;
         updated(&mut status).await;
-        let first = refresh.snapshot().await.unwrap();
+        let first = refresh.snapshot().await.unwrap().snapshot;
         let block = BlockId::new(
             ObjectId::new(Backend::S3, "bucket", "key"),
             0,
@@ -289,6 +302,7 @@ mod tests {
                         .snapshot()
                         .await
                         .unwrap()
+                        .snapshot
                         .owner(&block)
                         .unwrap()
                         .addr(),
@@ -318,6 +332,7 @@ mod tests {
                 .snapshot()
                 .await
                 .unwrap()
+                .snapshot
                 .owner(&block)
                 .unwrap()
                 .addr(),
@@ -328,7 +343,13 @@ mod tests {
         let (socket, id) = request(&listener).await;
         reply(socket, id, view(InstanceState::Offline)).await;
         updated(&mut status).await;
-        assert!(refresh.snapshot().await.unwrap().owner(&block).is_err());
+        assert!(refresh
+            .snapshot()
+            .await
+            .unwrap()
+            .snapshot
+            .owner(&block)
+            .is_err());
         let (socket, id) = request(&listener).await;
         reply(
             socket,
@@ -340,7 +361,7 @@ mod tests {
         )
         .await;
         updated(&mut status).await;
-        let latest = refresh.snapshot().await.unwrap();
+        let latest = refresh.snapshot().await.unwrap().snapshot;
         assert!(Arc::ptr_eq(&first.placement, &latest.placement));
         assert_eq!(latest.owner(&block).unwrap().addr(), "new:2");
 

@@ -21,7 +21,7 @@ import java.util.concurrent.TimeoutException;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
-/** Startup-only Node lookup, matching talon-backend's Worker/Gateway resolver. */
+/** Node lookup used when discovery has no client zone. */
 final class KubernetesZone {
     private static final Path SERVICE_ACCOUNT = Path.of("/var/run/secrets/kubernetes.io/serviceaccount");
     private static final System.Logger LOG = System.getLogger(KubernetesZone.class.getName());

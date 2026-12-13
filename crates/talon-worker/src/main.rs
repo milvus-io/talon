@@ -42,7 +42,7 @@ use talon_core::{
 };
 use talon_metadata::MappingRevision;
 use talon_transport::control_tls::ControlTlsChannel;
-use talon_transport::{codec, ControlMessage};
+use talon_transport::{codec, ControlMessage, MIN_CONTROL_SCHEMA_VERSION};
 use talon_worker::mapping_guard::MappingGuard;
 use talon_worker::tokio_conn::{handle_conn, read_control};
 #[cfg(target_os = "linux")]
@@ -1331,7 +1331,11 @@ async fn query_membership<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
 ) -> anyhow::Result<talon_core::worker_membership::WorkerDiscovery> {
     stream
-        .write_all(&codec::encode(0, &ControlMessage::MembershipQuery {})?)
+        .write_all(&codec::encode_for_schema(
+            0,
+            &ControlMessage::MembershipQuery {},
+            MIN_CONTROL_SCHEMA_VERSION,
+        )?)
         .await?;
     stream.flush().await?;
     match read_control(&mut stream).await? {
@@ -1355,7 +1359,13 @@ async fn instance_report_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     msg: &ControlMessage,
 ) -> anyhow::Result<(bool, bool)> {
-    stream.write_all(&codec::encode(0, msg)?).await?;
+    stream
+        .write_all(&codec::encode_for_schema(
+            0,
+            msg,
+            MIN_CONTROL_SCHEMA_VERSION,
+        )?)
+        .await?;
     stream.flush().await?;
     match read_control(&mut stream).await? {
         Some(ControlMessage::NodeStatusAck {
@@ -1420,32 +1430,42 @@ async fn serve_control(
                     accepted = channel.accept(stream) => accepted?,
                 };
                 tracing::debug!(identity = %authenticated.identity, %peer, "accepted coordinator mTLS connection");
-                let message = tokio::select! {
+                let frame = tokio::select! {
                     biased;
                     _ = &mut stopped => return anyhow::Ok(()),
-                    message = read_control(&mut authenticated.stream) => message?,
+                    frame = talon_transport::read_frame(
+                        &mut authenticated.stream,
+                        talon_transport::DEFAULT_READ_TIMEOUT,
+                    ) => frame,
                 };
-                if let Some(message) = message {
-                    if shutdown.is_stopped() { return anyhow::Ok(()); }
-                    let reply = handle_revision_update(
-                        message,
-                        &authenticated.identity,
-                        &cluster_id,
-                        &worker_id,
-                        &worker_incarnation,
-                        policy.as_ref(),
-                        &guard,
-                    )
-                    .unwrap_or_else(|detail| ControlMessage::Ack {
-                        ok: false,
-                        detail: Some(detail),
-                    });
-                    authenticated
-                        .stream
-                        .write_all(&codec::encode(0, &reply)?)
-                        .await?;
-                    authenticated.stream.flush().await?;
-                }
+                let (header, payload) = match frame {
+                    Ok(frame) => frame,
+                    Err(talon_transport::ReadFrameError::Eof) => return anyhow::Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                let (schema, message, _) = codec::decode_request_parts(&header, &payload)?;
+                if shutdown.is_stopped() { return anyhow::Ok(()); }
+                let reply = handle_revision_update(
+                    message,
+                    &authenticated.identity,
+                    &cluster_id,
+                    &worker_id,
+                    &worker_incarnation,
+                    policy.as_ref(),
+                    &guard,
+                )
+                .unwrap_or_else(|detail| ControlMessage::Ack {
+                    ok: false,
+                    detail: Some(detail),
+                });
+                authenticated
+                    .stream
+                    .write_all(&talon_transport::envelope::response_version(
+                        codec::encode_reply_for_schema(header.request_id, reply, schema)?,
+                        header.version,
+                    ))
+                    .await?;
+                authenticated.stream.flush().await?;
                 anyhow::Ok(())
             }
             .await;
@@ -1831,7 +1851,14 @@ mod tests {
                 let mut withheld = Vec::new();
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    match read_control(&mut stream).await.unwrap().unwrap() {
+                    let (header, payload) =
+                        talon_transport::read_frame(&mut stream, CONTROL_OPERATION_TIMEOUT)
+                            .await
+                            .unwrap();
+                    let (schema, message, _) =
+                        codec::decode_request_parts(&header, &payload).unwrap();
+                    assert_eq!(schema, 6);
+                    match message {
                         ControlMessage::MembershipQuery {} => {
                             queries.fetch_add(1, Ordering::Relaxed);
                             withheld.push(stream);

@@ -452,10 +452,11 @@ public final class NamespaceTest {
                                     : request.namespace().equals("team-b") ? 3 : 2));
                         }
                     } else {
-                        Bincode.Writer body = new Bincode.Writer().u16(6);
+                        Bincode.Writer body = new Bincode.Writer().u16(request.tag() == Messages.TAG_MEMBERSHIP_QUERY
+                                ? Messages.CONTROL_SCHEMA_VERSION : Messages.MIN_CONTROL_SCHEMA_VERSION);
                         switch (request.tag()) {
                             case Messages.TAG_MEMBERSHIP_QUERY -> body.variant(Messages.TAG_MEMBERSHIP_LIST)
-                                    .u64(1).u64(1).u64(30000).u64(1).string("worker").u8(0).u8(0)
+                                    .u64(1).u64(1).u64(30000).u8(0).u8(0).u64(1).string("worker").u8(0).u8(0)
                                     .variant(2).string("instance").string(address());
                             case Messages.TAG_STAT_OBJECT -> {
                                 if (rejectStat.getAndSet(false)) body.variant(Messages.TAG_CONTROL_FAILURE)

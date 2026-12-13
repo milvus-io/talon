@@ -1,0 +1,12 @@
+# Optional for either state backend. Apply with the matching
+# coordinator-topology-binding manifest before enabling zone affinity.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: talon-coordinator-topology-reader
+  labels:
+    app.kubernetes.io/name: talon
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]

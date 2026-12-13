@@ -20,13 +20,14 @@ use std::sync::Arc;
 use talon_core::{BlockId, ObjectId, Version};
 
 use crate::coordinator_client::{CoordinatorClient, CoordinatorError};
-use crate::membership_cache::{MembershipCache, MembershipSnapshot};
+use crate::membership_cache::{MembershipCache, MembershipSnapshot, PublishedMembership};
 use crate::metrics::{ReadStats, ZoneMatch, ZoneReadObserver};
 use crate::placement_cache::PlacementCache;
 use crate::pool::ConnectionPool;
 use crate::range_stream::CacheReadError;
 use crate::read_plan::plan_read;
 use crate::worker_client::WorkerError;
+use crate::ZonePolicy;
 
 pub(crate) enum DetailedBlockReadError {
     Block(BlockReadError),
@@ -66,7 +67,7 @@ pub enum BlockReadError {
         #[source]
         source: WorkerError,
     },
-    /// The cluster returned no owners for the block (empty cluster).
+    /// The effective placement contains no owners for the block.
     #[error("no owners for block")]
     NoOwners,
     /// All configured logical candidates failed, without refreshing discovery.
@@ -118,8 +119,6 @@ pub struct BlockReader {
     pub(crate) load_slots: Arc<tokio::sync::Semaphore>,
     /// One independently scheduled discovery thread shared by reader clones.
     discovery_refresh: Arc<crate::discovery::DiscoveryRefresh>,
-    /// This reader's own deployment zone, for read classification (ADR 0006).
-    zone: Option<String>,
     /// Sink for zone-classified read events; defaults to a no-op.
     zone_observer: Arc<dyn ZoneReadObserver>,
 }
@@ -150,7 +149,6 @@ impl BlockReader {
             membership,
             load_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             discovery_refresh,
-            zone: None,
             zone_observer: Arc::new(crate::metrics::NoopZoneReadObserver),
         }
     }
@@ -178,16 +176,23 @@ impl BlockReader {
     /// observer also measures the cross-zone baseline before the filter is
     /// turned on.
     pub fn with_zone_affinity(
-        mut self,
+        self,
         zone: Option<String>,
         enabled: bool,
         observer: Arc<dyn ZoneReadObserver>,
     ) -> Self {
-        self.membership = Arc::new(
-            MembershipCache::new(self.cache.ttl_ms()).with_zone_affinity(zone.clone(), enabled),
-        );
+        self.with_zone_policy(ZonePolicy::explicit(zone, enabled), observer)
+    }
+
+    /// Set discovery zone policy and observe reads against the effective zone.
+    pub fn with_zone_policy(
+        mut self,
+        policy: ZonePolicy,
+        observer: Arc<dyn ZoneReadObserver>,
+    ) -> Self {
+        self.membership =
+            Arc::new(MembershipCache::new(self.cache.ttl_ms()).with_zone_policy(policy));
         self.configure_discovery();
-        self.zone = zone;
         self.zone_observer = observer;
         self
     }
@@ -222,6 +227,14 @@ impl BlockReader {
         &self.stats
     }
 
+    /// Whether the last published view includes a serving placement candidate.
+    /// Discovery failures and refresh age leave the published view usable.
+    pub fn has_serving_workers(&self) -> bool {
+        self.membership
+            .last_good()
+            .is_some_and(|snapshot| snapshot.has_serving_workers())
+    }
+
     /// Read a versioned block slice only when it is already resident in Talon.
     ///
     /// Unlike [`read_block`](Self::read_block), this operation cannot invoke a
@@ -233,10 +246,12 @@ impl BlockReader {
         offset_in_block: u32,
         len: u32,
     ) -> Result<Vec<u8>, CacheReadError> {
-        let snapshot = self
-            .membership_snapshot()
+        let published = self
+            .discovery_refresh
+            .snapshot()
             .await
             .map_err(cache_block_error)?;
+        let snapshot = &published.snapshot;
         let mut last = BlockReadError::NoOwners;
         for (target, candidate) in snapshot.candidates(block, self.replicas_k) {
             let worker = match candidate {
@@ -256,7 +271,7 @@ impl BlockReader {
                 .await;
             let error = match result {
                 Ok(bytes) if bytes.len() == len as usize => {
-                    self.record_zone_read(worker.addr(), bytes.len() as u64);
+                    self.record_zone_read(&published, worker.addr(), bytes.len() as u64);
                     return Ok(bytes);
                 }
                 Ok(bytes) => WorkerError::RangeLengthMismatch {
@@ -407,7 +422,8 @@ impl BlockReader {
         mode: OriginReadMode,
         namespace: &talon_core::NamespaceId,
     ) -> Result<usize, BlockReadError> {
-        let snapshot = self.membership_snapshot().await?;
+        let published = self.discovery_refresh.snapshot().await?;
+        let snapshot = &published.snapshot;
         self.stats.record_cache_miss();
         let offset = block.offset + u64::from(offset_in_block);
         let mut last = BlockReadError::NoOwners;
@@ -454,7 +470,7 @@ impl BlockReader {
             let error = match result {
                 Ok(n) if n == dst.len() => {
                     self.stats.add_bytes_served(n as u64);
-                    self.record_zone_read(worker.addr(), n as u64);
+                    self.record_zone_read(&published, worker.addr(), n as u64);
                     return Ok(n);
                 }
                 Ok(n) => WorkerError::RangeLengthMismatch {
@@ -497,7 +513,8 @@ impl BlockReader {
         len: u32,
         mode: OriginReadMode,
     ) -> Result<Vec<u8>, DetailedBlockReadError> {
-        let snapshot = self.membership_snapshot().await?;
+        let published = self.discovery_refresh.snapshot().await?;
+        let snapshot = &published.snapshot;
         self.stats.record_cache_miss();
         let offset = block.offset + u64::from(offset_in_block);
         let mut last = BlockReadError::NoOwners;
@@ -534,7 +551,7 @@ impl BlockReader {
             let error = match result {
                 Ok(bytes) if bytes.len() == len as usize => {
                     self.stats.add_bytes_served(bytes.len() as u64);
-                    self.record_zone_read(worker.addr(), bytes.len() as u64);
+                    self.record_zone_read(&published, worker.addr(), bytes.len() as u64);
                     return Ok(bytes);
                 }
                 Ok(bytes) => WorkerError::RangeLengthMismatch {
@@ -657,23 +674,21 @@ impl BlockReader {
         Ok(snapshot.owner(&block)?.addr().to_owned())
     }
 
-    /// Classify one served worker read against this reader's zone and report
-    /// it. The last-good snapshot is authoritative enough for metrics; a
-    /// worker whose zone is not (yet) known classifies as `unknown`.
-    fn record_zone_read(&self, address: &str, bytes: u64) {
-        let matched = match (&self.zone, self.membership.last_good()) {
-            (Some(zone), Some(snapshot)) => match snapshot.zones_by_address.get(address) {
-                Some(worker_zone) if worker_zone == zone => ZoneMatch::Same,
-                Some(_) => ZoneMatch::Cross,
-                None => ZoneMatch::Unknown,
-            },
+    /// Classify a served read using the view that selected its worker.
+    fn record_zone_read(&self, published: &PublishedMembership, address: &str, bytes: u64) {
+        let matched = match (
+            published.effective_zone.zone.as_ref(),
+            published.snapshot.zones_by_address.get(address),
+        ) {
+            (Some(zone), Some(worker_zone)) if zone == worker_zone => ZoneMatch::Same,
+            (Some(_), Some(_)) => ZoneMatch::Cross,
             _ => ZoneMatch::Unknown,
         };
         self.zone_observer.worker_read(matched, bytes);
     }
 
     pub(crate) async fn membership_snapshot(&self) -> Result<MembershipSnapshot, BlockReadError> {
-        self.discovery_refresh.snapshot().await
+        Ok(self.discovery_refresh.snapshot().await?.snapshot)
     }
 }
 
@@ -1211,7 +1226,11 @@ mod tests {
     }
 
     /// A coordinator advertising two logical workers in different zones.
-    async fn mock_zoned_coordinator(az_a: String, az_b: String) -> String {
+    async fn mock_zoned_coordinator(
+        az_a: String,
+        az_b: String,
+        routing: Option<tokio::sync::watch::Receiver<(bool, Option<String>)>>,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
@@ -1221,6 +1240,7 @@ mod tests {
                     Err(_) => return,
                 };
                 let (az_a, az_b) = (az_a.clone(), az_b.clone());
+                let routing = routing.clone();
                 tokio::spawn(async move {
                     loop {
                         let mut hdr = [0u8; HEADER_LEN];
@@ -1230,25 +1250,35 @@ mod tests {
                         let h = FrameHeader::decode(&hdr).unwrap();
                         let mut body = vec![0u8; h.length as usize];
                         s.read_exact(&mut body).await.unwrap();
-                        let reply = membership_fixture::zoned(vec![
-                            talon_transport::ZonedNodeInfo {
-                                info: NodeInfo {
-                                    id: NodeId::new("w1"),
-                                    address: az_a.clone(),
-                                    role: NodeRole::Worker,
+                        let ControlMessage::MembershipList { mut view } =
+                            membership_fixture::zoned(vec![
+                                talon_transport::ZonedNodeInfo {
+                                    info: NodeInfo {
+                                        id: NodeId::new("w1"),
+                                        address: az_a.clone(),
+                                        role: NodeRole::Worker,
+                                    },
+                                    zone: Some("az-a".into()),
                                 },
-                                zone: Some("az-a".into()),
-                            },
-                            talon_transport::ZonedNodeInfo {
-                                info: NodeInfo {
-                                    id: NodeId::new("w2"),
-                                    address: az_b.clone(),
-                                    role: NodeRole::Worker,
+                                talon_transport::ZonedNodeInfo {
+                                    info: NodeInfo {
+                                        id: NodeId::new("w2"),
+                                        address: az_b.clone(),
+                                        role: NodeRole::Worker,
+                                    },
+                                    zone: Some("az-b".into()),
                                 },
-                                zone: Some("az-b".into()),
-                            },
-                        ]);
-                        s.write_all(&talon_transport::encode(0, &reply).unwrap())
+                            ])
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(routing) = &routing {
+                            let policy = routing.borrow();
+                            view.zone_affinity = policy.0;
+                            view.client_zone = policy.1.clone();
+                        }
+                        let reply = ControlMessage::MembershipList { view };
+                        s.write_all(&talon_transport::encode(h.request_id, &reply).unwrap())
                             .await
                             .unwrap();
                         s.flush().await.unwrap();
@@ -1286,7 +1316,7 @@ mod tests {
         let hits_b = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let worker_a = mock_worker(Arc::clone(&hits_a)).await;
         let worker_b = mock_worker(Arc::clone(&hits_b)).await;
-        let coordinator = mock_zoned_coordinator(worker_a, worker_b).await;
+        let coordinator = mock_zoned_coordinator(worker_a, worker_b, None).await;
 
         let observer = Arc::new(CountingZoneObserver::default());
         let cache = Arc::new(PlacementCache::new(10_000));
@@ -1311,12 +1341,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_topology_discovery_refresh_rebuilds_zone_placement_and_metrics() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        let hits_a = Arc::new(AtomicU32::new(0));
+        let hits_b = Arc::new(AtomicU32::new(0));
+        let a = mock_worker(hits_a.clone()).await;
+        let b = mock_worker(hits_b.clone()).await;
+        let (set_policy, advertised) = tokio::sync::watch::channel((true, Some("az-a".into())));
+        let coordinator = mock_zoned_coordinator(a, b, Some(advertised)).await;
+        let observer = Arc::new(CountingZoneObserver::default());
+        let reader = BlockReader::new(
+            CoordinatorClient::new(coordinator),
+            Arc::new(PlacementCache::new(100)),
+            3,
+        )
+        .with_zone_policy(ZonePolicy::default(), observer.clone());
+        let initial = reader.membership_snapshot().await.unwrap();
+        let block = block();
+        reader.read_block(&block, 0, 4).await.unwrap();
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        for (affinity, zone, workers) in [
+            (true, None, 0),
+            (true, Some("az-b"), 1),
+            (false, Some("absent"), 2),
+            (false, None, 2),
+        ] {
+            let previous = reader.membership.last_good().unwrap();
+            set_policy.send_replace((affinity, zone.map(str::to_owned)));
+            let published = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let published = reader.membership.last_published().unwrap();
+                    if published.effective_zone.zone.as_deref() == zone
+                        && published.effective_zone.affinity == affinity
+                    {
+                        break published.snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("policy refresh");
+            assert_eq!(published.epoch, initial.epoch);
+            assert_eq!(
+                Arc::ptr_eq(&published.placement, &previous.placement),
+                !affinity && zone.is_none(),
+            );
+            assert_eq!(published.placement.worker_count(), workers);
+            if workers > 0 {
+                reader.read_block(&block, 0, 4).await.unwrap();
+            } else {
+                assert!(matches!(
+                    reader.read_block(&block, 0, 4).await,
+                    Err(BlockReadError::NoOwners)
+                ));
+                assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+            }
+            if zone == Some("az-b") {
+                assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+            }
+        }
+        assert_eq!(observer.same.load(Ordering::SeqCst), 2);
+        assert_eq!(observer.cross.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.unknown.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn absent_or_unknown_local_zone_never_contacts_workers() {
         let hits_a = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let hits_b = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let worker_a = mock_worker(hits_a.clone()).await;
         let worker_b = mock_worker(hits_b.clone()).await;
-        let coordinator = mock_zoned_coordinator(worker_a, worker_b).await;
+        let coordinator = mock_zoned_coordinator(worker_a, worker_b, None).await;
         for api in READ_APIS {
             for zone in [None, Some("az-c".into())] {
                 let reader = BlockReader::new(
@@ -1360,7 +1461,7 @@ mod tests {
                     )
                     .await;
                     let b = mock_worker(remote.clone()).await;
-                    let coordinator = mock_zoned_coordinator(a, b).await;
+                    let coordinator = mock_zoned_coordinator(a, b, None).await;
                     let reader = BlockReader::new(
                         CoordinatorClient::new(coordinator),
                         Arc::new(PlacementCache::new(500)),
@@ -2290,6 +2391,8 @@ mod tests {
             topology_token: 9,
             state_token: 1,
             valid_for_ms: 500,
+            zone_affinity: false,
+            client_zone: None,
             workers: vec![
                 DiscoveredWorker {
                     member: WorkerMember {
@@ -2366,6 +2469,8 @@ mod tests {
                     topology_token: 1,
                     state_token: 1,
                     valid_for_ms: 500,
+                    zone_affinity: false,
+                    client_zone: None,
                     workers: vec![DiscoveredWorker {
                         member: WorkerMember {
                             worker_id: "w1".into(),

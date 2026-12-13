@@ -26,9 +26,12 @@ pub const WORKER_SECRET_EXAMPLE_YAML: &str =
 pub const SERVICE_YAML: &str = include_str!("../../../deploy/kubernetes/service.yaml");
 /// Least-privilege RBAC for the Kubernetes backend.
 pub const RBAC_YAML: &str = include_str!("../../../deploy/kubernetes/rbac.yaml");
-/// Node-label lookup RBAC, independent of the coordinator state backend.
+/// Worker node-label lookup RBAC, independent of the coordinator state backend.
 pub const NODE_ZONE_RBAC_YAML: &str =
     include_str!("../../../deploy/kubernetes/node-zone-rbac.yaml");
+/// Optional coordinator client topology lookup RBAC for either state backend.
+pub const COORDINATOR_TOPOLOGY_RBAC_YAML: &str =
+    include_str!("../../../deploy/kubernetes/coordinator-topology-rbac.yaml");
 /// Example Secret template for etcd credentials/TLS.
 pub const ETCD_SECRET_EXAMPLE_YAML: &str =
     include_str!("../../../deploy/kubernetes/etcd-secret.example.yaml");
@@ -64,6 +67,7 @@ mod tests {
             ("service", SERVICE_YAML),
             ("rbac", RBAC_YAML),
             ("node-zone-rbac", NODE_ZONE_RBAC_YAML),
+            ("coordinator-topology-rbac", COORDINATOR_TOPOLOGY_RBAC_YAML),
             ("etcd-secret.example", ETCD_SECRET_EXAMPLE_YAML),
             ("servicemonitor", SERVICEMONITOR_YAML),
         ] {
@@ -74,11 +78,25 @@ mod tests {
 
     #[test]
     fn both_coordinator_deployments_run_three_replicas_behind_a_service() {
-        for yaml in [COORDINATOR_KUBERNETES_YAML, COORDINATOR_ETCD_YAML] {
-            let deployment = parse_documents(yaml)
+        for (yaml, account) in [
+            (COORDINATOR_KUBERNETES_YAML, "talon-coordinator"),
+            (COORDINATOR_ETCD_YAML, "talon-coordinator-etcd"),
+        ] {
+            let documents = parse_documents(yaml);
+            assert!(!documents
+                .iter()
+                .any(|d| d["kind"] == "ClusterRole" || d["kind"] == "ClusterRoleBinding"));
+            let deployment = documents
                 .into_iter()
                 .find(|d| d.get("kind").and_then(|k| k.as_str()) == Some("Deployment"))
                 .expect("a Deployment");
+            let pod = &deployment["spec"]["template"]["spec"];
+            assert_eq!(pod["serviceAccountName"], account);
+            assert!(!pod["containers"][0]["env"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "TALON_COORDINATOR_ZONE_AFFINITY"));
             let replicas = deployment["spec"]["replicas"].as_u64().unwrap();
             assert!(replicas >= 3, "HA needs >= 3 replicas, got {replicas}");
             // Zero-unavailable rolling update preserves quorum.
@@ -101,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn sidecars_enable_local_affinity_without_cross_zone_retries() {
+    fn sidecars_use_coordinator_discovery_without_client_overrides() {
         for yaml in [
             include_str!("../../../deploy/kubernetes/gateway-s3-sidecar.yaml"),
             include_str!("../../../deploy/kubernetes/gateway-azure-sidecar.yaml"),
@@ -109,7 +127,6 @@ mod tests {
             let docs = parse_documents(yaml);
             let dep = docs.iter().find(|d| d["kind"] == "Deployment").unwrap();
             let pod = &dep["spec"]["template"]["spec"];
-            assert_eq!(pod["serviceAccountName"], "talon-gateway");
             let gateway = pod["containers"]
                 .as_sequence()
                 .unwrap()
@@ -117,27 +134,18 @@ mod tests {
                 .find(|c| c["name"] == "talon-gateway")
                 .unwrap();
             let env = gateway["env"].as_sequence().unwrap();
-            for (name, value) in [
-                ("TALON_ZONE_AFFINITY", "true"),
-                ("TALON_COORDINATOR_ADDR", "talon-coordinator:7000"),
-            ] {
-                assert_eq!(
-                    env.iter().find(|e| e["name"] == name).unwrap()["value"],
-                    value
-                );
+            assert_eq!(
+                env.iter()
+                    .find(|e| e["name"] == "TALON_COORDINATOR_ADDR")
+                    .unwrap()["value"],
+                "talon-coordinator:7000"
+            );
+            for name in ["TALON_ZONE", "TALON_NODE_NAME", "TALON_ZONE_AFFINITY"] {
+                assert!(!env.iter().any(|e| e["name"] == name));
             }
-        }
-        let docs = parse_documents(NODE_ZONE_RBAC_YAML);
-        let binding = docs
-            .iter()
-            .find(|d| d["kind"] == "ClusterRoleBinding")
-            .unwrap();
-        for account in ["talon-worker", "talon-gateway"] {
-            assert!(binding["subjects"]
-                .as_sequence()
-                .unwrap()
+            assert!(!docs
                 .iter()
-                .any(|s| s["name"] == account));
+                .any(|d| d["apiVersion"] == "rbac.authorization.k8s.io/v1"));
         }
     }
 
@@ -184,8 +192,10 @@ mod tests {
 
     #[test]
     fn kubernetes_backend_uses_least_privilege_state_rbac() {
-        let mut docs = parse_documents(RBAC_YAML);
-        docs.extend(parse_documents(NODE_ZONE_RBAC_YAML));
+        let docs = parse_documents(RBAC_YAML);
+        assert!(!docs
+            .iter()
+            .any(|d| d["kind"] == "ClusterRole" || d["kind"] == "ClusterRoleBinding"));
         let role = docs
             .iter()
             .find(|d| d.get("kind").and_then(|k| k.as_str()) == Some("Role"))
@@ -216,46 +226,6 @@ mod tests {
                 }
                 resources => panic!("unexpected state resources: {resources:?}"),
             }
-        }
-        // Cluster-wide grants are allowed only for the zone lookup (ADR
-        // 0006): nodes are cluster-scoped, so reading the node's zone label
-        // cannot be namespaced. Pin every ClusterRole to exactly read-only
-        // `get` on nodes — anything broader is over-broad again.
-        let cluster_roles: Vec<_> = docs
-            .iter()
-            .filter(|d| d.get("kind").and_then(|k| k.as_str()) == Some("ClusterRole"))
-            .collect();
-        for role in &cluster_roles {
-            assert_eq!(
-                role["metadata"]["name"].as_str(),
-                Some("talon-node-zone-reader")
-            );
-            let rules = role["rules"].as_sequence().unwrap();
-            assert_eq!(rules.len(), 1, "one rule only");
-            let resources: Vec<_> = rules[0]["resources"]
-                .as_sequence()
-                .unwrap()
-                .iter()
-                .filter_map(|r| r.as_str())
-                .collect();
-            assert_eq!(resources, ["nodes"]);
-            let verbs: Vec<_> = rules[0]["verbs"]
-                .as_sequence()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            assert_eq!(verbs, ["get"], "read-only, no list/watch");
-        }
-        // The binding must grant exactly that role, nothing else.
-        for binding in docs
-            .iter()
-            .filter(|d| d.get("kind").and_then(|k| k.as_str()) == Some("ClusterRoleBinding"))
-        {
-            assert_eq!(
-                binding["roleRef"]["name"].as_str(),
-                Some("talon-node-zone-reader")
-            );
         }
     }
 
@@ -301,6 +271,7 @@ mod tests {
         // Horizontally scalable.
         assert!(dep["spec"]["replicas"].as_u64().unwrap() >= 1);
         let spec = &dep["spec"]["template"]["spec"];
+        assert_eq!(spec["serviceAccountName"], "talon-worker");
         assert!(spec["terminationGracePeriodSeconds"].as_u64().unwrap() >= 20);
         // Runs as the image's non-root user.
         assert_eq!(
@@ -312,6 +283,12 @@ mod tests {
             assert!(!c[probe].is_null(), "worker missing {probe}");
         }
         let envs = c["env"].as_sequence().unwrap();
+        assert_eq!(
+            envs.iter()
+                .find(|e| e["name"] == "TALON_NODE_NAME")
+                .unwrap()["valueFrom"]["fieldRef"]["fieldPath"],
+            "spec.nodeName"
+        );
         assert!(!envs
             .iter()
             .any(|e| e["name"].as_str() == Some("TALON_WORKER_NODE_ID")));

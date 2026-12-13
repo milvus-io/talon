@@ -73,25 +73,43 @@ See `values.yaml` for the full list.
 rejects invalid configurations at render time — an unknown backend, or the
 `memory` backend with more than one replica.
 
+## Staged image upgrades
+
+Helm shares `image.tag` across Coordinator and Worker and defaults to schema-6
+`0.3.1`. Set `schema7_tag` to a tested schema-7 tag and use the release's values.
+Keep the Worker replica count fixed and set the partition to that count to
+hold existing Worker Pods on their current revision.
+
+```sh
+worker_replicas=$(kubectl -n talon get statefulset talon-worker -o jsonpath='{.spec.replicas}')
+helm upgrade talon deploy/helm/talon -n talon -f values-production.yaml \
+  --set-string image.tag="$schema7_tag" --set worker.replicas="$worker_replicas" \
+  --set worker.rollingUpdate.partition="$worker_replicas"
+kubectl -n talon rollout status deployment/talon-coordinator
+```
+
+Once all Coordinator replicas are updated and ready, upgrade clients and lower
+the Worker partition in either order. Use the same Helm values and image tag
+when [lowering the partition one ordinal at a time](../../../docs/how-to/rolling-upgrade.md#replace-one-worker-at-a-time).
+
 ## Multi-AZ deployments
 
-Use `values-multi-az.example.yaml` with real node zone labels, a tested image
-tag, and your retained storage class. `multiAz.enabled=true` requires Kubernetes
-1.30+, an HA backend, at least two distinct zones, and enough replicas to cover
-every zone. The chart restricts scheduling to the listed zones and adds
-`minDomains`, `DoNotSchedule`, zone discovery and node `get` RBAC for both HA
-backends. Storage must be provisionable in every zone. Missing capacity leaves
-Pods Pending; the chart does not silently relax locality.
+Set `multiAz.enabled=true` with the `kubernetes` or `etcd` backend and at least
+one Coordinator. Set a tested schema-7 tag in the
+[example values](values-multi-az.example.yaml) for automatic membership hints.
 
-Gateway sidecars and SDK applications remain in application-owned Deployments.
-Bind their existing ServiceAccounts through `multiAz.clientServiceAccounts`,
-inject `spec.nodeName` as `TALON_NODE_NAME`, and mount the ServiceAccount token
-and cluster CA. Set `TALON_ZONE_AFFINITY=true` on each reader. Worker, Gateway
-and SDKs discover their Node zone once at startup; explicit `TALON_ZONE` bypasses
-the lookup and needs no Node RBAC. See the [Pod configuration](../../kubernetes/README.md). With affinity enabled,
-reads stay local and fail when no usable local owner exists. See the
-[zone-affinity runbook](../../../docs/operations/zone-affinity.md) before
-enabling zone discovery on existing persistent members.
+The default `ScheduleAnyway` policy prefers even zone spread and allows fewer
+replicas than zones. An empty `multiAz.zones` leaves zone placement unrestricted;
+a list restricts new Pods to those zones. `multiAz.strictSpread=true` uses
+`DoNotSchedule` with `minDomains` and requires Kubernetes 1.30+, at least two
+listed zones, and enough replicas for one per zone in each enabled workload.
+Provision compatible storage and Workers in zones with local-read demand.
+
+The chart enables Coordinator hints and grants Coordinators `get/list/watch`
+on Pods and Nodes and Workers `get nodes`. Readers using hints need no topology
+RBAC. Use `multiAz.clientServiceAccounts` to grant legacy reader Node lookup.
+See [zone affinity](../../../docs/operations/zone-affinity.md) for the Pod IP
+requirement, reader overrides and existing Worker membership migration.
 
 ## Worker configuration
 

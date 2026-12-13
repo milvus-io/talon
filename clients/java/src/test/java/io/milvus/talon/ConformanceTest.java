@@ -59,11 +59,16 @@ public final class ConformanceTest {
         });
 
         check("persistent discovery matches Rust", () -> {
-            Messages.Discovery view = Messages.readDiscovery(body(byName.get("control.membership_instances")).body);
+            Messages.Discovery view = Messages.readDiscovery(body(byName.get("control.membership_instances")));
             assertEquals(7L, view.topology(), "topology");
+            assertTrue(view.zoneAffinity(), "zone affinity enabled");
+            assertEquals("z", view.clientZone(), "client zone");
             assertEquals(2, view.workers().size(), "logical members");
             assertEquals(0, view.workers().get(0).state(), "offline logical owner");
             assertEquals("process-2", view.workers().get(1).instance(), "incarnation");
+            Messages.Discovery legacy = Messages.readDiscovery(body(byName.get("control.membership_instances_v6")));
+            assertEquals(new Messages.Discovery(view.topology(), view.state(), view.validForMs(),
+                    false, null, view.workers()), legacy, "schema 6 membership without hints");
             Messages.Response failure = body(byName.get("control.unavailable"));
             assertEquals(Messages.TAG_CONTROL_FAILURE, failure.tag, "control failure tag");
             TalonException error = TalonException.decode(failure.body);
@@ -214,7 +219,7 @@ public final class ConformanceTest {
             }
         });
         check("incompatible control schemas fail before decoding tags", () -> {
-            for (int schema : new int[] {0, 1, 2, 3, 4, 5, 7}) {
+            for (int schema : new int[] {0, 1, 2, 3, 4, 5, 8}) {
                 boolean rejected = false;
                 try {
                     Messages.decodeBody(new Bincode.Writer().u16(schema).variant(0).toBytes());
@@ -224,21 +229,28 @@ public final class ConformanceTest {
         });
         check("discovery respects advertised lifetime and thirty second cap", () -> {
             for (long[] limits : new long[][] {{0, 0}, {50, 50}, {30_000, 30_000}, {60_000, 30_000}}) {
-                byte[] body = new Bincode.Writer().u64(1).u64(2).u64(limits[0]).u64(0).toBytes();
-                Messages.Discovery view = Messages.readDiscovery(new Bincode.Reader(body));
+                byte[] body = new Bincode.Writer().u64(1).u64(2).u64(limits[0]).u8(0).u8(0).u64(0).toBytes();
+                Messages.Discovery view = readDiscoveryFields(body);
                 assertEquals(limits[1], view.validForMs(), "discovery lifetime");
             }
         });
+        check("client zone accepts 256 UTF-8 bytes and rejects oversized or malformed values", () -> {
+            String boundary = "界".repeat(85) + "a";
+            assertEquals(boundary, readDiscoveryFields(zoneFields().string(boundary).u64(0).toBytes()).clientZone(),
+                    "256 UTF-8 bytes");
+            rejectClientZone(zoneFields().string(boundary + "b").u64(0), "exceeds 256 UTF-8 bytes");
+            rejectClientZone(zoneFields().u64(2).u8(0xc3).u8(0x28).u64(0), "not valid UTF-8");
+        });
         check("membership preserves offline and conflicting logical owners", () -> {
-            Bincode.Writer w = new Bincode.Writer().u64(1).u64(2).u64(500).u64(2);
+            Bincode.Writer w = new Bincode.Writer().u64(1).u64(2).u64(500).u8(0).u8(0).u64(2);
             w.string("offline").u8(1).string("zone-a").u8(0).variant(0);
             w.string("conflict").u8(0).u8(0).variant(1);
-            List<NodeInfo> nodes = Messages.readMembershipList(new Bincode.Reader(w.toBytes()));
+            List<Messages.DiscoveredWorker> nodes = readDiscoveryFields(w.toBytes()).workers();
             assertEquals(2, nodes.size(), "logical member count");
             assertEquals("offline", nodes.get(0).id(), "offline id");
             assertEquals("conflict", nodes.get(1).id(), "conflict id");
-            assertEquals("", nodes.get(0).address(), "offline address");
-            assertEquals("", nodes.get(1).address(), "conflict address");
+            assertTrue(nodes.get(0).address() == null, "offline address");
+            assertTrue(nodes.get(1).address() == null, "conflict address");
         });
         frameHeaderDecodes(byName);
         frameHeaderEncodesIdentically(byName);
@@ -271,11 +283,28 @@ public final class ConformanceTest {
 
     // --- the checks --------------------------------------------------------
 
+    private static Messages.Discovery readDiscoveryFields(byte[] fields) {
+        return Messages.readDiscovery(new Messages.Response(7, Messages.TAG_MEMBERSHIP_LIST, new Bincode.Reader(fields)));
+    }
+
+    private static Bincode.Writer zoneFields() {
+        return new Bincode.Writer().u64(1).u64(2).u64(500).u8(1).u8(1);
+    }
+
+    private static void rejectClientZone(Bincode.Writer fields, String diagnostic) {
+        try {
+            readDiscoveryFields(fields.toBytes());
+            throw new AssertionError("malformed client zone accepted");
+        } catch (ProtocolException expected) {
+            assertTrue(expected.getMessage().contains(diagnostic), "zone diagnostic");
+        }
+    }
+
     private static void loadBindings(Map<String, byte[]> vectors) {
         check("LOAD encodings match Rust vectors", () -> {
-            assertBytes(vectors.get("control.load_block"), Messages.loadBlock(7,
+            assertCompatibleControl(vectors.get("control.load_block"), Messages.loadBlock(7,
                     new Messages.LoadBlock(new BlockId(new ObjectId(ObjectId.Backend.AZURE, "container", "path/to/object"), 16, 8, "v1"), 1)));
-            assertBytes(vectors.get("control.batch_load"), Messages.batchLoad(8, List.of(
+            assertCompatibleControl(vectors.get("control.batch_load"), Messages.batchLoad(8, List.of(
                     new Messages.LoadBlock(new BlockId(new ObjectId(ObjectId.Backend.AZURE, "container", "a"), 0, 8, "v1"), 8),
                     new Messages.LoadBlock(new BlockId(new ObjectId(ObjectId.Backend.AZURE, "container", "b"), 8, 8, "v2"), 3))));
         });
@@ -284,7 +313,8 @@ public final class ConformanceTest {
             Messages.Response reply = Messages.decodeBody(java.util.Arrays.copyOfRange(vector, Frame.HEADER_LEN, vector.length));
             assertEquals(List.of(new Messages.LoadBlockFailure(1, "origin unavailable")), Messages.loadFailures(reply, 2), "Rust failure vector");
             for (int[] indices : List.of(new int[]{2}, new int[]{0, 0}, new int[]{1, 0})) {
-                Bincode.Writer body = new Bincode.Writer().u16(6).variant(Messages.TAG_BATCH_LOAD_RESULT).u64(indices.length);
+                Bincode.Writer body = new Bincode.Writer().u16(Messages.CONTROL_SCHEMA_VERSION)
+                        .variant(Messages.TAG_BATCH_LOAD_RESULT).u64(indices.length);
                 for (int index : indices) body.u32(index).string("error");
                 boolean rejected = false;
                 try { Messages.loadFailures(Messages.decodeBody(body.toBytes()), 2); }
@@ -473,11 +503,15 @@ public final class ConformanceTest {
             }
         });
         check("initial discovery preserves protocol errors and recovers in the background", () -> {
-            for (boolean incompatibleSchema : new boolean[] {true, false}) {
+            for (int schema : new int[] {5, Messages.MIN_CONTROL_SCHEMA_VERSION, Messages.CONTROL_SCHEMA_VERSION}) {
                 try (PoolPeer peer = new PoolPeer()) {
-                    if (incompatibleSchema) peer.discoverySchema = 5;
-                    else peer.workerState = 3;
-                    String diagnostic = incompatibleSchema ? "control schema 5" : "invalid discovered member";
+                    peer.discoverySchema = schema;
+                    if (schema == Messages.CONTROL_SCHEMA_VERSION) peer.workerState = 3;
+                    String diagnostic = switch (schema) {
+                        case Messages.CONTROL_SCHEMA_VERSION -> "invalid discovered member";
+                        case Messages.MIN_CONTROL_SCHEMA_VERSION -> "control reply schema mismatch: expected 7, got 6";
+                        default -> "control schema " + schema;
+                    };
                     try (TalonClient client = TalonClient.connect(peer.address(), 8)) {
                         try {
                             client.read("s3://bucket/file", "v1", 1, 0, 1, RequestOptions.INHERIT);
@@ -691,14 +725,18 @@ public final class ConformanceTest {
     }
 
     private static void membershipListDecodes(Map<String, byte[]> v) {
-        check("MembershipList decodes node id, address, and role", () -> {
-            Messages.Response r = body(v.get("control.membership_list"));
-            assertEquals(Messages.TAG_MEMBERSHIP_LIST, r.tag, "variant tag");
-            List<NodeInfo> nodes = Messages.readMembershipList(r.body);
-            assertEquals(1, nodes.size(), "node count");
-            assertEquals("worker-a", nodes.get(0).id(), "id");
-            assertEquals("10.0.0.1:7001", nodes.get(0).address(), "address");
-            assertTrue(nodes.get(0).isWorker(), "should be a worker");
+        check("MembershipList decodes node id, address, and state in both schemas", () -> {
+            for (String name : List.of("control.membership_list", "control.membership_list_v6")) {
+                Messages.Response r = body(v.get(name));
+                assertEquals(Messages.TAG_MEMBERSHIP_LIST, r.tag, "variant tag");
+                Messages.Discovery view = Messages.readDiscovery(r);
+                assertTrue(!view.zoneAffinity() && view.clientZone() == null, "no affinity hints");
+                List<Messages.DiscoveredWorker> nodes = view.workers();
+                assertEquals(1, nodes.size(), "node count");
+                assertEquals("worker-a", nodes.get(0).id(), "id");
+                assertEquals("10.0.0.1:7001", nodes.get(0).address(), "address");
+                assertEquals(2, nodes.get(0).state(), "serving");
+            }
         });
     }
 
@@ -742,7 +780,7 @@ public final class ConformanceTest {
                             268_435_456L,
                             256 << 20,
                             "v1");
-            assertBytes(v.get("control.placement_lookup"), Messages.placementLookup(1, block, 1));
+            assertCompatibleControl(v.get("control.placement_lookup"), Messages.placementLookup(1, block, 1));
         });
     }
 
@@ -756,14 +794,21 @@ public final class ConformanceTest {
         check("StatObject encodes byte-exactly", () -> {
             ObjectId object =
                     new ObjectId(ObjectId.Backend.AZURE, "container", "path/to/object");
-            assertBytes(v.get("control.stat_object"), Messages.statObject(3, object));
+            assertCompatibleControl(v.get("control.stat_object"), Messages.statObject(3, object));
         });
     }
 
     /** An empty string is a u64 zero followed by nothing. */
     private static void listObjectsEncodesEmptyPrefix(Map<String, byte[]> v) {
         check("ListObjects encodes an empty prefix byte-exactly", () ->
-                assertBytes(v.get("control.list_objects.empty_prefix"), Messages.listObjects(4, "")));
+                assertCompatibleControl(v.get("control.list_objects.empty_prefix"), Messages.listObjects(4, "")));
+    }
+
+    private static void assertCompatibleControl(byte[] latest, byte[] encoded) {
+        byte[] legacy = latest.clone();
+        legacy[Frame.HEADER_LEN] = 6;
+        legacy[Frame.HEADER_LEN + 1] = 0;
+        assertBytes(legacy, encoded);
     }
 
     private static void versionedRangeEncodesIdentically(Map<String, byte[]> v) {
@@ -978,8 +1023,9 @@ public final class ConformanceTest {
                         discoveryArrived.countDown();
                         if (!discoveryRelease.await(5, TimeUnit.SECONDS)) throw new IOException("discovery gate timed out");
                         Bincode.Writer discovery = new Bincode.Writer().u16(discoverySchema).variant(Messages.TAG_MEMBERSHIP_LIST)
-                                .u64(1).u64(1).u64(discoveryValidityMs).u64(1).string("worker").u8(0).u8(0)
-                                .variant(workerState);
+                                .u64(1).u64(1).u64(discoveryValidityMs);
+                        if (discoverySchema == Messages.CONTROL_SCHEMA_VERSION) discovery.u8(0).u8(0);
+                        discovery.u64(1).string("worker").u8(0).u8(0).variant(workerState);
                         if (workerState == 2) discovery.string("test-instance").string(address());
                         response = discovery.toBytes();
                     } else if (Messages.decodeBody(body).tag == Messages.TAG_LOAD_BLOCK
@@ -1018,7 +1064,8 @@ public final class ConformanceTest {
                         response = w.toBytes();
                     }
                     byte[] replyHeader = new Frame(request.type(), 0,
-                            request.requestId() + (wrongLoadRequestId ? 1 : 0), response.length).encode();
+                            request.requestId() + (wrongLoadRequestId && (controlTag == Messages.TAG_LOAD_BLOCK
+                                    || controlTag == Messages.TAG_BATCH_LOAD) ? 1 : 0), response.length).encode();
                     replyHeader[2] = header[2];
                     writeReplyPart(socket, replyHeader, slowLoadHeader ? byteDelay : 0);
                     writeReplyPart(socket, response, slowLoadHeader ? 0 : byteDelay);

@@ -1,0 +1,15 @@
+# Apply with coordinator-topology-rbac.yaml for the external etcd backend.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: talon-coordinator-topology-reader
+  labels:
+    app.kubernetes.io/name: talon
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: talon-coordinator-topology-reader
+subjects:
+  - kind: ServiceAccount
+    name: talon-coordinator-etcd
+    namespace: talon

@@ -1,6 +1,7 @@
 //! Talon coordinator control and administration servers.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,11 +19,14 @@ use talon_metadata::{
     ClusterCapabilities, MappingRevision, MetadataStore, NamespaceId as MetadataNamespaceId,
 };
 use talon_transport::control_tls::ControlTlsChannel;
-use talon_transport::frame::HEADER_LEN;
 use talon_transport::{codec, ControlMessage, FrameHeader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+
+mod zone_affinity;
+
+use zone_affinity::ZoneAffinity;
 
 /// Upper bound on concurrent control-plane connections (issue #111). Beyond
 /// this, new peers wait for an in-flight connection to finish.
@@ -347,6 +351,7 @@ struct Coordinator {
     lease_ttl: Duration,
     worker_proxy_pool: WorkerProxyPool,
     worker_proxy_slots: Semaphore,
+    zone_affinity: ZoneAffinity,
 }
 
 fn proxy_request_budget(message: &ControlMessage) -> Duration {
@@ -402,13 +407,18 @@ fn append_proxy_attempt_error(errors: &mut String, error: &str) {
 }
 
 impl Coordinator {
-    fn new(observability: Arc<CoordinatorObservability>, lease_ttl: Duration) -> Arc<Self> {
+    fn new(
+        observability: Arc<CoordinatorObservability>,
+        lease_ttl: Duration,
+        zone_affinity: ZoneAffinity,
+    ) -> Arc<Self> {
         Self::with_proxy_limits(
             observability,
             lease_ttl,
             MAX_CONCURRENT_WORKER_PROXY_REQUESTS,
             MAX_IDLE_WORKER_PROXY_CONNECTIONS,
             WORKER_PROXY_IDLE_TTL,
+            zone_affinity,
         )
     }
 
@@ -418,6 +428,7 @@ impl Coordinator {
         max_concurrent: usize,
         max_idle: usize,
         idle_ttl: Duration,
+        zone_affinity: ZoneAffinity,
     ) -> Arc<Self> {
         Arc::new(Self {
             service: PlacementService::new(Membership::new(), RendezvousPlacement),
@@ -425,6 +436,7 @@ impl Coordinator {
             lease_ttl,
             worker_proxy_pool: WorkerProxyPool::new(max_idle, idle_ttl),
             worker_proxy_slots: Semaphore::new(max_concurrent.max(1)),
+            zone_affinity,
         })
     }
 
@@ -700,7 +712,8 @@ impl Coordinator {
         message: &ControlMessage,
         attempt_deadline: tokio::time::Instant,
     ) -> anyhow::Result<(TcpStream, ControlMessage)> {
-        let mut buf = codec::encode(0, message)?;
+        let schema = codec::MIN_CONTROL_SCHEMA_VERSION;
+        let mut buf = codec::encode_for_schema(0, message, schema)?;
         let namespace = REQUEST_NAMESPACE.try_with(Clone::clone).unwrap_or_default();
         talon_transport::envelope::outbound_namespace(&mut buf, address, &namespace)?;
         stream.write_all(&buf).await?;
@@ -725,10 +738,7 @@ impl Coordinator {
                 "worker response did not arrive within its attempt budget",
             )
         })??;
-        let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-        full.extend_from_slice(&header.encode());
-        full.extend_from_slice(&payload);
-        let (_, reply) = codec::decode(&full)?;
+        let reply = codec::decode_reply_parts(&header, &payload, schema)?;
         if !matches!(
             (message, &reply),
             (
@@ -883,7 +893,9 @@ async fn run() -> anyhow::Result<()> {
     let state = Coordinator::new(
         Arc::clone(&observability),
         Duration::from_millis(config.state.lease_ttl_ms),
+        ZoneAffinity::new(config.zone_affinity),
     );
+    let mut zone_watches = state.zone_affinity.spawn_watches();
 
     observability.set_listeners_ready(false);
     // Install authoritative membership before opening listeners. A health
@@ -1004,7 +1016,7 @@ async fn run() -> anyhow::Result<()> {
                 connections.spawn(async move {
                     let _permit = permit;
                     let access = if secure_control_enabled { ControlAccess::PublicOnly } else { ControlAccess::Legacy };
-                    if let Err(error) = handle_conn(stream, state, access).await {
+                    if let Err(error) = handle_conn(stream, state, access, peer.ip()).await {
                         tracing::debug!(%peer, %error, "coordinator connection ended");
                     }
                 });
@@ -1014,6 +1026,7 @@ async fn run() -> anyhow::Result<()> {
     observability.begin_shutdown();
     drop(listener);
     let drain = async {
+        zone_watches.shutdown().await;
         self_heartbeat.abort();
         let _ = self_heartbeat.await;
         while let Some(result) = connections.join_next().await {
@@ -1375,12 +1388,13 @@ async fn push_mapping_revision(
         coordinator_id: update.coordinator_id.to_owned(),
         coordinator_incarnation: update.coordinator_incarnation.to_owned(),
     };
+    let schema = codec::MIN_CONTROL_SCHEMA_VERSION;
     authenticated
         .stream
-        .write_all(&codec::encode(0, &message)?)
+        .write_all(&codec::encode_for_schema(0, &message, schema)?)
         .await?;
     authenticated.stream.flush().await?;
-    let reply = read_control_reply(&mut authenticated.stream).await?;
+    let reply = read_control_reply(&mut authenticated.stream, schema).await?;
     validate_revision_ack(
         reply,
         &authenticated.identity,
@@ -1391,17 +1405,14 @@ async fn push_mapping_revision(
     )
 }
 
-async fn read_control_reply<S>(stream: &mut S) -> anyhow::Result<ControlMessage>
+async fn read_control_reply<S>(stream: &mut S, schema: u16) -> anyhow::Result<ControlMessage>
 where
     S: AsyncRead + Unpin,
 {
     let (header, payload) = talon_transport::read_frame(stream, CONTROL_OPERATION_TIMEOUT)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header.encode());
-    full.extend_from_slice(&payload);
-    Ok(codec::decode(&full)?.1)
+    Ok(codec::decode_reply_parts(&header, &payload, schema)?)
 }
 
 fn validate_revision_ack(
@@ -1567,6 +1578,7 @@ async fn serve_worker_control(
                     authenticated.stream,
                     state,
                     ControlAccess::WorkerService(authenticated.identity),
+                    peer.ip(),
                 )
                 .await
             }
@@ -1594,6 +1606,7 @@ async fn handle_conn<S>(
     mut stream: S,
     state: Arc<Coordinator>,
     access: ControlAccess,
+    peer_ip: IpAddr,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1602,7 +1615,7 @@ where
     tokio::pin!(stopped);
     let _connection = state.observability.metrics().track_connection();
     loop {
-        let (header, message, metadata) = match tokio::select! {
+        let (header, schema, message, metadata) = match tokio::select! {
             biased;
             _ = &mut stopped => return Ok(()),
             frame = read_control(&mut stream) => frame,
@@ -1624,7 +1637,7 @@ where
                 let allowed = access.allows_message(&message);
                 let operation = talon_coordinator::ControlOperation::from_message(&message);
                 let started = Instant::now();
-                let reply = if !allowed {
+                let mut reply = if !allowed {
                     ControlMessage::Ack {
                         ok: false,
                         detail: Some("message is not allowed on this control listener".into()),
@@ -1647,6 +1660,9 @@ where
                         )
                         .await
                 };
+                if let ControlMessage::MembershipList { view } = &mut reply {
+                    state.zone_affinity.advertise(view, peer_ip);
+                }
                 let error = matches!(
                     &reply,
                     ControlMessage::Ack { ok: false, .. }
@@ -1669,7 +1685,7 @@ where
                         .record_placement(error, started.elapsed());
                 }
                 let buffer = talon_transport::envelope::response_version(
-                    codec::encode(header.request_id, &reply)?,
+                    codec::encode_reply_for_schema(header.request_id, reply, schema)?,
                     header.version,
                 );
                 stream.write_all(&buffer).await?;
@@ -1687,6 +1703,7 @@ async fn read_control<S>(
 ) -> anyhow::Result<
     Option<(
         FrameHeader,
+        u16,
         ControlMessage,
         talon_transport::envelope::Metadata,
     )>,
@@ -1704,27 +1721,25 @@ where
             Err(talon_transport::ReadFrameError::Eof) => return Ok(None),
             Err(error) => return Err(anyhow::anyhow!(error)),
         };
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header.encode());
-    full.extend_from_slice(&payload);
-    let (metadata, _) = talon_transport::envelope::decode(&header, &payload)?;
-    let (header, message) = codec::decode_request(&full)?;
-    Ok(Some((header, message, metadata)))
+    let (schema, message, metadata) = codec::decode_request_parts(&header, &payload)?;
+    Ok(Some((header, schema, message, metadata)))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use talon_coordinator::MemoryStateStore;
     use talon_core::{
         NodeHealth, NodeId, NodeMetricsSnapshot, NodeStatus, NODE_STATUS_SCHEMA_VERSION,
     };
+    use talon_transport::frame::HEADER_LEN;
 
     use super::*;
 
-    fn worker_identity(id: &str) -> WorkloadIdentity {
+    pub(super) fn worker_identity(id: &str) -> WorkloadIdentity {
         WorkloadIdentity::new("cluster.example", "cluster-a", WorkloadRole::Worker, id).unwrap()
     }
 
@@ -1938,12 +1953,13 @@ mod tests {
             "coordinator-1",
         );
         observability.check_ready().await.unwrap();
-        let coordinator = Coordinator::new(Arc::clone(&observability), Duration::from_secs(30));
+        let coordinator = test_coordinator(Arc::clone(&observability));
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let connection = tokio::spawn(handle_conn(
             server,
             coordinator,
             ControlAccess::WorkerService(worker_identity("worker-1")),
+            Ipv4Addr::LOCALHOST.into(),
         ));
 
         let spoofed = ControlMessage::NodeStatusHeartbeat {
@@ -1958,7 +1974,7 @@ mod tests {
             .write_all(&codec::encode(0, &spoofed).unwrap())
             .await
             .unwrap();
-        let (_, reply, _) = read_control(&mut client).await.unwrap().unwrap();
+        let (_, _, reply, _) = read_control(&mut client).await.unwrap().unwrap();
         assert!(matches!(reply, ControlMessage::Ack { ok: false, .. }));
         assert!(store.snapshot("cluster-a").await.unwrap().nodes.is_empty());
 
@@ -1974,7 +1990,7 @@ mod tests {
             .write_all(&codec::encode(0, &bound).unwrap())
             .await
             .unwrap();
-        let (_, reply, _) = read_control(&mut client).await.unwrap().unwrap();
+        let (_, _, reply, _) = read_control(&mut client).await.unwrap().unwrap();
         assert!(matches!(
             reply,
             ControlMessage::NodeStatusAck {
@@ -2010,7 +2026,7 @@ mod tests {
             .unwrap(),
         );
         observability.check_ready().await.unwrap();
-        let coordinator = Coordinator::new(Arc::clone(&observability), Duration::from_secs(30));
+        let coordinator = test_coordinator(Arc::clone(&observability));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2092,7 +2108,7 @@ mod tests {
         let store: Arc<dyn ClusterStateStore> = Arc::new(MemoryStateStore::new());
         let observability = observability_over(Arc::clone(&store), "coordinator-1");
         observability.check_ready().await.unwrap();
-        let coordinator = Coordinator::new(observability, Duration::from_secs(30));
+        let coordinator = test_coordinator(observability);
 
         let mut newer = worker_status(
             "cluster-a",
@@ -2137,7 +2153,7 @@ mod tests {
         ));
     }
 
-    fn observability_over(
+    pub(super) fn observability_over(
         store: Arc<dyn ClusterStateStore>,
         node_id: &str,
     ) -> Arc<CoordinatorObservability> {
@@ -2166,12 +2182,17 @@ mod tests {
         )
     }
 
+    fn test_coordinator(observability: Arc<CoordinatorObservability>) -> Arc<Coordinator> {
+        Coordinator::new(
+            observability,
+            Duration::from_secs(30),
+            ZoneAffinity::default(),
+        )
+    }
+
     fn proxy_test_coordinator() -> Arc<Coordinator> {
         let store: Arc<dyn ClusterStateStore> = Arc::new(MemoryStateStore::new());
-        Coordinator::new(
-            observability_over(store, "proxy-test"),
-            Duration::from_secs(30),
-        )
+        test_coordinator(observability_over(store, "proxy-test"))
     }
 
     fn proxy_worker(address: String) -> NodeInfo {
@@ -2219,6 +2240,14 @@ mod tests {
         assert!(pool.lock_idle().by_address.is_empty());
     }
 
+    fn worker_control_reply(header: &FrameHeader, schema: u16, reply: ControlMessage) -> Vec<u8> {
+        assert_eq!(schema, 6);
+        talon_transport::envelope::response_version(
+            codec::encode_reply_for_schema(header.request_id, reply, schema).unwrap(),
+            header.version,
+        )
+    }
+
     #[tokio::test]
     async fn proxy_capacity_wait_respects_the_request_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2228,6 +2257,7 @@ mod tests {
             1,
             1,
             WORKER_PROXY_IDLE_TTL,
+            ZoneAffinity::default(),
         );
         let held = coordinator.worker_proxy_slots.acquire().await.unwrap();
         let workers = [proxy_worker(listener.local_addr().unwrap().to_string())];
@@ -2257,13 +2287,14 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             for namespace in ["a", "b", "default"] {
-                let (_, _, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+                let (header, schema, _, metadata) =
+                    read_control(&mut stream).await.unwrap().unwrap();
                 assert_eq!(
                     metadata.namespace.unwrap_or_default().effective_name(),
                     namespace
                 );
                 stream
-                    .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                    .write_all(&worker_control_reply(&header, schema, stat_reply()))
                     .await
                     .unwrap();
                 stream.flush().await.unwrap();
@@ -2292,7 +2323,8 @@ mod tests {
                 // Close after each reply: subsequent proxy attempts must retry
                 // a stale pooled socket with the same required credentials.
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let (header, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+                let (header, schema, request, metadata) =
+                    read_control(&mut stream).await.unwrap().unwrap();
                 assert_eq!(header.version, if expected.is_some() { 4 } else { 1 });
                 assert_eq!(
                     metadata
@@ -2309,10 +2341,7 @@ mod tests {
                     other => panic!("unexpected request: {other:?}"),
                 };
                 stream
-                    .write_all(&talon_transport::envelope::response_version(
-                        codec::encode(header.request_id, &reply).unwrap(),
-                        header.version,
-                    ))
+                    .write_all(&worker_control_reply(&header, schema, reply))
                     .await
                     .unwrap();
             }
@@ -2332,7 +2361,12 @@ mod tests {
             }
         ));
         let (mut client, stream) = tokio::io::duplex(4096);
-        let connection = tokio::spawn(handle_conn(stream, state, ControlAccess::Legacy));
+        let connection = tokio::spawn(handle_conn(
+            stream,
+            state,
+            ControlAccess::Legacy,
+            Ipv4Addr::LOCALHOST.into(),
+        ));
         for scope in [Some("A"), Some("B"), None] {
             let message = if scope == Some("B") {
                 ControlMessage::ListObjects {
@@ -2388,10 +2422,12 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 server_accepts.fetch_add(1, Ordering::SeqCst);
                 let _connection = tokio::spawn(async move {
-                    while let Some((_, request, _)) = read_control(&mut stream).await.unwrap() {
+                    while let Some((header, schema, request, _)) =
+                        read_control(&mut stream).await.unwrap()
+                    {
                         assert!(matches!(request, ControlMessage::StatObject { .. }));
                         stream
-                            .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                            .write_all(&worker_control_reply(&header, schema, stat_reply()))
                             .await
                             .unwrap();
                         stream.flush().await.unwrap();
@@ -2426,10 +2462,12 @@ mod tests {
             for accepted in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 server_accepts.fetch_add(1, Ordering::SeqCst);
-                let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+                let (header, schema, request, _) =
+                    read_control(&mut stream).await.unwrap().unwrap();
+                assert_eq!(schema, codec::MIN_CONTROL_SCHEMA_VERSION);
                 assert!(matches!(request, ControlMessage::StatObject { .. }));
                 stream
-                    .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                    .write_all(&worker_control_reply(&header, schema, stat_reply()))
                     .await
                     .unwrap();
                 stream.flush().await.unwrap();
@@ -2478,7 +2516,9 @@ mod tests {
                 let release = Arc::clone(&server_release);
                 let started_tx = started_tx.clone();
                 let _connection = tokio::spawn(async move {
-                    while let Some((_, request, _)) = read_control(&mut stream).await.unwrap() {
+                    while let Some((header, schema, request, _)) =
+                        read_control(&mut stream).await.unwrap()
+                    {
                         assert!(matches!(request, ControlMessage::StatObject { .. }));
                         let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(now_active, Ordering::SeqCst);
@@ -2486,7 +2526,7 @@ mod tests {
                         let permit = Arc::clone(&release).acquire_owned().await.unwrap();
                         permit.forget();
                         stream
-                            .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                            .write_all(&worker_control_reply(&header, schema, stat_reply()))
                             .await
                             .unwrap();
                         stream.flush().await.unwrap();
@@ -2502,6 +2542,7 @@ mod tests {
             2,
             2,
             WORKER_PROXY_IDLE_TTL,
+            ZoneAffinity::default(),
         );
         let workers = vec![proxy_worker(address)];
         let mut requests = Vec::new();
@@ -2645,16 +2686,16 @@ mod tests {
         let rejecting_address = rejecting_listener.local_addr().unwrap().to_string();
         let rejecting_server = tokio::spawn(async move {
             let (mut stream, _) = rejecting_listener.accept().await.unwrap();
-            let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, request, _) = read_control(&mut stream).await.unwrap().unwrap();
             assert!(matches!(request, ControlMessage::ListObjects { .. }));
-            let reply = codec::encode(
-                0,
-                &ControlMessage::Ack {
+            let reply = worker_control_reply(
+                &header,
+                schema,
+                ControlMessage::Ack {
                     ok: false,
                     detail: Some("worker backend mismatch".into()),
                 },
-            )
-            .unwrap();
+            );
             stream.write_all(&reply).await.unwrap();
             stream.flush().await.unwrap();
         });
@@ -2663,18 +2704,18 @@ mod tests {
         let serving_address = serving_listener.local_addr().unwrap().to_string();
         let serving_server = tokio::spawn(async move {
             let (mut stream, _) = serving_listener.accept().await.unwrap();
-            let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, request, _) = read_control(&mut stream).await.unwrap().unwrap();
             assert!(matches!(request, ControlMessage::ListObjects { .. }));
-            let reply = codec::encode(
-                0,
-                &ControlMessage::ObjectList {
+            let reply = worker_control_reply(
+                &header,
+                schema,
+                ControlMessage::ObjectList {
                     entries: vec![talon_transport::ObjectEntry {
                         path: "s3/bucket/object".into(),
                         size: 42,
                     }],
                 },
-            )
-            .unwrap();
+            );
             stream.write_all(&reply).await.unwrap();
             stream.flush().await.unwrap();
         });
@@ -2761,7 +2802,7 @@ mod tests {
         let expected_broker = context.credential_broker.clone();
         let stalled_server = tokio::spawn(async move {
             let (mut stream, _) = stalled_listener.accept().await.unwrap();
-            let (_, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+            let (_, _, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
             assert_eq!(request, expected_request);
             assert_eq!(
                 metadata
@@ -2783,7 +2824,8 @@ mod tests {
         let reply = expected_reply.clone();
         let serving_server = tokio::spawn(async move {
             let (mut stream, _) = serving_listener.accept().await.unwrap();
-            let (header, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, request, metadata) =
+                read_control(&mut stream).await.unwrap().unwrap();
             assert_eq!(request, expected_request);
             assert_eq!(
                 metadata
@@ -2794,10 +2836,7 @@ mod tests {
                     .as_ref()
                     .map(|b| (&b.config().url, &b.config().request))
             );
-            let reply = talon_transport::envelope::response_version(
-                codec::encode(header.request_id, &reply).unwrap(),
-                header.version,
-            );
+            let reply = worker_control_reply(&header, schema, reply);
             stream.write_all(&reply).await.unwrap();
             stream.flush().await.unwrap();
         });
@@ -2849,7 +2888,7 @@ mod tests {
         let (first_request_tx, first_request_rx) = tokio::sync::oneshot::channel();
         let first_server = tokio::spawn(async move {
             let (mut stream, _) = first_listener.accept().await.unwrap();
-            let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            let (_, _, request, _) = read_control(&mut stream).await.unwrap().unwrap();
             assert!(matches!(request, ControlMessage::ListObjects { .. }));
             first_request_tx.send(()).unwrap();
             std::future::pending::<()>().await;
@@ -2860,7 +2899,7 @@ mod tests {
         let (second_request_tx, second_request_rx) = tokio::sync::oneshot::channel();
         let second_server = tokio::spawn(async move {
             let (mut stream, _) = second_listener.accept().await.unwrap();
-            let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            let (_, _, request, _) = read_control(&mut stream).await.unwrap().unwrap();
             assert!(matches!(request, ControlMessage::ListObjects { .. }));
             second_request_tx.send(()).unwrap();
             std::future::pending::<()>().await;
@@ -2940,8 +2979,8 @@ mod tests {
         let obs_b = observability_over(Arc::clone(&store), "coord-b");
         obs_a.check_ready().await.unwrap();
         obs_b.check_ready().await.unwrap();
-        let coord_a = Coordinator::new(Arc::clone(&obs_a), Duration::from_secs(30));
-        let coord_b = Coordinator::new(Arc::clone(&obs_b), Duration::from_secs(30));
+        let coord_a = test_coordinator(Arc::clone(&obs_a));
+        let coord_b = test_coordinator(Arc::clone(&obs_b));
 
         let reply = coord_a
             .dispatch(ControlMessage::NodeStatusHeartbeat {
@@ -2987,7 +3026,7 @@ mod tests {
         let store = Arc::new(MemoryStateStore::new());
         let grace = Duration::from_millis(300);
         let obs = observability_over_with_grace(store.clone(), "coord-a", grace);
-        let coordinator = Coordinator::new(obs.clone(), Duration::from_secs(30));
+        let coordinator = test_coordinator(obs.clone());
         let status = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
         assert!(matches!(
             coordinator
@@ -3061,7 +3100,7 @@ mod tests {
         let store = Arc::new(MemoryStateStore::new());
         let obs = observability_over(Arc::clone(&store) as Arc<dyn ClusterStateStore>, "coord-a");
         obs.check_ready().await.unwrap();
-        let coord = Coordinator::new(Arc::clone(&obs), Duration::from_secs(30));
+        let coord = test_coordinator(Arc::clone(&obs));
         // Seed a worker so a "leaky" implementation would have something to serve.
         coord
             .dispatch(ControlMessage::NodeStatusHeartbeat {
@@ -3133,7 +3172,7 @@ mod tests {
         let store = Arc::new(MemoryStateStore::new());
         let obs = observability_over(store.clone(), "coord-a");
         obs.check_ready().await.unwrap();
-        let coord = Coordinator::new(obs.clone(), Duration::from_secs(30));
+        let coord = test_coordinator(obs.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let fake = tokio::spawn(async move {
@@ -3142,7 +3181,10 @@ mod tests {
                 talon_transport::read_frame(&mut stream, Duration::from_secs(2))
                     .await
                     .unwrap();
-            assert_eq!(codec::request_schema(&header, &payload).unwrap(), 6);
+            assert_eq!(
+                codec::request_schema(&header, &payload).unwrap(),
+                codec::MIN_CONTROL_SCHEMA_VERSION
+            );
             stream.write_all(&[0u8; HEADER_LEN]).await.unwrap();
         });
         let reply = coord
@@ -3200,8 +3242,15 @@ mod tests {
         // Force the response to remain in flight until the client reads it.
         let (mut client, stream) = tokio::io::duplex(1);
         let serving = state.clone();
-        let mut task =
-            tokio::spawn(async move { handle_conn(stream, serving, ControlAccess::Legacy).await });
+        let mut task = tokio::spawn(async move {
+            handle_conn(
+                stream,
+                serving,
+                ControlAccess::Legacy,
+                Ipv4Addr::LOCALHOST.into(),
+            )
+            .await
+        });
         client
             .write_all(&codec::encode(1, &ControlMessage::MembershipQuery {}).unwrap())
             .await
@@ -3213,7 +3262,7 @@ mod tests {
             .await
             .is_err());
         let mut response = prefix.as_slice().chain(client);
-        let (_, message, _) =
+        let (_, _, message, _) =
             tokio::time::timeout(Duration::from_secs(1), read_control(&mut response))
                 .await
                 .unwrap()
@@ -3238,8 +3287,15 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let serving = state.clone();
-        let task =
-            tokio::spawn(async move { handle_conn(stream, serving, ControlAccess::Legacy).await });
+        let task = tokio::spawn(async move {
+            handle_conn(
+                stream,
+                serving,
+                ControlAccess::Legacy,
+                Ipv4Addr::LOCALHOST.into(),
+            )
+            .await
+        });
         client
             .write_all(&codec::encode(1, &ControlMessage::MembershipQuery {}).unwrap())
             .await
@@ -3286,7 +3342,7 @@ mod tests {
         let store = Arc::new(MemoryStateStore::new());
         let obs = observability_over(store, "coordinator-1");
         obs.check_ready().await.unwrap();
-        let coordinator = Coordinator::new(obs, Duration::from_secs(30));
+        let coordinator = test_coordinator(obs);
         let mut status = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
         status
             .labels
@@ -3341,7 +3397,7 @@ mod tests {
         use talon_core::worker_membership::InstanceState;
         let store = Arc::new(MemoryStateStore::new());
         let obs = observability_over(store.clone(), "coordinator-1");
-        let coordinator = Coordinator::new(obs.clone(), Duration::from_secs(30));
+        let coordinator = test_coordinator(obs.clone());
         let first = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
         assert!(matches!(
             coordinator

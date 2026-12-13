@@ -21,6 +21,8 @@ pub fn zoned(nodes: Vec<ZonedNodeInfo>) -> ControlMessage {
             topology_token: 1,
             state_token: 1,
             valid_for_ms: 500,
+            zone_affinity: false,
+            client_zone: None,
             workers: nodes
                 .into_iter()
                 .map(|node| DiscoveredWorker {

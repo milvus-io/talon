@@ -127,6 +127,11 @@ impl S3AdapterConfig {
 
 /// Cache streaming interface shared by the production reader and tests.
 pub trait S3Cache: Send + Sync + 'static {
+    /// Whether the published placement can serve cache-only reads.
+    fn has_serving_workers(&self) -> bool {
+        true
+    }
+
     /// Stream one exact object range from Talon.
     fn stream(&self, request: S3CacheRequest<'_>) -> Result<CacheStream, CacheReadError>;
 
@@ -137,6 +142,10 @@ pub trait S3Cache: Send + Sync + 'static {
 }
 
 impl S3Cache for BlockReader {
+    fn has_serving_workers(&self) -> bool {
+        BlockReader::has_serving_workers(self)
+    }
+
     fn stream(&self, request: S3CacheRequest<'_>) -> Result<CacheStream, CacheReadError> {
         let file = FileView {
             object: request.object,
@@ -517,7 +526,7 @@ impl S3Origin for S3Backend {
 /// S3 protocol adapter over Talon and a scoped origin identity.
 pub struct S3Adapter {
     config: S3AdapterConfig,
-    cache: Arc<dyn S3Cache>,
+    cache: Option<Arc<dyn S3Cache>>,
     origin: Arc<dyn S3Origin>,
     uploads: MultipartRegistry,
 }
@@ -527,6 +536,22 @@ impl S3Adapter {
     pub fn new(
         config: S3AdapterConfig,
         cache: Arc<dyn S3Cache>,
+        origin: Arc<dyn S3Origin>,
+    ) -> Result<Self, String> {
+        Self::build(config, Some(cache), origin)
+    }
+
+    /// Construct an adapter for an origin route without a placement client.
+    pub fn origin_only(config: S3AdapterConfig, origin: Arc<dyn S3Origin>) -> Result<Self, String> {
+        if config.default_route != GatewayRoute::Origin {
+            return Err("an adapter without a cache requires the origin route".into());
+        }
+        Self::build(config, None, origin)
+    }
+
+    fn build(
+        config: S3AdapterConfig,
+        cache: Option<Arc<dyn S3Cache>>,
         origin: Arc<dyn S3Origin>,
     ) -> Result<Self, String> {
         config.validate().map_err(|error| error.message)?;
@@ -2119,6 +2144,14 @@ impl GatewayAdapter for S3Adapter {
         ProviderProtocol::S3
     }
 
+    fn cache_ready(&self) -> bool {
+        self.config.default_route != GatewayRoute::CacheOnly
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_serving_workers())
+    }
+
     fn access(
         &self,
         request: &Request,
@@ -2599,7 +2632,9 @@ impl S3Adapter {
             self.uploads.remove(&upload_id);
         }
         if response.is_success() && !embedded_error {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_response(
             response,
@@ -2675,7 +2710,9 @@ impl S3Adapter {
         }
         .map_err(|_| S3RequestError::indeterminate_commit())?;
         if response.is_success() {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_response(
             response,
@@ -2701,7 +2738,9 @@ impl S3Adapter {
             .map_err(|_| S3RequestError::indeterminate_commit())?;
         let failed = copy_response_failed(&response);
         if !failed {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         let mut response = raw_response(
             response,
@@ -2729,7 +2768,9 @@ impl S3Adapter {
             .await
             .map_err(|_| S3RequestError::indeterminate_commit())?;
         if response.is_success() || response.status == 404 {
-            let _ = self.cache.invalidate_object(&object);
+            if let Some(cache) = &self.cache {
+                let _ = cache.invalidate_object(&object);
+            }
         }
         Ok(raw_response(
             response,
@@ -2798,11 +2839,13 @@ impl S3Adapter {
             .map_err(|_| S3RequestError::indeterminate_commit())?;
         if response.is_success() || response.status == 404 {
             for key in &keys {
-                let _ = self.cache.invalidate_object(&ObjectId::new(
-                    Backend::S3,
-                    bucket.clone(),
-                    key.clone(),
-                ));
+                if let Some(cache) = &self.cache {
+                    let _ = cache.invalidate_object(&ObjectId::new(
+                        Backend::S3,
+                        bucket.clone(),
+                        key.clone(),
+                    ));
+                }
             }
         }
         let mut response = raw_response(
@@ -2977,6 +3020,11 @@ impl S3Adapter {
         headers: &HeaderMap,
         context: &GatewayRequestContext,
     ) -> Result<GatewayResponse, S3RequestError> {
+        if !self.cache_ready() {
+            return Err(cache_error(CacheReadError::Unavailable(
+                "no serving cache workers".into(),
+            )));
+        }
         let conditions = conditional_headers(headers)?;
         let metadata = self
             .origin
@@ -3017,15 +3065,19 @@ impl S3Adapter {
                 .await;
         }
 
-        let mut cache = match self.cache.stream(S3CacheRequest {
-            object: &object,
-            version: &version,
-            object_size: size,
-            offset,
-            len,
-            block_size: self.config.block_size,
-            chunk_size: self.config.transfer_chunk_bytes,
-        }) {
+        let mut cache = match self
+            .cache
+            .as_ref()
+            .expect("cache route has a cache client")
+            .stream(S3CacheRequest {
+                object: &object,
+                version: &version,
+                object_size: size,
+                offset,
+                len,
+                block_size: self.config.block_size,
+                chunk_size: self.config.transfer_chunk_bytes,
+            }) {
             Ok(cache) => cache,
             Err(error) if error.fallback_eligible() && route == GatewayRoute::Cache => {
                 return self

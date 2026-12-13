@@ -23,6 +23,7 @@ import javax.net.ssl.SSLContext;
 public final class KubernetesZoneTest {
     public static void main(String[] args) throws Exception {
         parser();
+        fallbackPrecedence();
         equal(KubernetesZone.resolve(k -> null, Path.of("nonexistent-credentials")), null);
         ZoneOptions explicit = ZoneOptions.fromEnvironment(
                 Map.of("TALON_ZONE", "override", "TALON_ZONE_AFFINITY", "true")::get,
@@ -148,6 +149,24 @@ public final class KubernetesZoneTest {
     private static String node(String zone) {
         return "{\"metadata\":{\"labels\":{\"topology.kubernetes.io/zone\":\"" + zone + "\"}},\"status\":{\"conditions\":[true,null,1.2e3]}}";
     }
+    private static void fallbackPrecedence() {
+        AtomicInteger hits = new AtomicInteger();
+        var env = Map.of("TALON_NODE_NAME", "node-1", "KUBERNETES_SERVICE_HOST", "api",
+                "TALON_ZONE_AFFINITY", "false");
+        var policy = ZoneOptions.Policy.fromEnvironment(env::get, () -> {
+            hits.incrementAndGet();
+            return "node-zone";
+        });
+        var hinted = new Messages.Discovery(1, 1, 100, true, "hint", java.util.List.of());
+        var unhinted = new Messages.Discovery(1, 1, 100, true, null, java.util.List.of());
+        equal(policy.resolve(hinted), new ZoneOptions("hint", false));
+        equal(hits.get(), 0);
+        equal(policy.resolve(unhinted), new ZoneOptions("node-zone", false));
+        equal(policy.resolve(unhinted), new ZoneOptions("node-zone", false));
+        equal(policy.resolve(hinted), new ZoneOptions("hint", false));
+        equal(hits.get(), 1);
+    }
+
     private static void parser() throws IOException {
         equal(KubernetesZone.parseZone(node("a")), "a");
         equal(KubernetesZone.parseZone(node("\\u0061")), "a");

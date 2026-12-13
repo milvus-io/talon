@@ -2,6 +2,7 @@ package io.milvus.talon;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -89,6 +90,18 @@ final class Bincode {
             byte[] bytes = new byte[len];
             buf.get(bytes);
             return new String(bytes, StandardCharsets.UTF_8);
+        }
+
+        String strictString(String field, int maxBytes) {
+            int len = readLength(field);
+            if (len > maxBytes) throw new ProtocolException(field + " exceeds " + maxBytes + " UTF-8 bytes");
+            try {
+                String value = StandardCharsets.UTF_8.newDecoder().decode(buf.slice(buf.position(), len)).toString();
+                buf.position(buf.position() + len);
+                return value;
+            } catch (CharacterCodingException invalid) {
+                throw new ProtocolException(field + " is not valid UTF-8", invalid);
+            }
         }
 
         /** The element count of a sequence, validated as an array length. */

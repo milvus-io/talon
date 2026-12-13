@@ -150,9 +150,9 @@ limit of eight active requests, with a two-minute single-block RPC timeout and
 a 30-minute batch RPC and overall operation timeout. Each worker also admits at most eight concurrent
 LOAD requests and rejects excess requests for the caller to retry later. Load
 requires workers implementing `LoadBlock`, `BatchLoad`, and `BatchLoadResult`
-in control schema 6 for detailed failure results;
-no additional coordinator upgrade is needed.
-Existing operations retain their original wire schemas.
+in control schema 6 for detailed failure results. Upgrade every Coordinator
+before deploying new Workers or clients. See the
+[rolling-upgrade guide](docs/how-to/rolling-upgrade.md).
 
 **POSIX behaviour is measured, not asserted.** Against a real kernel mount,
 Talon passes **99.2% of pjdfstest** (8,731 of 8,798 assertions across 238 test

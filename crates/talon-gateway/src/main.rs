@@ -14,7 +14,7 @@ use talon_backend::{
     AzureBackend, CredentialOptions, CredentialsObserver, ReqwestClient, S3Backend, S3Credentials,
 };
 use talon_cache_client::{
-    BlockReader, CoordinatorClient, PlacementCache, ZoneMatch, ZoneReadObserver,
+    BlockReader, CoordinatorClient, PlacementCache, ZoneMatch, ZonePolicy, ZoneReadObserver,
 };
 use talon_gateway::azure::{AzureAdapterConfig, AzureBlobAdapter, AzureCache};
 use talon_gateway::azure_auth::{AzureClientIdentity, AzureStorageAuthenticator};
@@ -38,7 +38,7 @@ struct Settings {
     bind: SocketAddr,
     mode: GatewayMode,
     origin_auth: OriginAuthMode,
-    coordinator: String,
+    coordinator: Option<String>,
     block_size: u32,
     transfer_chunk_bytes: u32,
     placement_ttl_ms: u64,
@@ -68,7 +68,7 @@ struct Settings {
     s3_multipart_ttl_ms: u64,
     authorization_path: Option<PathBuf>,
     auth_reload_ms: u64,
-    zone_affinity: bool,
+    zone_policy: ZonePolicy,
     credentials_source: Option<String>,
     tls: Option<GatewayTlsConfig>,
 }
@@ -123,7 +123,6 @@ impl Settings {
                 ));
             }
         }
-        let coordinator = required(&mut get, "TALON_COORDINATOR_ADDR")?;
         let block_size = parse_or(
             value(&mut get, "TALON_GATEWAY_BLOCK_SIZE"),
             "268435456",
@@ -164,6 +163,10 @@ impl Settings {
                 ))
             }
         };
+        let coordinator = match route {
+            GatewayRoute::Origin => value(&mut get, "TALON_COORDINATOR_ADDR"),
+            _ => Some(required(&mut get, "TALON_COORDINATOR_ADDR")?),
+        };
         let incoming_path_style = parse_bool(
             value(&mut get, "TALON_GATEWAY_PATH_STYLE").as_deref(),
             false,
@@ -179,11 +182,7 @@ impl Settings {
                 "TALON_GATEWAY_AUTH_RELOAD_MS must be greater than zero",
             ));
         }
-        let zone_affinity = parse_bool(
-            value(&mut get, "TALON_ZONE_AFFINITY").as_deref(),
-            false,
-            "TALON_ZONE_AFFINITY",
-        )?;
+        let zone_policy = ZonePolicy::from_lookup(&mut get).map_err(invalid)?;
         let tls_certificate = value(&mut get, "TALON_GATEWAY_TLS_CERT_PATH");
         let tls_private_key = value(&mut get, "TALON_GATEWAY_TLS_KEY_PATH");
         let client_auth_mode =
@@ -325,7 +324,7 @@ impl Settings {
             authorization_path: value(&mut get, "TALON_GATEWAY_AUTHORIZATION_PATH")
                 .map(PathBuf::from),
             auth_reload_ms,
-            zone_affinity,
+            zone_policy,
             credentials_source: value(&mut get, "TALON_ORIGIN_CREDENTIALS_SOURCE"),
             tls,
         };
@@ -407,18 +406,17 @@ impl ZoneReadObserver for ZoneReadMetrics {
 
 fn cache_reader(
     settings: &Settings,
-    zone: Option<String>,
+    coordinator: CoordinatorClient,
     metrics: &GatewayMetrics,
 ) -> Arc<BlockReader> {
     Arc::new(
         BlockReader::new(
-            CoordinatorClient::new(&settings.coordinator),
+            coordinator,
             Arc::new(PlacementCache::new(settings.placement_ttl_ms)),
             settings.replicas,
         )
-        .with_zone_affinity(
-            zone,
-            settings.zone_affinity,
+        .with_zone_policy(
+            settings.zone_policy.clone(),
             Arc::new(ZoneReadMetrics(metrics.clone())),
         ),
     )
@@ -503,7 +501,7 @@ fn prepare_s3_origin(settings: &Settings) -> MainResult<S3Origin> {
 fn azure_adapter(
     settings: &Settings,
     origin: Arc<AzureBackend>,
-    cache: Arc<BlockReader>,
+    cache: Option<Arc<BlockReader>>,
 ) -> MainResult<Arc<dyn GatewayAdapter>> {
     if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
         return Err(invalid(
@@ -528,11 +526,11 @@ fn azure_adapter(
     config.max_block_bindings = settings.azure_max_block_bindings;
     config.block_binding_ttl =
         std::time::Duration::from_millis(settings.azure_block_binding_ttl_ms);
-    Ok(Arc::new(AzureBlobAdapter::new(
-        config,
-        cache as Arc<dyn AzureCache>,
-        origin,
-    )?))
+    let adapter = match cache {
+        Some(cache) => AzureBlobAdapter::new(config, cache as Arc<dyn AzureCache>, origin)?,
+        None => AzureBlobAdapter::origin_only(config, origin)?,
+    };
+    Ok(Arc::new(adapter))
 }
 
 /// The statically configured S3 origin keys, `None` when the environment
@@ -563,7 +561,7 @@ fn static_s3_credentials(settings: &Settings) -> MainResult<Option<S3Credentials
 fn s3_adapter(
     settings: &Settings,
     origin: Arc<S3Backend>,
-    cache: Arc<BlockReader>,
+    cache: Option<Arc<BlockReader>>,
 ) -> MainResult<Arc<dyn GatewayAdapter>> {
     if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
         return Err(invalid(
@@ -593,11 +591,11 @@ fn s3_adapter(
     config.default_route = settings.route;
     config.max_multipart_uploads = settings.s3_max_multipart_uploads;
     config.multipart_state_ttl = std::time::Duration::from_millis(settings.s3_multipart_ttl_ms);
-    Ok(Arc::new(S3Adapter::new(
-        config,
-        cache as Arc<dyn S3Cache>,
-        origin,
-    )?))
+    let adapter = match cache {
+        Some(cache) => S3Adapter::new(config, cache as Arc<dyn S3Cache>, origin)?,
+        None => S3Adapter::origin_only(config, origin)?,
+    };
+    Ok(Arc::new(adapter))
 }
 
 #[derive(Deserialize)]
@@ -990,14 +988,10 @@ async fn run() -> MainResult<()> {
     let credentials_observer: Arc<dyn CredentialsObserver> =
         Arc::new(OriginCredentialsObserver(metrics.clone()));
     let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
-    let resolved_zone = talon_backend::resolve_zone().await;
-    info!(
-        zone = ?resolved_zone.zone,
-        source = resolved_zone.source,
-        zone_affinity = settings.zone_affinity,
-        "deployment zone resolved"
-    );
-    let cache = cache_reader(&settings, resolved_zone.zone, &metrics);
+    let cache = settings
+        .coordinator
+        .as_deref()
+        .map(|address| cache_reader(&settings, CoordinatorClient::new(address), &metrics));
     let adapter = match settings.protocol.as_str() {
         "azure" => {
             if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
@@ -1014,7 +1008,7 @@ async fn run() -> MainResult<()> {
                 .await
                 .map_err(invalid)?;
             info!(source, "origin Azure credentials resolved");
-            azure_adapter(&settings, Arc::new(origin), Arc::clone(&cache))?
+            azure_adapter(&settings, Arc::new(origin), cache.clone())?
         }
         "s3" => {
             if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
@@ -1031,7 +1025,7 @@ async fn run() -> MainResult<()> {
                 .await
                 .map_err(invalid)?;
             info!(source, "origin S3 credentials resolved");
-            s3_adapter(&settings, Arc::new(origin), Arc::clone(&cache))?
+            s3_adapter(&settings, Arc::new(origin), cache.clone())?
         }
         _ => unreachable!("validated protocol"),
     };
@@ -1080,6 +1074,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::extract::Request;
+    use axum::http::Method as HttpMethod;
     use reqwest::StatusCode;
     use talon_backend::sigv4::sign_request;
     use talon_backend::{AmzDate, HttpRequest, Method};
@@ -1311,7 +1306,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(trusted.origin_auth, OriginAuthMode::TrustedPassthrough);
-        assert!(s3_adapter(&trusted, test_s3_backend(), test_cache(&trusted)).is_err());
+        assert!(s3_adapter(&trusted, test_s3_backend(), Some(test_cache(&trusted))).is_err());
 
         assert!(settings(&[
             ("TALON_COORDINATOR_ADDR", "coordinator:7411"),
@@ -1333,9 +1328,338 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn only_cache_routes_require_a_coordinator() {
+        let origin = settings(&[("TALON_GATEWAY_ROUTE", "origin")]).unwrap();
+        assert!(origin.coordinator.is_none());
+        assert!(s3_adapter(&origin, test_s3_backend(), None).is_ok());
+        for route in ["cache", "cache-only"] {
+            assert!(settings(&[("TALON_GATEWAY_ROUTE", route)]).is_err());
+        }
+    }
+
+    #[derive(Default)]
+    struct ReadOrigin(std::sync::Mutex<Vec<HttpRequest>>);
+
+    #[async_trait]
+    impl talon_backend::HttpClient for ReadOrigin {
+        async fn execute(
+            &self,
+            request: HttpRequest,
+        ) -> Result<talon_backend::HttpResponse, String> {
+            let body = match request.method {
+                Method::Head => "",
+                Method::Get if request.url.contains('?') => "<List/>",
+                Method::Get => "data",
+                method => panic!("unexpected origin request: {method:?}"),
+            };
+            self.0.lock().unwrap().push(request);
+            Ok(talon_backend::HttpResponse {
+                status: 200,
+                headers: vec![
+                    (
+                        "content-length".into(),
+                        if body.is_empty() { 4 } else { body.len() }.to_string(),
+                    ),
+                    ("etag".into(), "\"fixture\"".into()),
+                ],
+                body: bytes::Bytes::from_static(body.as_bytes()),
+            })
+        }
+    }
+
+    struct ProviderFixture {
+        app: axum::Router,
+        http: Arc<ReadOrigin>,
+        object: &'static str,
+        list: &'static str,
+    }
+
+    impl ProviderFixture {
+        fn new(protocol: &str, coordinator: Option<(&str, Arc<BlockReader>)>) -> Self {
+            let mut env = vec![
+                ("TALON_GATEWAY_PROTOCOL", protocol),
+                ("TALON_GATEWAY_PATH_STYLE", "true"),
+                ("TALON_GATEWAY_AZURE_ACCOUNT", "acct"),
+                (
+                    "TALON_GATEWAY_ROUTE",
+                    if coordinator.is_some() {
+                        "cache-only"
+                    } else {
+                        "origin"
+                    },
+                ),
+            ];
+            if let Some((address, _)) = &coordinator {
+                env.push(("TALON_COORDINATOR_ADDR", address));
+            }
+            let settings = settings(&env).unwrap();
+            let cache = coordinator.map(|(_, cache)| cache);
+            let http = Arc::new(ReadOrigin::default());
+            let (adapter, object, list) = if protocol == "azure" {
+                let origin = AzureBackend::with_shared_key(
+                    talon_backend::AzureConfig::new("acct"),
+                    "c2VjcmV0",
+                    http.clone(),
+                );
+                (
+                    azure_adapter(&settings, Arc::new(origin), cache).unwrap(),
+                    "/acct/container/blob",
+                    "/acct/container?restype=container&comp=list",
+                )
+            } else {
+                let origin = S3Backend::new(
+                    talon_backend::S3Config::aws("us-east-1"),
+                    S3Credentials {
+                        access_key_id: "AKIDTEST".into(),
+                        secret_access_key: "secret".into(),
+                        session_token: None,
+                    },
+                    http.clone(),
+                );
+                (
+                    s3_adapter(&settings, Arc::new(origin), cache).unwrap(),
+                    "/bucket/key",
+                    "/bucket?list-type=2",
+                )
+            };
+            let runtime = GatewayRuntime::new(
+                GatewayConfig::default(),
+                adapter,
+                GatewaySecurity::default(),
+            )
+            .unwrap();
+            Self {
+                app: talon_gateway::gateway_router(Arc::new(runtime)),
+                http,
+                object,
+                list,
+            }
+        }
+
+        async fn request(&self, method: HttpMethod, uri: &str) -> (StatusCode, bytes::Bytes) {
+            use tower::ServiceExt;
+
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = self.app.clone().oneshot(request).await.unwrap();
+            (
+                response.status(),
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        async fn assert_origin_head_and_list(&self) {
+            assert_eq!(
+                self.request(HttpMethod::HEAD, self.object).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                self.request(HttpMethod::GET, self.list).await,
+                (StatusCode::OK, bytes::Bytes::from_static(b"<List/>"))
+            );
+            let calls = self.http.0.lock().unwrap();
+            assert_eq!(calls[calls.len() - 2].method, Method::Head);
+            assert_eq!(calls[calls.len() - 1].method, Method::Get);
+        }
+    }
+
+    async fn membership_query(socket: &mut tokio::net::TcpStream) -> u32 {
+        let (frame, payload) = talon_transport::read_frame(socket, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (actual_schema, message, _) =
+            talon_transport::codec::decode_request_parts(&frame, &payload).unwrap();
+        assert_eq!(actual_schema, 7);
+        assert_eq!(message, talon_transport::ControlMessage::MembershipQuery {});
+        frame.request_id
+    }
+
+    async fn publish_membership(socket: &mut tokio::net::TcpStream, id: u32, local: Option<&str>) {
+        use talon_core::worker_membership::{
+            DiscoveredWorker, InstanceState, MemberRegistry, WorkerDiscovery, WorkerMember,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let mut workers = Vec::new();
+        for (zone, address) in [("remote", "127.0.0.1:1")]
+            .into_iter()
+            .chain(local.map(|address| ("local", address)))
+        {
+            workers.push(DiscoveredWorker {
+                member: WorkerMember {
+                    worker_id: zone.into(),
+                    zone: Some(zone.into()),
+                    retired: false,
+                },
+                state: InstanceState::Serving {
+                    instance_id: zone.into(),
+                    address: address.into(),
+                },
+            });
+        }
+        let registry = MemberRegistry {
+            format_version: 1,
+            members: workers.iter().map(|worker| worker.member.clone()).collect(),
+        };
+        let message = talon_transport::ControlMessage::MembershipList {
+            view: WorkerDiscovery {
+                topology_token: registry.topology_token(),
+                state_token: u64::from(local.is_some()),
+                valid_for_ms: 100,
+                zone_affinity: true,
+                client_zone: Some("local".into()),
+                workers,
+            },
+        };
+        socket
+            .write_all(&talon_transport::encode(id, &message).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn accept_with_timeout(listener: &TcpListener) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn cache_only_admission_tracks_published_local_workers_through_disconnect() {
+        use tokio::io::AsyncWriteExt;
+
+        let coordinator = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = coordinator.local_addr().unwrap().to_string();
+        let worker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_address = worker.local_addr().unwrap().to_string();
+        let serve_worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = worker.accept().await.unwrap();
+                tokio::spawn(async move {
+                    while let Ok((request, _)) =
+                        talon_transport::read_frame(&mut socket, Duration::from_secs(5)).await
+                    {
+                        socket
+                            .write_all(&talon_transport::response_header_ok(request.request_id, 4))
+                            .await
+                            .unwrap();
+                        socket.write_all(b"body").await.unwrap();
+                    }
+                });
+            }
+        });
+        let cache = Arc::new(
+            BlockReader::new(
+                CoordinatorClient::new(&address),
+                Arc::new(PlacementCache::new(100)),
+                1,
+            )
+            .with_zone_policy(
+                ZonePolicy::default(),
+                Arc::new(ZoneReadMetrics(GatewayMetrics::new())),
+            ),
+        );
+        let providers = ["s3", "azure"]
+            .map(|protocol| ProviderFixture::new(protocol, Some((&address, cache.clone()))));
+        let mut socket = accept_with_timeout(&coordinator).await;
+        let query = membership_query(&mut socket).await;
+        publish_membership(&mut socket, query, None).await;
+        let query = membership_query(&mut socket).await;
+        for provider in &providers {
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                provider.request(HttpMethod::GET, provider.object).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(provider.http.0.lock().unwrap().is_empty());
+            provider.assert_origin_head_and_list().await;
+        }
+
+        publish_membership(&mut socket, query, Some(&worker_address)).await;
+        membership_query(&mut socket).await;
+        for provider in &providers {
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::OK
+            );
+        }
+        // Fail the reused connection and the fresh retry. Receiving the next
+        // query proves discovery completed a failed refresh.
+        drop(socket);
+        let mut retry = accept_with_timeout(&coordinator).await;
+        membership_query(&mut retry).await;
+        drop(retry);
+        let mut socket = accept_with_timeout(&coordinator).await;
+        let query = membership_query(&mut socket).await;
+        for provider in &providers {
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                provider.request(HttpMethod::GET, provider.object).await,
+                (StatusCode::OK, bytes::Bytes::from_static(b"body"))
+            );
+        }
+
+        publish_membership(&mut socket, query, None).await;
+        let query = membership_query(&mut socket).await;
+        for provider in &providers {
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                provider.request(HttpMethod::GET, provider.object).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            provider.assert_origin_head_and_list().await;
+        }
+        publish_membership(&mut socket, query, Some(&worker_address)).await;
+        membership_query(&mut socket).await;
+        for provider in &providers {
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                provider.request(HttpMethod::GET, provider.object).await,
+                (StatusCode::OK, bytes::Bytes::from_static(b"body"))
+            );
+        }
+        serve_worker.abort();
+    }
+
+    #[tokio::test]
+    async fn origin_only_gateways_execute_provider_requests_without_a_coordinator() {
+        for protocol in ["s3", "azure"] {
+            let provider = ProviderFixture::new(protocol, None);
+            assert_eq!(
+                provider.request(HttpMethod::GET, "/readyz").await.0,
+                StatusCode::OK
+            );
+            provider.assert_origin_head_and_list().await;
+            assert_eq!(
+                provider.request(HttpMethod::GET, provider.object).await,
+                (StatusCode::OK, bytes::Bytes::from_static(b"data"))
+            );
+            assert_eq!(provider.http.0.lock().unwrap().len(), 4);
+        }
+    }
+
     fn test_cache(settings: &Settings) -> Arc<BlockReader> {
         Arc::new(BlockReader::new(
-            CoordinatorClient::new(&settings.coordinator),
+            CoordinatorClient::new(settings.coordinator.as_deref().unwrap()),
             Arc::new(PlacementCache::new(settings.placement_ttl_ms)),
             1,
         ))
@@ -1470,7 +1794,7 @@ mod tests {
                 talon_backend::AzureCredentials::SharedKey("c2VjcmV0".into()),
                 Arc::new(ReqwestClient::new())
             )),
-            test_cache(&no_account)
+            Some(test_cache(&no_account))
         )
         .is_err());
 

@@ -1,45 +1,33 @@
 # Zone-aware cache reads
 
-Talon supports zone-local placement in Gateway, FUSE and the Rust, C, Python
-and Java SDKs. Enable affinity explicitly to keep Worker reads and retries
-inside the local zone. For the deployment team's Kubernetes instructions, migration
-procedure and acceptance matrix, see the
-[Chinese multi-AZ runbook](kubernetes-multi-az.zh-CN.md).
+Gateway, FUSE, Coordinator-backed CLI reads and loads, and SDKs support
+zone-local placement. See the [multi-AZ runbook](kubernetes-multi-az.zh-CN.md).
 
 ## Configuration and discovery
 
 | Variable | Default | Applies to | Meaning |
 |---|---|---|---|
-| `TALON_ZONE` | unset | Worker, Gateway, FUSE, SDKs | Explicit zone, matching membership exactly. |
-| `TALON_NODE_NAME` | unset | Worker, Gateway, SDKs | Resolve the node's `topology.kubernetes.io/zone` label at startup. Requires downward API injection and `get nodes` RBAC. |
-| `TALON_ZONE_AFFINITY` | `false` | Gateway, FUSE, SDKs | Restrict primary placement to retained same-zone members. |
+| `TALON_COORDINATOR_ZONE_AFFINITY` | `false` | Coordinator | Advertise strict affinity and infer the client's zone from Kubernetes topology. Helm enables it with `multiAz.enabled=true`. |
+| `TALON_ZONE` | unset | Worker, Gateway, FUSE, Coordinator-backed CLI, SDKs | Explicit zone, matching persistent membership exactly. |
+| `TALON_NODE_NAME` | unset | Worker, Gateway, FUSE, Coordinator-backed CLI, SDKs | Read the Node's `topology.kubernetes.io/zone` label. Requires Downward API injection and `get nodes` RBAC. Optional fallback for readers. |
+| `TALON_ZONE_AFFINITY` | unset | Gateway, FUSE, Coordinator-backed CLI, SDKs | Override the Coordinator affinity setting, including with `false`. |
 
-Explicit `TALON_ZONE` takes precedence over Kubernetes discovery. Without it,
-Worker, Gateway and Rust/C/Python/Java SDKs resolve the Node zone using
-`TALON_NODE_NAME`, `KUBERNETES_SERVICE_HOST/PORT`, and the mounted ServiceAccount
-token/CA. Inject `spec.nodeName` through the Downward API and grant that Pod's
-ServiceAccount `get nodes`. This works without Kubernetes 1.35 topology-label
-propagation. FUSE still requires an explicit zone.
+Reader zone precedence is explicit zone, Coordinator hint, then optional
+legacy Node lookup. Explicit affinity overrides the Coordinator's setting and
+defaults to global placement if neither supplies a value. Rust and Java
+`ZoneOptions` replace environment settings and skip legacy lookup. An absent
+zone still allows the Coordinator hint.
 
-SDK lookup runs once per client construction, with a 2-second connect timeout
-and 5-second HTTP request timeout. Rust/C/Python reuse the Worker/Gateway resolver
-on a joined helper thread, so synchronous construction also works inside a Tokio
-runtime. Java implements the same HTTPS lookup without native dependencies.
-Missing prerequisites, denied requests, missing labels and failed lookups leave
-the zone unknown; affinity is never disabled by a lookup failure. There is no
-per-read lookup or background zone refresh; reconstruct the client after fixing
-an unsuccessful initial lookup.
+The Coordinator maps the TCP peer's Pod IP to its Node's zone using cluster-wide
+`get/list/watch` on Pods and Nodes. Use an explicit zone when SNAT, a terminating
+proxy or host networking obscures the Pod IP. Unavailable topology can leave
+the hint empty while affinity stays enabled.
 
-Rust `ClientBuilder::with_zone_options(ZoneOptions)` and Java's `connect`
-overload override both environment settings and automatic zone discovery per
-client, including an explicitly absent zone. C/Python constructors inherit
-Rust's environment configuration without ABI changes. SDKs validate boolean
-and zone inputs at construction. Set environment before constructing clients.
+For optional legacy lookup, inject `spec.nodeName` as `TALON_NODE_NAME` and
+mount the reader's ServiceAccount token and CA. Grant `get nodes` via Helm
+`multiAz.clientServiceAccounts` or the raw node-zone ClusterRoleBinding.
 
-Workers resolve their zone before registering it in the persistent membership
-registry. Heartbeats publish liveness; they do not mutate a member's zone.
-Reusing an ID with a different zone is rejected. Unknown-zone startup remains
-possible, but strict readers cannot use that Worker as a known local owner.
+Workers use the explicit zone or their own Node lookup before registration.
 
 ## Placement and failure contract
 
@@ -54,6 +42,8 @@ changes do not rehash ownership, so local failure cannot silently choose a globa
 primary. Affinity filters logical membership before ranking; it does not filter
 to only healthy endpoints. Retirement/zone edits change topology; recovery of
 an existing member restores its endpoint without changing placement.
+
+Existing readers can use a newly serving local Worker after discovery refresh.
 
 Rust's shared reader retains its existing candidate retry classification within
 the selected zone: transport/protocol and nonterminal worker failures can try
@@ -88,15 +78,14 @@ acceptance result.
 
 ## Upgrade and rollback
 
-Current discovery uses schema 6 `MembershipQuery` / `MembershipList` with
-persistent members. There is no negotiation fallback to the historical schema-5
-or lease-only membership. Upgrade only within the supported retained-membership
-protocol contract; see [rolling upgrades](../how-to/rolling-upgrade.md).
+Upgrade every Coordinator before switching Workers or readers from v0.3.1.
+Automatic hints require schema-7 membership. See
+[rolling upgrades](../how-to/rolling-upgrade.md).
 
 Before enabling zone discovery on an existing Worker, inspect its retained zone.
 Migrate zone-less/mismatched records using the runbook's fenced, revision-checked
 registry update. Preserve IDs, PVCs, retirement markers and unrelated members.
-Then enable affinity on readers.
+Then enable Coordinator affinity or configure it explicitly on readers.
 
 Turning affinity off restores global placement and permits cross-zone traffic;
 it is not a cost-preserving rollback. For strict-zone requirements, keep

@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 
 /// Maximum observation lifetime advertised as a client background-refresh hint.
 pub const DISCOVERY_MAX_AGE_MS: u64 = 30_000;
+/// Maximum UTF-8 byte length of a client zone hint.
+pub const MAX_CLIENT_ZONE_BYTES: usize = crate::MAX_STATUS_LABEL_VALUE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerMember {
@@ -34,8 +36,8 @@ impl MemberRegistry {
             return Err("unsupported member registry format".into());
         }
         let mut ids = std::collections::HashSet::new();
-        // Schema/enums/tokens/vector length fit within 64 bytes. Each serving
-        // member needs at most 38 bytes of bincode lengths/tags plus ID, zone,
+        // Schema/tags/tokens/lengths fit within 64 bytes with no client zone.
+        // Each serving member needs at most 38 bytes of lengths/tags plus ID, zone,
         // and the largest legal future incarnation/address. Reserve serving
         // size even while offline so a heartbeat cannot make discovery exceed
         // the transport limit. Retired records are absent from discovery.
@@ -93,6 +95,10 @@ pub struct WorkerDiscovery {
     pub state_token: u64,
     /// Maximum age of this complete, authoritative observation at the client.
     pub valid_for_ms: u64,
+    #[serde(default)]
+    pub zone_affinity: bool,
+    #[serde(default)]
+    pub client_zone: Option<String>,
     pub workers: Vec<DiscoveredWorker>,
 }
 impl WorkerDiscovery {
@@ -139,6 +145,8 @@ impl WorkerDiscovery {
             topology_token: registry.topology_token(),
             state_token,
             valid_for_ms: DISCOVERY_MAX_AGE_MS,
+            zone_affinity: false,
+            client_zone: None,
             workers,
         }
     }
@@ -225,6 +233,8 @@ mod tests {
         ];
         let view = WorkerDiscovery::retained(&registry, &instances);
         assert_eq!(view.valid_for_ms, 30_000);
+        assert!(!view.zone_affinity);
+        assert_eq!(view.client_zone, None);
         assert_eq!(view.workers.len(), 3);
         assert_eq!(view.workers[0].state, InstanceState::Conflict);
         assert_eq!(view.workers[1].state, InstanceState::Offline);

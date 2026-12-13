@@ -14,6 +14,8 @@ use crate::{ClusterStateConfig, StateBackend};
 #[cfg(feature = "etcd")]
 use crate::{EtcdConfig, EtcdTlsConfig};
 
+const DEFAULT_ZONE_AFFINITY: bool = false;
+
 fn merge_control_tls(
     higher: Option<ControlTlsConfigPatch>,
     lower: Option<ControlTlsConfigPatch>,
@@ -59,6 +61,8 @@ pub struct CoordinatorConfig {
     pub control_tls: Option<ControlTlsConfig>,
     /// Operator-owned worker grants loaded from mounted static policy data.
     pub namespace_policy: Option<ObjectNamespacePolicy>,
+    /// Advertise client zone affinity in TCP Worker discovery.
+    pub zone_affinity: bool,
     /// Shared-state and lease settings.
     pub state: ClusterStateConfig,
     /// etcd backend connection settings, required when `state.backend` is etcd.
@@ -88,6 +92,7 @@ impl Default for CoordinatorConfig {
             node_id: "127.0.0.1:7000".into(),
             control_tls: None,
             namespace_policy: None,
+            zone_affinity: DEFAULT_ZONE_AFFINITY,
             state: ClusterStateConfig::default(),
             #[cfg(feature = "etcd")]
             etcd: None,
@@ -158,6 +163,8 @@ pub struct CoordinatorConfigPatch {
     pub control_tls: Option<ControlTlsConfigPatch>,
     /// Path to a static object namespace authorization policy.
     pub namespace_policy_path: Option<PathBuf>,
+    /// Override for [`CoordinatorConfig::zone_affinity`].
+    pub zone_affinity: Option<bool>,
     /// Shared-state backend selector.
     pub state_backend: Option<StateBackend>,
     /// Whether active-active coordinator mode is requested.
@@ -229,6 +236,7 @@ impl Patch for CoordinatorConfigPatch {
             node_id: self.node_id.or(base.node_id),
             control_tls: merge_control_tls(self.control_tls, base.control_tls),
             namespace_policy_path: self.namespace_policy_path.or(base.namespace_policy_path),
+            zone_affinity: self.zone_affinity.or(base.zone_affinity),
             state_backend: self.state_backend.or(base.state_backend),
             ha_enabled: self.ha_enabled.or(base.ha_enabled),
             coordinator_replicas: self.coordinator_replicas.or(base.coordinator_replicas),
@@ -356,6 +364,14 @@ pub const COORDINATOR_ENV_SCHEMA: &[ConfigVar] = &[
         cli: false,
         secret: false,
         help: "Mounted static object namespace authorization policy (TOML).",
+    },
+    ConfigVar {
+        env: env_names::ZONE_AFFINITY,
+        key: "zone_affinity",
+        default: Some(if DEFAULT_ZONE_AFFINITY { "true" } else { "false" }),
+        cli: false,
+        secret: false,
+        help: "Enable client zone affinity in Worker discovery. In Kubernetes, the Coordinator uses the in-cluster API to list and watch Pods and Nodes across the cluster, independently of the state backend. Grant its service account list/watch permissions for both resources. A zone hint requires the original Pod source IP and both watches to be current.",
     },
     ConfigVar {
         env: "TALON_COORDINATOR_STATE_BACKEND",
@@ -529,6 +545,7 @@ pub mod env_names {
     pub const CONTROL_TLS_KEY_PATH: &str = "TALON_COORDINATOR_CONTROL_TLS_KEY_PATH";
     pub const CONTROL_TLS_TRUST_DOMAIN: &str = "TALON_COORDINATOR_CONTROL_TLS_TRUST_DOMAIN";
     pub const NAMESPACE_POLICY_PATH: &str = "TALON_COORDINATOR_NAMESPACE_POLICY_PATH";
+    pub const ZONE_AFFINITY: &str = "TALON_COORDINATOR_ZONE_AFFINITY";
     pub const STATE_BACKEND: &str = "TALON_COORDINATOR_STATE_BACKEND";
     pub const HA_ENABLED: &str = "TALON_COORDINATOR_HA_ENABLED";
     pub const REPLICAS: &str = "TALON_COORDINATOR_REPLICAS";
@@ -598,6 +615,9 @@ impl CoordinatorConfigPatch {
                 get(env_names::CONTROL_TLS_TRUST_DOMAIN),
             ),
             namespace_policy_path: get(env_names::NAMESPACE_POLICY_PATH).map(PathBuf::from),
+            zone_affinity: get(env_names::ZONE_AFFINITY)
+                .map(|value| parse(value, env_names::ZONE_AFFINITY))
+                .transpose()?,
             state_backend: get(env_names::STATE_BACKEND)
                 .map(|value| parse(value, env_names::STATE_BACKEND))
                 .transpose()?,
@@ -772,6 +792,7 @@ impl CoordinatorConfig {
             cluster_id,
             control_tls,
             namespace_policy,
+            zone_affinity: merged.zone_affinity.unwrap_or(DEFAULT_ZONE_AFFINITY),
             state: ClusterStateConfig {
                 backend: merged.state_backend.unwrap_or(default_state.backend),
                 ha_enabled: merged.ha_enabled.unwrap_or(default_state.ha_enabled),
@@ -884,6 +905,31 @@ impl CoordinatorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_affinity_defaults_off_and_resolves_independently_of_state_backend() {
+        let file = CoordinatorConfigPatch::from_toml("zone_affinity = true").unwrap();
+        let env = |enabled: &str| {
+            CoordinatorConfigPatch::from_env_with(|name| {
+                (name == env_names::ZONE_AFFINITY).then(|| enabled.to_owned())
+            })
+        };
+        assert!(!CoordinatorConfig::default().zone_affinity);
+        let config = CoordinatorConfig::resolve(
+            CoordinatorConfigPatch::default(),
+            env("true").unwrap(),
+            CoordinatorConfigPatch::default(),
+        )
+        .unwrap();
+        assert!(config.zone_affinity);
+        assert_eq!(config.state.backend, StateBackend::Memory);
+        assert!(
+            !CoordinatorConfig::resolve(file, env("false").unwrap(), Default::default())
+                .unwrap()
+                .zone_affinity
+        );
+        assert!(env("yes").is_err());
+    }
 
     #[test]
     fn precedence_and_advertise_fallback_are_resolved() {

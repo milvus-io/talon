@@ -15,10 +15,11 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -54,6 +55,7 @@ public final class TalonClient implements AutoCloseable {
 
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 30_000;
+    private static final int MAX_CONTROL_PAYLOAD_BYTES = 1 << 20;
 
     private final String coordinator;
     private final int blockSize;
@@ -70,11 +72,11 @@ public final class TalonClient implements AutoCloseable {
     private Exception discoveryFailure;
     private final Map<String, ConnectionPool> instancePools = new HashMap<>();
     private final int maxIdlePerAddr;
-    private final ZoneOptions zoneOptions;
+    private final ZoneOptions.Policy zonePolicy;
     private final java.util.concurrent.Semaphore loadSlots = new java.util.concurrent.Semaphore(8);
 
-    private TalonClient(String coordinator, int blockSize, int maxIdlePerAddr, ZoneOptions zoneOptions) {
-        this.zoneOptions = java.util.Objects.requireNonNull(zoneOptions);
+    private TalonClient(String coordinator, int blockSize, int maxIdlePerAddr, ZoneOptions.Policy zonePolicy) {
+        this.zonePolicy = zonePolicy;
         this.maxIdlePerAddr = maxIdlePerAddr;
         this.coordinator = coordinator;
         this.blockSize = blockSize;
@@ -96,11 +98,17 @@ public final class TalonClient implements AutoCloseable {
      *     coordinator/worker pool; does not limit concurrent requests
      */
     public static TalonClient connect(String coordinator, int blockSize, int maxIdlePerAddr) {
-        return connect(coordinator, blockSize, maxIdlePerAddr, ZoneOptions.fromEnvironment());
+        return connectWithZonePolicy(coordinator, blockSize, maxIdlePerAddr,
+                ZoneOptions.Policy.fromEnvironment(System::getenv));
     }
 
-    /** Connect with explicit AZ settings, bypassing zone environment variables and discovery. */
+    /** Connect with explicit AZ settings. An omitted zone may come from the Coordinator. */
     public static TalonClient connect(String coordinator, int blockSize, int maxIdlePerAddr, ZoneOptions zoneOptions) {
+        return connectWithZonePolicy(coordinator, blockSize, maxIdlePerAddr, ZoneOptions.Policy.explicit(zoneOptions));
+    }
+
+    static TalonClient connectWithZonePolicy(String coordinator, int blockSize, int maxIdlePerAddr,
+            ZoneOptions.Policy zonePolicy) {
         if (coordinator == null || coordinator.isBlank()) {
             throw new IllegalArgumentException("coordinator is required");
         }
@@ -110,7 +118,7 @@ public final class TalonClient implements AutoCloseable {
         if (maxIdlePerAddr <= 0) {
             throw new IllegalArgumentException("maxIdlePerAddr must be positive, got " + maxIdlePerAddr);
         }
-        return new TalonClient(coordinator, blockSize, maxIdlePerAddr, zoneOptions);
+        return new TalonClient(coordinator, blockSize, maxIdlePerAddr, zonePolicy);
     }
 
     /**
@@ -364,10 +372,12 @@ public final class TalonClient implements AutoCloseable {
                     socket.getOutputStream().write(Frame.envelope(request, address));
                     socket.getOutputStream().flush();
                     Frame header = readHeader(socket.getInputStream());
-                    if (header.isError() || header.type() != Frame.MsgType.CONTROL || header.requestId() != id || header.length() > (1 << 20)) {
+                    if (header.isError() || header.type() != Frame.MsgType.CONTROL || header.requestId() != id
+                            || header.length() > MAX_CONTROL_PAYLOAD_BYTES) {
                         throw new ProtocolException("invalid LOAD reply frame");
                     }
-                    Messages.Response response = Messages.decodeBody(readExactly(socket.getInputStream(), header.length()));
+                    Messages.Response response = Messages.decodeBody(
+                            readExactly(socket.getInputStream(), header.length()));
                     if (batch && response.tag == Messages.TAG_BATCH_LOAD_RESULT) return Messages.loadFailures(response, blocks.size());
                     if (response.tag != Messages.TAG_ACK) throw unexpected("LOAD", response);
                     boolean ok = response.body.bool();
@@ -500,7 +510,7 @@ public final class TalonClient implements AutoCloseable {
 
     // --- placement ---------------------------------------------------------
 
-    private record CachedMembership(Placement.Table placement) {}
+    private record CachedMembership(Placement.Table placement, ZoneOptions zoneOptions) {}
     private record ReadTarget(String address, ConnectionPool pool) {}
 
     /** Resolve one snapshot and attempt its primary owner, keeping zone affinity strict. */
@@ -586,15 +596,16 @@ public final class TalonClient implements AutoCloseable {
         long started = System.nanoTime();
         long delayMs = 1_000;
         try {
-            Messages.Discovery view = controlRoundTrip(discoveryPool,
-                    Messages.membershipQuery(requestIds.getAndIncrement()), null, response -> {
+            Messages.Discovery view = controlRoundTrip(discoveryPool, Messages.CONTROL_SCHEMA_VERSION,
+                    Messages.membershipQuery(requestIds.getAndIncrement()), response -> {
                 if (response.tag != Messages.TAG_MEMBERSHIP_LIST) throw unexpected("MembershipQuery", response);
-                return Messages.readDiscovery(response.body);
+                return Messages.readDiscovery(response);
             });
+            ZoneOptions effectiveZone = zonePolicy.resolve(view);
             membershipLock.lock();
             try {
                 if (closed) return;
-                installDiscovery(view);
+                installDiscovery(view, effectiveZone);
                 discoveryFailure = null;
             } finally { membershipLock.unlock(); }
             long remainingMs = view.validForMs() - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
@@ -614,11 +625,9 @@ public final class TalonClient implements AutoCloseable {
         }
     }
 
-    private void installDiscovery(Messages.Discovery view) {
-        List<NodeInfo> logical = new ArrayList<>();
+    private void installDiscovery(Messages.Discovery view, ZoneOptions effectiveZone) {
         java.util.Set<String> keys = new java.util.HashSet<>();
         for (Messages.DiscoveredWorker worker : view.workers()) {
-            logical.add(new NodeInfo(worker.id(), "", true));
             if (worker.state() == 2) {
                 String key = instanceKey(worker);
                 keys.add(key);
@@ -629,42 +638,50 @@ public final class TalonClient implements AutoCloseable {
             if (keys.contains(entry.getKey())) return false;
             entry.getValue().close(); return true;
         });
-        if (discovery == null || discovery.topology() != view.topology()) {
-            List<NodeInfo> local = new ArrayList<>();
+        // LOAD tracks placement identity across an exchange. A zone hint alone
+        // leaves placement unchanged while affinity is off.
+        if (discovery == null || discovery.topology() != view.topology()
+                || membership.zoneOptions().affinity() != effectiveZone.affinity()
+                || (effectiveZone.affinity() && !Objects.equals(membership.zoneOptions().zone(), effectiveZone.zone()))) {
+            List<NodeInfo> selected = new ArrayList<>();
             for (Messages.DiscoveredWorker worker : view.workers()) {
-                NodeInfo node = new NodeInfo(worker.id(), "", true);
-                if (zoneOptions.zone() != null && zoneOptions.zone().equals(worker.zone())) local.add(node);
+                if (!effectiveZone.affinity() || (effectiveZone.zone() != null && effectiveZone.zone().equals(worker.zone()))) {
+                    selected.add(new NodeInfo(worker.id(), "", true));
+                }
             }
-            Placement.Table table = new Placement.Table(zoneOptions.affinity() ? local : logical);
-            membership = new CachedMembership(table);
+            membership = new CachedMembership(new Placement.Table(selected), effectiveZone);
         }
         discovery = view;
     }
 
     private <T> T controlRoundTrip(byte[] request, IoFunction<Messages.Response, T> decode)
             throws IOException {
-        return controlRoundTrip(request, null, decode);
+        return controlRoundTrip(coordinatorPool, null, request, decode);
     }
 
-    private <T> T controlRoundTrip(byte[] request, Long deadline, IoFunction<Messages.Response, T> decode)
-            throws IOException {
-        return controlRoundTrip(coordinatorPool, request, deadline, decode);
-    }
-
-    private <T> T controlRoundTrip(ConnectionPool pool, byte[] request, Long deadline,
+    private <T> T controlRoundTrip(ConnectionPool pool, Integer expectedSchema, byte[] request,
                                   IoFunction<Messages.Response, T> decode) throws IOException {
-        try { return pool.exchange(coordinator, false, deadline, socket -> {
+        int requestId = Frame.decode(request).requestId();
+        try { return pool.exchange(coordinator, false, socket -> {
             OutputStream out = socket.getOutputStream();
             out.write(Frame.envelope(request, coordinator));
             out.flush();
 
             Frame header = readHeader(socket.getInputStream());
+            if (header.type() != Frame.MsgType.CONTROL || header.requestId() != requestId
+                    || header.length() > MAX_CONTROL_PAYLOAD_BYTES) {
+                throw new ProtocolException("invalid control reply frame");
+            }
             byte[] payload = readExactly(socket.getInputStream(), header.length());
             if (header.isError()) {
                 throw new IOException(
                         "coordinator returned an error: " + new String(payload, java.nio.charset.StandardCharsets.UTF_8));
             }
             Messages.Response response = Messages.decodeBody(payload);
+            if (expectedSchema != null && response.schema != expectedSchema) {
+                throw new ProtocolException("control reply schema mismatch: expected "
+                        + expectedSchema + ", got " + response.schema);
+            }
             if (response.tag == Messages.TAG_CONTROL_FAILURE) throw TalonException.decode(response.body);
             return decode.apply(response);
         });

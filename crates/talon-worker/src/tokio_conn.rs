@@ -806,26 +806,10 @@ async fn handle_control_frame(
     request_started: Instant,
 ) -> anyhow::Result<()> {
     let response_version = header.version;
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header.encode());
-    full.extend_from_slice(payload);
-
-    let (h, message) = match codec::decode_request(&full) {
+    let (schema, message, _) = match codec::decode_request_parts(header, payload) {
         Ok(v) => v,
         Err(e) => {
-            log_request_failure(
-                header,
-                DataErrorCode::InvalidRequest,
-                "invalid control request encoding",
-            );
-            let mut reply = codec::encode(
-                header.request_id,
-                &ControlMessage::Ack {
-                    ok: false,
-                    detail: Some(format!("bad control message: {e}")),
-                },
-            )?;
-            reply[2] = response_version;
+            let reply = crate::data_error::encode_invalid_control_request(header, payload, e)?;
             if talon_transport::Flags(u16::from_be_bytes([reply[4], reply[5]]))
                 .contains(talon_transport::Flags::ERROR)
             {
@@ -935,8 +919,8 @@ async fn handle_control_frame(
         },
     };
 
-    let is_error = log_control_failure(&h, operation, &reply, diagnostic.as_deref());
-    let mut buf = codec::encode(h.request_id, &reply)?;
+    let is_error = log_control_failure(header, operation, &reply, diagnostic.as_deref());
+    let mut buf = codec::encode_reply_for_schema(header.request_id, reply, schema)?;
     buf[2] = response_version;
     stream.write_all(&buf).await?;
     stream.flush().await?;
