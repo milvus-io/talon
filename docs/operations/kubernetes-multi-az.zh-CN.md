@@ -29,9 +29,10 @@ LOAD/BatchLoad 使用本 AZ primary，不会改派到远端 owner。本地 AZ �
 
 ## 2. 部署前检查
 
-1. 从 v0.4.0 升级时，先完成所有 Coordinator 的升级，再以任意顺序升级 Worker 和读端。
-   Helm 默认镜像 `0.4.0` 使用 schema 6，切换读端前须显式选择经过测试的 schema 7
-   镜像。见 [滚动升级手册](../how-to/rolling-upgrade.md)。
+1. Helm 默认镜像 `0.4.1` 已使用 schema 7；从 v0.4.0 升级时，须按分阶段方式先完成所有
+   Coordinator 的升级，再以任意顺序升级 Worker 和读端。见
+   [滚动升级手册](../how-to/rolling-upgrade.md) 与
+   [Helm 分阶段升级](../../deploy/helm/talon/README.md#staged-image-upgrades)。
 2. 使用 `kubernetes` 或 `etcd` 后端，并为需要本地读取的 AZ 准备带有
    `topology.kubernetes.io/zone` 标签的可调度节点及 Worker 存储。
 3. 使用持久 PVC。每个 Worker 保存自己的 `worker_identity` 和缓存目录；不得共享
