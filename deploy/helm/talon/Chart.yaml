@@ -4,7 +4,7 @@ description: Distributed object-store cache — active-active coordinators and h
 type: application
 # Chart version — bump on chart changes. appVersion tracks the container images.
 version: 0.6.0
-appVersion: "0.4.0"
+appVersion: "0.4.1"
 home: https://github.com/milvus-io/talon
 sources:
   - https://github.com/milvus-io/talon

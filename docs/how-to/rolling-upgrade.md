@@ -75,8 +75,8 @@ a new empty directory receives a new ID and changes topology.
    and reviewing the registry before constructing a new update. This API imports,
    retires or explicitly reactivates members; it does not activate a mode.
 
-Helm defaults to the schema-6 `0.4.0` image. Set a tested schema-7 `image.tag`
-and follow the [staged Helm upgrade](../../deploy/helm/talon/README.md#staged-image-upgrades)
+Helm defaults to the schema-7 `0.4.1` image. When upgrading from `v0.4.0`,
+follow the [staged Helm upgrade](../../deploy/helm/talon/README.md#staged-image-upgrades)
 before deploying new clients. To roll Coordinators back to schema 6, first
 return clients and Workers to the prior release.
 
