@@ -62,6 +62,29 @@ fn off_and_explicit_unsampled_scopes_do_not_allocate() {
     .unwrap();
     exercise(&parent);
     assert_eq!(allocations(|| exercise(&parent)), 0);
+    let sampled = TraceContext::from_w3c(
+        "00-11111111111111111111111111111111-2222222222222222-01",
+        Some("test=state"),
+    )
+    .unwrap();
+    assert_eq!(
+        allocations(|| {
+            for _ in 0..100 {
+                let disabled = Operation::request(None, true);
+                disabled.in_scope(|| assert!(!enabled()));
+                for (parent, record) in [(&parent, true), (&sampled, false)] {
+                    let request =
+                        Operation::request(Some(std::hint::black_box(parent.clone())), record);
+                    request.in_scope(|| {
+                        let child = Operation::new("rpc", "client", TraceParent::Inherit);
+                        assert_eq!(child.carrier(), Some(parent));
+                        assert!(!child.is_recording());
+                    });
+                }
+            }
+        }),
+        0
+    );
     #[cfg(feature = "recording")]
     {
         use opentelemetry::trace::TracerProvider;
@@ -71,11 +94,6 @@ fn off_and_explicit_unsampled_scopes_do_not_allocate() {
             tracing::Dispatch::new(tracing_subscriber::registry().with(
                 tracing_opentelemetry::layer().with_tracer(provider.tracer("allocation-test")),
             ));
-        let sampled = TraceContext::from_w3c(
-            "00-11111111111111111111111111111111-2222222222222222-01",
-            None,
-        )
-        .unwrap();
         tracing::dispatcher::with_default(&dispatch, || {
             let operation = Operation::new("body", "internal", TraceParent::Explicit(&sampled));
             assert!(operation.is_recording());

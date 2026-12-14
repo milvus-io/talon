@@ -203,9 +203,18 @@ pub fn ambient() -> Option<TraceContext> {
     TraceContext::from_otel(&tracing::Span::current().context())
         .or_else(|| TraceContext::from_otel(&opentelemetry::Context::current()))
 }
-pub fn start(op: &mut Operation, name: &'static str, kind: &'static str, inherit: bool) {
-    let config = CONFIG.get().unwrap();
-    if !matches!(config.mode, Mode::Standard | Mode::Diagnostic)
+pub fn start(
+    config: &Config,
+    op: &mut Operation,
+    name: &'static str,
+    kind: &'static str,
+    inherit: bool,
+) {
+    if op.policy != Policy::Record
+        || !matches!(
+            config.mode,
+            Mode::Standard | Mode::Diagnostic | Mode::RequestScoped
+        )
         || op.carrier.as_ref().is_some_and(|c| !c.sampled())
     {
         return;

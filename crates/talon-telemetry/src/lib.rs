@@ -33,6 +33,8 @@ pub enum Mode {
     Propagate,
     Standard,
     Diagnostic,
+    /// Embedded tracing admitted by an explicit request scope. Requires `recording`.
+    RequestScoped,
 }
 
 /// Process policy, installed explicitly by a binary or host before serving.
@@ -114,10 +116,23 @@ impl Config {
             );
         }
         #[cfg(not(feature = "recording"))]
-        if matches!(self.mode, Mode::Standard | Mode::Diagnostic) {
+        if matches!(
+            self.mode,
+            Mode::Standard | Mode::Diagnostic | Mode::RequestScoped
+        ) {
             return Err("telemetry recording feature is not compiled".into());
         }
         Ok(())
+    }
+
+    fn policy(&self) -> Policy {
+        match self.mode {
+            Mode::Off => Policy::Disabled,
+            _ if CURRENT.is_set() => CURRENT.with(|op| op.policy),
+            Mode::RequestScoped => Policy::Disabled,
+            Mode::Propagate => Policy::Propagate,
+            Mode::Standard | Mode::Diagnostic => Policy::Record,
+        }
     }
 }
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -136,20 +151,26 @@ pub fn configure(config: Config) -> Result<(), String> {
     Ok(())
 }
 pub fn enabled() -> bool {
-    CONFIG.get().is_some_and(|c| c.mode != Mode::Off)
+    CONFIG.get().is_some_and(|c| c.policy() != Policy::Disabled)
 }
 pub fn v2_enabled(endpoint: &str) -> bool {
-    enabled()
-        && CONFIG
-            .get()
-            .is_some_and(|c| c.v2_endpoints.iter().any(|e| e == endpoint || e == "*"))
+    CONFIG.get().is_some_and(|c| {
+        c.policy() != Policy::Disabled && c.v2_endpoints.iter().any(|e| e == endpoint || e == "*")
+    })
 }
 
 scoped_tls::scoped_thread_local!(static CURRENT: Operation);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Disabled,
+    Propagate,
+    Record,
+}
+
 /// Owns only telemetry state. Scope is entered separately on each future poll.
 pub struct Operation {
-    active: bool,
+    policy: Policy,
     carrier: Option<TraceContext>,
     read_id: Option<[u8; 16]>,
     #[cfg(feature = "recording")]
@@ -157,34 +178,69 @@ pub struct Operation {
 }
 impl Operation {
     pub fn new(name: &'static str, kind: &'static str, parent: TraceParent<'_>) -> Self {
-        if !enabled() {
-            return Self::off();
+        let Some(config) = CONFIG.get() else {
+            return Self::disabled();
+        };
+        let policy = config.policy();
+        if policy == Policy::Disabled {
+            return Self::disabled();
         }
         let carrier = match parent {
             TraceParent::Explicit(c) => Some(c.clone()),
             TraceParent::Root => None,
             TraceParent::Inherit => current_carrier(),
         };
+        if carrier.is_none() && config.mode == Mode::RequestScoped {
+            return Self::disabled();
+        }
         let read_id = if matches!(parent, TraceParent::Inherit) && CURRENT.is_set() {
             CURRENT.with(|o| o.read_id)
         } else {
             None
         };
         let mut op = Self {
-            active: true,
+            policy,
             carrier,
             read_id,
             #[cfg(feature = "recording")]
             recording: None,
         };
         #[cfg(feature = "recording")]
-        recording::start(&mut op, name, kind, matches!(parent, TraceParent::Inherit));
+        recording::start(
+            config,
+            &mut op,
+            name,
+            kind,
+            matches!(parent, TraceParent::Inherit),
+        );
         let _ = (name, kind, &mut op);
         op
     }
-    fn off() -> Self {
+    /// Admits an embedded request without creating a span or span budget.
+    ///
+    /// Enter this operation with `scope` or `in_scope`. The SDK entry point uses
+    /// the captured carrier as its parent via [`TraceParent::Explicit`]. A sampled
+    /// carrier and `record` permit that operation to create a span and budget
+    /// with a host-provided OpenTelemetry layer. A missing parent disables tracing.
+    pub fn request(parent: Option<TraceContext>, record: bool) -> Self {
+        let Some(parent) = parent else {
+            return Self::disabled();
+        };
         Self {
-            active: false,
+            policy: if record && parent.sampled() {
+                Policy::Record
+            } else {
+                Policy::Propagate
+            },
+            carrier: Some(parent),
+            ..Self::disabled()
+        }
+    }
+
+    /// Suppresses recording, ambient inheritance and v2 propagation while scoped.
+    pub fn disabled() -> Self {
+        Self {
+            policy: Policy::Disabled,
             carrier: None,
             read_id: None,
             #[cfg(feature = "recording")]
@@ -283,8 +339,12 @@ impl Operation {
         }
     }
     pub fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
-        if !self.active {
-            return f();
+        if self.policy == Policy::Disabled {
+            return if CONFIG.get().is_some_and(|c| c.mode != Mode::Off) {
+                CURRENT.set(self, f)
+            } else {
+                f()
+            };
         }
         #[cfg(feature = "recording")]
         if let Some(r) = &self.recording {
