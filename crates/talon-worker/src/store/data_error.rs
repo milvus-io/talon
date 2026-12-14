@@ -227,6 +227,32 @@ pub(crate) fn origin_diagnostic(error: &anyhow::Error) -> Option<&str> {
         })
 }
 
+pub(crate) fn encode_invalid_control_request(
+    header: &FrameHeader,
+    payload: &[u8],
+    error: codec::CodecError,
+) -> Result<Vec<u8>, codec::CodecError> {
+    log_request_failure(
+        header,
+        DataErrorCode::InvalidRequest,
+        "invalid control request encoding",
+    );
+    let schema =
+        codec::request_schema(header, payload).unwrap_or(codec::MIN_CONTROL_SCHEMA_VERSION);
+    let reply = codec::encode_reply_for_schema(
+        header.request_id,
+        ControlMessage::Ack {
+            ok: false,
+            detail: Some(format!("bad control message: {error}")),
+        },
+        schema,
+    )?;
+    Ok(talon_transport::envelope::response_version(
+        reply,
+        header.version,
+    ))
+}
+
 /// Preserve the request's reply contract when namespace or credential resolution fails.
 pub(crate) fn encode_request_error(
     header: &FrameHeader,
@@ -242,12 +268,16 @@ pub(crate) fn encode_request_error(
         _ => "namespace or credential initialization failed",
     });
     let frame = if header.msg_type == MsgType::Control {
-        let mut request = header.encode().to_vec();
-        request.extend_from_slice(payload);
-        let decoded = codec::decode_request(&request);
+        let decoded = codec::decode_request_parts(header, payload);
         let operation = decoded
             .as_ref()
-            .map_or("Control", |(_, message)| control_operation(message));
+            .map_or("Control", |(_, message, _)| control_operation(message));
+        let schema = decoded
+            .as_ref()
+            .map(|(schema, _, _)| *schema)
+            .unwrap_or_else(|_| {
+                codec::request_schema(header, payload).unwrap_or(codec::MIN_CONTROL_SCHEMA_VERSION)
+            });
         tracing::warn!(
             req = %RequestId(header.request_id),
             operation = %operation,
@@ -256,7 +286,7 @@ pub(crate) fn encode_request_error(
             "worker request initialization failed"
         );
         let reply = match decoded {
-            Ok((_, ControlMessage::StatObject { .. } | ControlMessage::ListObjects { .. })) => {
+            Ok((_, ControlMessage::StatObject { .. } | ControlMessage::ListObjects { .. }, _)) => {
                 ControlMessage::ControlFailure {
                     code: error.code,
                     message: error.message,
@@ -268,7 +298,7 @@ pub(crate) fn encode_request_error(
                 detail: Some(error.message),
             },
         };
-        codec::encode(header.request_id, &reply)?
+        codec::encode_reply_for_schema(header.request_id, reply, schema)?
     } else {
         log_request_failure(header, error.code, reason);
         encode_typed_error(header.request_id, error.code, error.message)
@@ -422,6 +452,36 @@ mod tests {
             encoded_code(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset").into()),
             DataErrorCode::Unavailable
         );
+    }
+
+    #[test]
+    fn request_initialization_failure_echoes_the_control_schema_and_raw_framing() {
+        for schema in [6u16, 7] {
+            let request = ControlMessage::ListObjects {
+                prefix: "s3/data/models".into(),
+            };
+            let mut frame = codec::encode_for_schema(17, &request, schema).unwrap();
+            talon_transport::envelope::encode_namespace(
+                &mut frame,
+                &talon_core::NamespaceId::named("acme"),
+            )
+            .unwrap();
+            let header = FrameHeader::decode(&frame).unwrap();
+            let error = DataPlaneError {
+                code: DataErrorCode::Unavailable,
+                message: "worker is not ready".into(),
+            };
+            let reply = encode_request_error(&header, &frame[HEADER_LEN..], error).unwrap();
+            let header = FrameHeader::decode(&reply).unwrap();
+            assert_eq!((header.version, header.request_id), (3, 17));
+            assert!(matches!(
+                codec::decode_reply_parts(&header, &reply[HEADER_LEN..], schema).unwrap(),
+                ControlMessage::ControlFailure {
+                    code: DataErrorCode::Unavailable,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

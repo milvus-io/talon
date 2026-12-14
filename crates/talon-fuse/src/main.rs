@@ -97,26 +97,9 @@ async fn run() -> anyhow::Result<()> {
     // Read-path components, shared by the metadata and data callbacks.
     let coordinator = CoordinatorClient::new(cfg.coordinator.clone());
     let cache = Arc::new(PlacementCache::new(cfg.placement_ttl_ms));
-    // Zone affinity (ADR 0006): env-only for the mount — the FUSE client
-    // typically runs outside Kubernetes, so there is no node-label lookup.
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let zone = env("TALON_ZONE");
-    let zone_affinity = match env("TALON_ZONE_AFFINITY") {
-        None => false,
-        Some(value) => talon_core::parse_bool_value(&value).ok_or_else(|| {
-            anyhow::anyhow!("TALON_ZONE_AFFINITY must be true or false, got {value:?}")
-        })?,
-    };
-    if zone_affinity || zone.is_some() {
-        tracing::info!(
-            zone = zone.as_deref().unwrap_or("unknown"),
-            zone_affinity,
-            "zone affinity configuration"
-        );
-    }
-    let reader = BlockReader::new(coordinator.clone(), cache, 1).with_zone_affinity(
-        zone,
-        zone_affinity,
+    let zone_policy = talon_cache_client::ZonePolicy::from_env().map_err(anyhow::Error::msg)?;
+    let reader = BlockReader::new(coordinator.clone(), cache, 1).with_zone_policy(
+        zone_policy,
         Arc::new(talon_cache_client::NoopZoneReadObserver),
     );
 

@@ -1,5 +1,5 @@
-# Application-owned sidecar. Apply in the same namespace as Talon, or adapt
-# the coordinator DNS and node-zone RBAC subject namespace together.
+# Application-owned sidecar. Adapt the coordinator DNS when deploying in a
+# different namespace. Enable client zone discovery on the Coordinator for multi-AZ.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -64,16 +64,6 @@ spec:
                 secretKeyRef:
                   name: talon-gateway-azure
                   key: account-key
-            # Zone-aware cache reads (ADR 0006): the gateway resolves its zone
-            # from this node's label, which needs the talon-node-zone-reader
-            # ClusterRole (node-zone-rbac.yaml) bound to this Pod's ServiceAccount — or
-            # set TALON_ZONE directly. Opt in with TALON_ZONE_AFFINITY=true.
-            - name: TALON_ZONE_AFFINITY
-              value: "true"
-            - name: TALON_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

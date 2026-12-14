@@ -158,12 +158,13 @@ async fn push_mapping_revision(
         coordinator_id: update.coordinator_id.to_owned(),
         coordinator_incarnation: update.coordinator_incarnation.to_owned(),
     };
+    let schema = codec::MIN_CONTROL_SCHEMA_VERSION;
     authenticated
         .stream
-        .write_all(&codec::encode(0, &message)?)
+        .write_all(&codec::encode_for_schema(0, &message, schema)?)
         .await?;
     authenticated.stream.flush().await?;
-    let reply = read_control_reply(&mut authenticated.stream).await?;
+    let reply = read_control_reply(&mut authenticated.stream, schema).await?;
     validate_revision_ack(
         reply,
         &authenticated.identity,
@@ -174,17 +175,14 @@ async fn push_mapping_revision(
     )
 }
 
-async fn read_control_reply<S>(stream: &mut S) -> anyhow::Result<ControlMessage>
+async fn read_control_reply<S>(stream: &mut S, schema: u16) -> anyhow::Result<ControlMessage>
 where
     S: AsyncRead + Unpin,
 {
     let (header, payload) = talon_transport::read_frame(stream, CONTROL_OPERATION_TIMEOUT)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header.encode());
-    full.extend_from_slice(&payload);
-    Ok(codec::decode(&full)?.1)
+    Ok(codec::decode_reply_parts(&header, &payload, schema)?)
 }
 
 pub(super) fn validate_revision_ack(

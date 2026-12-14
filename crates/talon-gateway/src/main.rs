@@ -14,7 +14,7 @@ use talon_backend::{
     AzureBackend, CredentialOptions, CredentialsObserver, ReqwestClient, S3Backend, S3Credentials,
 };
 use talon_cache_client::{
-    BlockReader, CoordinatorClient, PlacementCache, ZoneMatch, ZoneReadObserver,
+    BlockReader, CoordinatorClient, PlacementCache, ZoneMatch, ZonePolicy, ZoneReadObserver,
 };
 use talon_gateway::azure::{AzureAdapterConfig, AzureBlobAdapter, AzureCache};
 use talon_gateway::azure_auth::{AzureClientIdentity, AzureStorageAuthenticator};
@@ -68,7 +68,7 @@ struct Settings {
     s3_multipart_ttl_ms: u64,
     authorization_path: Option<PathBuf>,
     auth_reload_ms: u64,
-    zone_affinity: bool,
+    zone_policy: ZonePolicy,
     credentials_source: Option<String>,
     tls: Option<GatewayTlsConfig>,
 }
@@ -182,11 +182,7 @@ impl Settings {
                 "TALON_GATEWAY_AUTH_RELOAD_MS must be greater than zero",
             ));
         }
-        let zone_affinity = parse_bool(
-            value(&mut get, "TALON_ZONE_AFFINITY").as_deref(),
-            false,
-            "TALON_ZONE_AFFINITY",
-        )?;
+        let zone_policy = ZonePolicy::from_lookup(&mut get).map_err(invalid)?;
         let tls_certificate = value(&mut get, "TALON_GATEWAY_TLS_CERT_PATH");
         let tls_private_key = value(&mut get, "TALON_GATEWAY_TLS_KEY_PATH");
         let client_auth_mode =
@@ -328,7 +324,7 @@ impl Settings {
             authorization_path: value(&mut get, "TALON_GATEWAY_AUTHORIZATION_PATH")
                 .map(PathBuf::from),
             auth_reload_ms,
-            zone_affinity,
+            zone_policy,
             credentials_source: value(&mut get, "TALON_ORIGIN_CREDENTIALS_SOURCE"),
             tls,
         };
@@ -411,7 +407,6 @@ impl ZoneReadObserver for ZoneReadMetrics {
 fn cache_reader(
     settings: &Settings,
     coordinator: CoordinatorClient,
-    zone: Option<String>,
     metrics: &GatewayMetrics,
 ) -> Arc<BlockReader> {
     Arc::new(
@@ -420,9 +415,8 @@ fn cache_reader(
             Arc::new(PlacementCache::new(settings.placement_ttl_ms)),
             settings.replicas,
         )
-        .with_zone_affinity(
-            zone,
-            settings.zone_affinity,
+        .with_zone_policy(
+            settings.zone_policy.clone(),
             Arc::new(ZoneReadMetrics(metrics.clone())),
         ),
     )
@@ -994,23 +988,10 @@ async fn run() -> MainResult<()> {
     let credentials_observer: Arc<dyn CredentialsObserver> =
         Arc::new(OriginCredentialsObserver(metrics.clone()));
     let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
-    let cache = if let Some(address) = &settings.coordinator {
-        let resolved_zone = talon_backend::resolve_zone().await;
-        info!(
-            zone = ?resolved_zone.zone,
-            source = resolved_zone.source,
-            zone_affinity = settings.zone_affinity,
-            "deployment zone resolved"
-        );
-        Some(cache_reader(
-            &settings,
-            CoordinatorClient::new(address),
-            resolved_zone.zone,
-            &metrics,
-        ))
-    } else {
-        None
-    };
+    let cache = settings
+        .coordinator
+        .as_ref()
+        .map(|address| cache_reader(&settings, CoordinatorClient::new(address), &metrics));
     let adapter = match settings.protocol.as_str() {
         "azure" => {
             if settings.origin_auth == OriginAuthMode::TrustedPassthrough {
@@ -1495,8 +1476,9 @@ mod tests {
         let (frame, payload) = talon_transport::read_frame(socket, Duration::from_secs(5))
             .await
             .unwrap();
-        let (_, message) =
-            talon_transport::decode(&[frame.encode().as_slice(), &payload].concat()).unwrap();
+        let (actual_schema, message, _) =
+            talon_transport::codec::decode_request_parts(&frame, &payload).unwrap();
+        assert_eq!(actual_schema, 7);
         assert_eq!(message, talon_transport::ControlMessage::MembershipQuery {});
         frame.request_id
     }
@@ -1533,6 +1515,8 @@ mod tests {
                 topology_token: registry.topology_token(),
                 state_token: u64::from(local.is_some()),
                 valid_for_ms: 100,
+                zone_affinity: true,
+                client_zone: Some("local".into()),
                 workers,
             },
         };
@@ -1580,9 +1564,8 @@ mod tests {
                 Arc::new(PlacementCache::new(100)),
                 1,
             )
-            .with_zone_affinity(
-                Some("local".into()),
-                true,
+            .with_zone_policy(
+                ZonePolicy::default(),
                 Arc::new(ZoneReadMetrics(GatewayMetrics::new())),
             ),
         );

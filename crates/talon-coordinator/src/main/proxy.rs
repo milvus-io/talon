@@ -469,7 +469,8 @@ impl Coordinator {
         message: &ControlMessage,
         attempt_deadline: tokio::time::Instant,
     ) -> anyhow::Result<(TcpStream, ControlMessage)> {
-        let mut buf = codec::encode(0, message)?;
+        let schema = codec::MIN_CONTROL_SCHEMA_VERSION;
+        let mut buf = codec::encode_for_schema(0, message, schema)?;
         let namespace = REQUEST_NAMESPACE.try_with(Clone::clone).unwrap_or_default();
         talon_transport::envelope::outbound_namespace(&mut buf, address, &namespace)?;
         stream.write_all(&buf).await?;
@@ -494,10 +495,7 @@ impl Coordinator {
                 "worker response did not arrive within its attempt budget",
             )
         })??;
-        let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-        full.extend_from_slice(&header.encode());
-        full.extend_from_slice(&payload);
-        let (_, reply) = codec::decode(&full)?;
+        let reply = codec::decode_reply_parts(&header, &payload, schema)?;
         if !matches!(
             (message, &reply),
             (

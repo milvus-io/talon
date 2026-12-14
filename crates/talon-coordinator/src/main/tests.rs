@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use talon_coordinator::MemoryStateStore;
 use talon_core::{NodeHealth, NodeId, NodeMetricsSnapshot, NodeStatus, NODE_STATUS_SCHEMA_VERSION};
+use talon_transport::frame::HEADER_LEN;
 
 use super::control::read_control;
 use super::proxy::{
@@ -12,7 +14,7 @@ use super::proxy::{
 use super::revisions::{revision_targets, validate_revision_ack};
 use super::*;
 
-fn worker_identity(id: &str) -> WorkloadIdentity {
+pub(super) fn worker_identity(id: &str) -> WorkloadIdentity {
     WorkloadIdentity::new("cluster.example", "cluster-a", WorkloadRole::Worker, id).unwrap()
 }
 
@@ -226,12 +228,13 @@ async fn secure_listener_binds_status_incarnation_before_dispatch() {
         "coordinator-1",
     );
     observability.check_ready().await.unwrap();
-    let coordinator = Coordinator::new(Arc::clone(&observability), Duration::from_secs(30));
+    let coordinator = test_coordinator(Arc::clone(&observability));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
     let connection = tokio::spawn(handle_conn(
         server,
         coordinator,
         ControlAccess::WorkerService(worker_identity("worker-1")),
+        Ipv4Addr::LOCALHOST.into(),
     ));
 
     let spoofed = ControlMessage::NodeStatusHeartbeat {
@@ -246,7 +249,7 @@ async fn secure_listener_binds_status_incarnation_before_dispatch() {
         .write_all(&codec::encode(0, &spoofed).unwrap())
         .await
         .unwrap();
-    let (_, reply, _) = read_control(&mut client).await.unwrap().unwrap();
+    let (_, _, reply, _) = read_control(&mut client).await.unwrap().unwrap();
     assert!(matches!(reply, ControlMessage::Ack { ok: false, .. }));
     assert!(store.snapshot("cluster-a").await.unwrap().nodes.is_empty());
 
@@ -262,7 +265,7 @@ async fn secure_listener_binds_status_incarnation_before_dispatch() {
         .write_all(&codec::encode(0, &bound).unwrap())
         .await
         .unwrap();
-    let (_, reply, _) = read_control(&mut client).await.unwrap().unwrap();
+    let (_, _, reply, _) = read_control(&mut client).await.unwrap().unwrap();
     assert!(matches!(
         reply,
         ControlMessage::NodeStatusAck {
@@ -298,7 +301,7 @@ async fn status_heartbeat_updates_store_and_worker_membership() {
         .unwrap(),
     );
     observability.check_ready().await.unwrap();
-    let coordinator = Coordinator::new(Arc::clone(&observability), Duration::from_secs(30));
+    let coordinator = test_coordinator(Arc::clone(&observability));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -380,7 +383,7 @@ async fn stale_status_heartbeat_is_rejected_in_the_ack() {
     let store: Arc<dyn ClusterStateStore> = Arc::new(MemoryStateStore::new());
     let observability = observability_over(Arc::clone(&store), "coordinator-1");
     observability.check_ready().await.unwrap();
-    let coordinator = Coordinator::new(observability, Duration::from_secs(30));
+    let coordinator = test_coordinator(observability);
 
     let mut newer = worker_status(
         "cluster-a",
@@ -425,7 +428,7 @@ async fn stale_status_heartbeat_is_rejected_in_the_ack() {
     ));
 }
 
-fn observability_over(
+pub(super) fn observability_over(
     store: Arc<dyn ClusterStateStore>,
     node_id: &str,
 ) -> Arc<CoordinatorObservability> {
@@ -454,12 +457,17 @@ fn observability_over_with_grace(
     )
 }
 
+fn test_coordinator(observability: Arc<CoordinatorObservability>) -> Arc<Coordinator> {
+    Coordinator::new(
+        observability,
+        Duration::from_secs(30),
+        ZoneAffinity::default(),
+    )
+}
+
 fn proxy_test_coordinator() -> Arc<Coordinator> {
     let store: Arc<dyn ClusterStateStore> = Arc::new(MemoryStateStore::new());
-    Coordinator::new(
-        observability_over(store, "proxy-test"),
-        Duration::from_secs(30),
-    )
+    test_coordinator(observability_over(store, "proxy-test"))
 }
 
 fn proxy_worker(address: String) -> NodeInfo {
@@ -483,6 +491,14 @@ fn stat_reply() -> ControlMessage {
     }
 }
 
+fn worker_control_reply(header: &FrameHeader, schema: u16, reply: ControlMessage) -> Vec<u8> {
+    assert_eq!(schema, 6);
+    talon_transport::envelope::response_version(
+        codec::encode_reply_for_schema(header.request_id, reply, schema).unwrap(),
+        header.version,
+    )
+}
+
 #[tokio::test]
 async fn proxy_capacity_wait_respects_the_request_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -492,6 +508,7 @@ async fn proxy_capacity_wait_respects_the_request_deadline() {
         1,
         1,
         WORKER_PROXY_IDLE_TTL,
+        ZoneAffinity::default(),
     );
     let held = coordinator.worker_proxy_slots.acquire().await.unwrap();
     let workers = [proxy_worker(listener.local_addr().unwrap().to_string())];
@@ -521,13 +538,13 @@ async fn proxy_keeps_request_namespace_on_reused_worker_connections() {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         for namespace in ["a", "b", "default"] {
-            let (_, _, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, _, metadata) = read_control(&mut stream).await.unwrap().unwrap();
             assert_eq!(
                 metadata.namespace.unwrap_or_default().effective_name(),
                 namespace
             );
             stream
-                .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                .write_all(&worker_control_reply(&header, schema, stat_reply()))
                 .await
                 .unwrap();
             stream.flush().await.unwrap();
@@ -556,7 +573,8 @@ async fn credential_proxy_preserves_context_and_clears_it_between_requests() {
             // Close after each reply: subsequent proxy attempts must retry
             // a stale pooled socket with the same required credentials.
             let (mut stream, _) = listener.accept().await.unwrap();
-            let (header, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, request, metadata) =
+                read_control(&mut stream).await.unwrap().unwrap();
             assert_eq!(header.version, if expected.is_some() { 4 } else { 1 });
             assert_eq!(
                 metadata
@@ -573,10 +591,7 @@ async fn credential_proxy_preserves_context_and_clears_it_between_requests() {
                 other => panic!("unexpected request: {other:?}"),
             };
             stream
-                .write_all(&talon_transport::envelope::response_version(
-                    codec::encode(header.request_id, &reply).unwrap(),
-                    header.version,
-                ))
+                .write_all(&worker_control_reply(&header, schema, reply))
                 .await
                 .unwrap();
         }
@@ -596,7 +611,12 @@ async fn credential_proxy_preserves_context_and_clears_it_between_requests() {
         }
     ));
     let (mut client, stream) = tokio::io::duplex(4096);
-    let connection = tokio::spawn(handle_conn(stream, state, ControlAccess::Legacy));
+    let connection = tokio::spawn(handle_conn(
+        stream,
+        state,
+        ControlAccess::Legacy,
+        Ipv4Addr::LOCALHOST.into(),
+    ));
     for scope in [Some("A"), Some("B"), None] {
         let message = if scope == Some("B") {
             ControlMessage::ListObjects {
@@ -651,10 +671,12 @@ async fn proxy_reuses_one_worker_connection_for_sequential_stats() {
             let (mut stream, _) = listener.accept().await.unwrap();
             server_accepts.fetch_add(1, Ordering::SeqCst);
             let _connection = tokio::spawn(async move {
-                while let Some((_, request, _)) = read_control(&mut stream).await.unwrap() {
+                while let Some((header, schema, request, _)) =
+                    read_control(&mut stream).await.unwrap()
+                {
                     assert!(matches!(request, ControlMessage::StatObject { .. }));
                     stream
-                        .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                        .write_all(&worker_control_reply(&header, schema, stat_reply()))
                         .await
                         .unwrap();
                     stream.flush().await.unwrap();
@@ -689,10 +711,11 @@ async fn proxy_retries_a_peer_closed_idle_connection_once() {
         for accepted in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
             server_accepts.fetch_add(1, Ordering::SeqCst);
-            let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            let (header, schema, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+            assert_eq!(schema, codec::MIN_CONTROL_SCHEMA_VERSION);
             assert!(matches!(request, ControlMessage::StatObject { .. }));
             stream
-                .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                .write_all(&worker_control_reply(&header, schema, stat_reply()))
                 .await
                 .unwrap();
             stream.flush().await.unwrap();
@@ -741,7 +764,9 @@ async fn proxy_concurrency_limit_applies_backpressure_before_connecting() {
             let release = Arc::clone(&server_release);
             let started_tx = started_tx.clone();
             let _connection = tokio::spawn(async move {
-                while let Some((_, request, _)) = read_control(&mut stream).await.unwrap() {
+                while let Some((header, schema, request, _)) =
+                    read_control(&mut stream).await.unwrap()
+                {
                     assert!(matches!(request, ControlMessage::StatObject { .. }));
                     let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now_active, Ordering::SeqCst);
@@ -749,7 +774,7 @@ async fn proxy_concurrency_limit_applies_backpressure_before_connecting() {
                     let permit = Arc::clone(&release).acquire_owned().await.unwrap();
                     permit.forget();
                     stream
-                        .write_all(&codec::encode(0, &stat_reply()).unwrap())
+                        .write_all(&worker_control_reply(&header, schema, stat_reply()))
                         .await
                         .unwrap();
                     stream.flush().await.unwrap();
@@ -765,6 +790,7 @@ async fn proxy_concurrency_limit_applies_backpressure_before_connecting() {
         2,
         2,
         WORKER_PROXY_IDLE_TTL,
+        ZoneAffinity::default(),
     );
     let workers = vec![proxy_worker(address)];
     let mut requests = Vec::new();
@@ -908,16 +934,16 @@ async fn proxy_retries_after_a_worker_rejects_the_request() {
     let rejecting_address = rejecting_listener.local_addr().unwrap().to_string();
     let rejecting_server = tokio::spawn(async move {
         let (mut stream, _) = rejecting_listener.accept().await.unwrap();
-        let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+        let (header, schema, request, _) = read_control(&mut stream).await.unwrap().unwrap();
         assert!(matches!(request, ControlMessage::ListObjects { .. }));
-        let reply = codec::encode(
-            0,
-            &ControlMessage::Ack {
+        let reply = worker_control_reply(
+            &header,
+            schema,
+            ControlMessage::Ack {
                 ok: false,
                 detail: Some("worker backend mismatch".into()),
             },
-        )
-        .unwrap();
+        );
         stream.write_all(&reply).await.unwrap();
         stream.flush().await.unwrap();
     });
@@ -926,18 +952,18 @@ async fn proxy_retries_after_a_worker_rejects_the_request() {
     let serving_address = serving_listener.local_addr().unwrap().to_string();
     let serving_server = tokio::spawn(async move {
         let (mut stream, _) = serving_listener.accept().await.unwrap();
-        let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+        let (header, schema, request, _) = read_control(&mut stream).await.unwrap().unwrap();
         assert!(matches!(request, ControlMessage::ListObjects { .. }));
-        let reply = codec::encode(
-            0,
-            &ControlMessage::ObjectList {
+        let reply = worker_control_reply(
+            &header,
+            schema,
+            ControlMessage::ObjectList {
                 entries: vec![talon_transport::ObjectEntry {
                     path: "s3/bucket/object".into(),
                     size: 42,
                 }],
             },
-        )
-        .unwrap();
+        );
         stream.write_all(&reply).await.unwrap();
         stream.flush().await.unwrap();
     });
@@ -1024,7 +1050,7 @@ async fn check_proxy_timeout_failover(
     let expected_broker = context.credential_broker.clone();
     let stalled_server = tokio::spawn(async move {
         let (mut stream, _) = stalled_listener.accept().await.unwrap();
-        let (_, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+        let (_, _, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
         assert_eq!(request, expected_request);
         assert_eq!(
             metadata
@@ -1046,7 +1072,7 @@ async fn check_proxy_timeout_failover(
     let reply = expected_reply.clone();
     let serving_server = tokio::spawn(async move {
         let (mut stream, _) = serving_listener.accept().await.unwrap();
-        let (header, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
+        let (header, schema, request, metadata) = read_control(&mut stream).await.unwrap().unwrap();
         assert_eq!(request, expected_request);
         assert_eq!(
             metadata
@@ -1057,10 +1083,7 @@ async fn check_proxy_timeout_failover(
                 .as_ref()
                 .map(|b| (&b.config().url, &b.config().request))
         );
-        let reply = talon_transport::envelope::response_version(
-            codec::encode(header.request_id, &reply).unwrap(),
-            header.version,
-        );
+        let reply = worker_control_reply(&header, schema, reply);
         stream.write_all(&reply).await.unwrap();
         stream.flush().await.unwrap();
     });
@@ -1109,7 +1132,7 @@ async fn proxy_attempt_timeouts_do_not_reset_the_shared_total_budget() {
     let (first_request_tx, first_request_rx) = tokio::sync::oneshot::channel();
     let first_server = tokio::spawn(async move {
         let (mut stream, _) = first_listener.accept().await.unwrap();
-        let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+        let (_, _, request, _) = read_control(&mut stream).await.unwrap().unwrap();
         assert!(matches!(request, ControlMessage::ListObjects { .. }));
         first_request_tx.send(()).unwrap();
         std::future::pending::<()>().await;
@@ -1120,7 +1143,7 @@ async fn proxy_attempt_timeouts_do_not_reset_the_shared_total_budget() {
     let (second_request_tx, second_request_rx) = tokio::sync::oneshot::channel();
     let second_server = tokio::spawn(async move {
         let (mut stream, _) = second_listener.accept().await.unwrap();
-        let (_, request, _) = read_control(&mut stream).await.unwrap().unwrap();
+        let (_, _, request, _) = read_control(&mut stream).await.unwrap().unwrap();
         assert!(matches!(request, ControlMessage::ListObjects { .. }));
         second_request_tx.send(()).unwrap();
         std::future::pending::<()>().await;
@@ -1200,8 +1223,8 @@ async fn worker_registered_on_one_coordinator_is_visible_through_another() {
     let obs_b = observability_over(Arc::clone(&store), "coord-b");
     obs_a.check_ready().await.unwrap();
     obs_b.check_ready().await.unwrap();
-    let coord_a = Coordinator::new(Arc::clone(&obs_a), Duration::from_secs(30));
-    let coord_b = Coordinator::new(Arc::clone(&obs_b), Duration::from_secs(30));
+    let coord_a = test_coordinator(Arc::clone(&obs_a));
+    let coord_b = test_coordinator(Arc::clone(&obs_b));
 
     let reply = coord_a
         .dispatch(ControlMessage::NodeStatusHeartbeat {
@@ -1247,7 +1270,7 @@ async fn membership_queries_use_last_good_view_only_within_failure_grace() {
     let store = Arc::new(MemoryStateStore::new());
     let grace = Duration::from_millis(300);
     let obs = observability_over_with_grace(store.clone(), "coord-a", grace);
-    let coordinator = Coordinator::new(obs.clone(), Duration::from_secs(30));
+    let coordinator = test_coordinator(obs.clone());
     let status = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
     assert!(matches!(
         coordinator
@@ -1321,7 +1344,7 @@ async fn reads_fail_closed_when_state_store_unavailable() {
     let store = Arc::new(MemoryStateStore::new());
     let obs = observability_over(Arc::clone(&store) as Arc<dyn ClusterStateStore>, "coord-a");
     obs.check_ready().await.unwrap();
-    let coord = Coordinator::new(Arc::clone(&obs), Duration::from_secs(30));
+    let coord = test_coordinator(Arc::clone(&obs));
     // Seed a worker so a "leaky" implementation would have something to serve.
     coord
         .dispatch(ControlMessage::NodeStatusHeartbeat {
@@ -1393,7 +1416,7 @@ async fn retained_metadata_preserves_corrupt_protocol_and_discovery_outage() {
     let store = Arc::new(MemoryStateStore::new());
     let obs = observability_over(store.clone(), "coord-a");
     obs.check_ready().await.unwrap();
-    let coord = Coordinator::new(obs.clone(), Duration::from_secs(30));
+    let coord = test_coordinator(obs.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let fake = tokio::spawn(async move {
@@ -1401,7 +1424,10 @@ async fn retained_metadata_preserves_corrupt_protocol_and_discovery_outage() {
         let (header, payload) = talon_transport::read_frame(&mut stream, Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(codec::request_schema(&header, &payload).unwrap(), 6);
+        assert_eq!(
+            codec::request_schema(&header, &payload).unwrap(),
+            codec::MIN_CONTROL_SCHEMA_VERSION,
+        );
         stream.write_all(&[0u8; HEADER_LEN]).await.unwrap();
     });
     let reply = coord
@@ -1459,8 +1485,15 @@ async fn shutdown_waits_for_an_accepted_control_response() {
     // Force the response to remain in flight until the client reads it.
     let (mut client, stream) = tokio::io::duplex(1);
     let serving = state.clone();
-    let mut task =
-        tokio::spawn(async move { handle_conn(stream, serving, ControlAccess::Legacy).await });
+    let mut task = tokio::spawn(async move {
+        handle_conn(
+            stream,
+            serving,
+            ControlAccess::Legacy,
+            Ipv4Addr::LOCALHOST.into(),
+        )
+        .await
+    });
     client
         .write_all(&codec::encode(1, &ControlMessage::MembershipQuery {}).unwrap())
         .await
@@ -1472,11 +1505,12 @@ async fn shutdown_waits_for_an_accepted_control_response() {
         .await
         .is_err());
     let mut response = prefix.as_slice().chain(client);
-    let (_, message, _) = tokio::time::timeout(Duration::from_secs(1), read_control(&mut response))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let (_, _, message, _) =
+        tokio::time::timeout(Duration::from_secs(1), read_control(&mut response))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     assert!(matches!(message, ControlMessage::MembershipList { .. }));
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
@@ -1496,8 +1530,15 @@ async fn draining_closes_idle_control_connection_and_rejects_mutation() {
         .unwrap();
     let (stream, _) = listener.accept().await.unwrap();
     let serving = state.clone();
-    let task =
-        tokio::spawn(async move { handle_conn(stream, serving, ControlAccess::Legacy).await });
+    let task = tokio::spawn(async move {
+        handle_conn(
+            stream,
+            serving,
+            ControlAccess::Legacy,
+            Ipv4Addr::LOCALHOST.into(),
+        )
+        .await
+    });
     client
         .write_all(&codec::encode(1, &ControlMessage::MembershipQuery {}).unwrap())
         .await
@@ -1544,7 +1585,7 @@ async fn instance_ack_publishes_local_membership_without_a_reconcile_tick() {
     let store = Arc::new(MemoryStateStore::new());
     let obs = observability_over(store, "coordinator-1");
     obs.check_ready().await.unwrap();
-    let coordinator = Coordinator::new(obs, Duration::from_secs(30));
+    let coordinator = test_coordinator(obs);
     let mut status = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
     status
         .labels
@@ -1599,7 +1640,7 @@ async fn discovery_reports_conflicting_instances_without_changing_owners() {
     use talon_core::worker_membership::InstanceState;
     let store = Arc::new(MemoryStateStore::new());
     let obs = observability_over(store.clone(), "coordinator-1");
-    let coordinator = Coordinator::new(obs.clone(), Duration::from_secs(30));
+    let coordinator = test_coordinator(obs.clone());
     let first = worker_status("cluster-a", "w", "first", "127.0.0.1:7");
     assert!(matches!(
         coordinator

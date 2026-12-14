@@ -18,7 +18,6 @@ use talon_metadata::{
     ClusterCapabilities, MappingRevision, MetadataStore, NamespaceId as MetadataNamespaceId,
 };
 use talon_transport::control_tls::ControlTlsChannel;
-use talon_transport::frame::HEADER_LEN;
 use talon_transport::{codec, ControlMessage, FrameHeader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +40,7 @@ mod proxy;
 mod revisions;
 #[cfg(test)]
 mod tests;
+mod zone_affinity;
 
 use control::{handle_conn, serve_worker_control, ControlAccess};
 use proxy::{
@@ -48,6 +48,7 @@ use proxy::{
     WORKER_PROXY_IDLE_TTL,
 };
 use revisions::spawn_revision_propagation;
+use zone_affinity::ZoneAffinity;
 
 #[derive(Debug, Parser)]
 #[command(name = "talon-coordinator", version, about)]
@@ -191,16 +192,22 @@ struct Coordinator {
     lease_ttl: Duration,
     worker_proxy_pool: WorkerProxyPool,
     worker_proxy_slots: Semaphore,
+    zone_affinity: ZoneAffinity,
 }
 
 impl Coordinator {
-    fn new(observability: Arc<CoordinatorObservability>, lease_ttl: Duration) -> Arc<Self> {
+    fn new(
+        observability: Arc<CoordinatorObservability>,
+        lease_ttl: Duration,
+        zone_affinity: ZoneAffinity,
+    ) -> Arc<Self> {
         Self::with_proxy_limits(
             observability,
             lease_ttl,
             MAX_CONCURRENT_WORKER_PROXY_REQUESTS,
             MAX_IDLE_WORKER_PROXY_CONNECTIONS,
             WORKER_PROXY_IDLE_TTL,
+            zone_affinity,
         )
     }
 
@@ -210,6 +217,7 @@ impl Coordinator {
         max_concurrent: usize,
         max_idle: usize,
         idle_ttl: Duration,
+        zone_affinity: ZoneAffinity,
     ) -> Arc<Self> {
         Arc::new(Self {
             service: PlacementService::new(Membership::new(), RendezvousPlacement),
@@ -217,6 +225,7 @@ impl Coordinator {
             lease_ttl,
             worker_proxy_pool: WorkerProxyPool::new(max_idle, idle_ttl),
             worker_proxy_slots: Semaphore::new(max_concurrent.max(1)),
+            zone_affinity,
         })
     }
     async fn dispatch(&self, message: ControlMessage) -> ControlMessage {
@@ -348,7 +357,9 @@ async fn run() -> anyhow::Result<()> {
     let state = Coordinator::new(
         Arc::clone(&observability),
         Duration::from_millis(config.state.lease_ttl_ms),
+        ZoneAffinity::new(config.zone_affinity),
     );
+    let mut zone_watches = state.zone_affinity.spawn_watches();
 
     observability.set_listeners_ready(false);
     // Install authoritative membership before opening listeners. A health
@@ -474,7 +485,7 @@ async fn run() -> anyhow::Result<()> {
                 connections.spawn(async move {
                     let _permit = permit;
                     let access = if secure_control_enabled { ControlAccess::PublicOnly } else { ControlAccess::Legacy };
-                    if let Err(error) = handle_conn(stream, state, access).await {
+                    if let Err(error) = handle_conn(stream, state, access, peer.ip()).await {
                         tracing::debug!(%peer, %error, "coordinator connection ended");
                     }
                 });
@@ -484,6 +495,7 @@ async fn run() -> anyhow::Result<()> {
     observability.begin_shutdown();
     drop(listener);
     let drain = async {
+        zone_watches.shutdown().await;
         self_heartbeat.abort();
         let _ = self_heartbeat.await;
         while let Some(result) = connections.join_next().await {

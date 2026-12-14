@@ -25,7 +25,7 @@ pub enum BlockReadError {
         #[source]
         source: WorkerError,
     },
-    /// The cluster returned no owners for the block (empty cluster).
+    /// The effective placement contains no owners for the block.
     #[error("no owners for block")]
     NoOwners,
     /// All configured logical candidates failed, without refreshing discovery.

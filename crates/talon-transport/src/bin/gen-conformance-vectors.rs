@@ -62,17 +62,18 @@ fn vectors() -> Vec<Vector> {
             bytes: FrameHeader::new(MsgType::Ping, 0, 0).encode().to_vec(),
         },
         control(
-            "control.membership_query", "Schema v6: instance-aware membership request", 2,
+            "control.membership_query", "Instance-aware membership request", 2,
             &ControlMessage::MembershipQuery {},
         ),
         control(
-            "control.node_status_ack", "Schema v6: accepted sole serving instance, without a membership mode", 7,
+            "control.node_status_ack", "Accepted sole serving instance", 7,
             &ControlMessage::NodeStatusAck { accepted: true, serving: true, detail: None },
         ),
         control(
-            "control.membership_list", "Schema v6: persistent member and serving instance, without a membership mode", 7,
+            "control.membership_list", "Persistent member and serving instance with zone affinity disabled", 7,
             &ControlMessage::MembershipList { view: talon_core::worker_membership::WorkerDiscovery {
                 topology_token: 1, state_token: 2, valid_for_ms: 500,
+                zone_affinity: false, client_zone: None,
                 workers: vec![talon_core::worker_membership::DiscoveredWorker {
                     member: talon_core::worker_membership::WorkerMember { worker_id: "worker-a".into(), zone: None, retired: false },
                     state: talon_core::worker_membership::InstanceState::Serving { instance_id: "instance-a".into(), address: "10.0.0.1:7001".into() },
@@ -184,7 +185,7 @@ fn vectors() -> Vec<Vector> {
 
         control(
             "control.load_block",
-            "Schema v6: prewarm the short final block on its primary owner",
+            "Prewarm the short final block on its primary owner",
             7,
             &ControlMessage::LoadBlock {
                 block: BlockId::new(object("container", "path/to/object"), 16, 8, Version::new("v1")),
@@ -193,7 +194,7 @@ fn vectors() -> Vec<Vector> {
         ),
         control(
             "control.batch_load",
-            "Schema v6: two versioned load assignments in one request, followed by indexed assignment failures",
+            "Two versioned load assignments in one request, followed by indexed assignment failures",
             8,
             &ControlMessage::BatchLoad { blocks: vec![
                 talon_transport::LoadBlockRequest { block: BlockId::new(object("container", "a"), 0, 8, Version::new("v1")), len: 8 },
@@ -202,7 +203,7 @@ fn vectors() -> Vec<Vector> {
         ),
         control(
             "control.batch_load_result",
-            "Schema v6: second assignment failed; all omitted assignments succeeded",
+            "The second assignment failed; all omitted assignments succeeded",
             8,
             &ControlMessage::BatchLoadResult { failures: vec![
                 talon_transport::LoadBlockFailure::new(1, "origin unavailable".into()),
@@ -363,13 +364,15 @@ fn vectors() -> Vec<Vector> {
     use talon_core::worker_membership::*;
     result.push(control(
         "control.membership_instances",
-        "offline member and serving incarnation",
+        "Client zone hint with an offline member and a serving incarnation",
         0,
         &ControlMessage::MembershipList {
             view: WorkerDiscovery {
                 topology_token: 7,
                 state_token: 9,
                 valid_for_ms: 500,
+                zone_affinity: true,
+                client_zone: Some("z".into()),
                 workers: vec![
                     DiscoveredWorker {
                         member: WorkerMember {
@@ -403,6 +406,26 @@ fn vectors() -> Vec<Vector> {
             message: "offline".into(),
         },
     ));
+    for (current, legacy) in [
+        ("control.membership_list", "control.membership_list_v6"),
+        (
+            "control.membership_instances",
+            "control.membership_instances_v6",
+        ),
+    ] {
+        let frame = &result
+            .iter()
+            .find(|vector| vector.name == current)
+            .unwrap()
+            .bytes;
+        let (header, message) = codec::decode(frame).expect("decode current membership");
+        result.push(Vector {
+            name: legacy,
+            note: "Released schema 6 membership layout without client zone hints",
+            bytes: codec::encode_for_schema(header.request_id, &message, 6)
+                .expect("encode schema 6 membership"),
+        });
+    }
     result
 }
 

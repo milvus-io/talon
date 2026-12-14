@@ -7,17 +7,20 @@
 ## 1. 部署契约
 
 推荐三个 AZ：每 AZ 一个 Coordinator、至少两个 Worker；业务使用同 Pod 的 Gateway
-sidecar，或直接使用配置了 zone 的 SDK。Coordinator 之间共享 Kubernetes 或 etcd
+sidecar，或直接使用 SDK。Coordinator 之间共享 Kubernetes 或 etcd
 状态后端。Kubernetes API / etcd 自身也必须具备跨 AZ 高可用能力。
 
 | 配置 | 交付值 | 作用 |
 |---|---|---|
-| `TALON_ZONE_AFFINITY` | `true` | 仅在本 AZ 的持久成员集合内计算 primary placement |
-| `TALON_ZONE` | 实际 Pod 所在 AZ，或由 Worker/Gateway/SDK 初始化时查询 Node | 必须与 Node 标签及成员注册表完全一致 |
+| `TALON_COORDINATOR_ZONE_AFFINITY` | `true`，Helm `multiAz.enabled=true` 自动设置 | 向读端发布严格亲和性，并通过连接对端 Pod IP 和 Kubernetes 拓扑推断 zone |
+| `TALON_ZONE_AFFINITY` | 客户端通常不设置 | 若显式设置 `true` 或 `false`，覆盖 Coordinator 的亲和性设置 |
+| `TALON_ZONE` | Worker 与读端均可显式设置，须匹配实际 AZ | Worker 缺省时查询 Node，读端缺省时优先采用 Coordinator zone 提示 |
 
-亲和性开关的程序默认值是 `false`。因此**只部署跨 AZ Pod 并不会自动开启亲和性**；
-每个读请求发起端必须显式开启 `TALON_ZONE_AFFINITY=true`。
-affinity 关闭时使用全局 placement；开启后没有跨 AZ 重试选项。
+亲和性默认为关闭，按读端显式配置、Coordinator 设置的顺序解析。关闭时使用全局
+placement。开启后仅使用本 AZ 成员，zone 未知或缺少本地成员时，READ 和 LOAD 均失败关闭。
+
+自动推断要求 Pod IP 不会跨 AZ 复用。使用托管 Kubernetes 时，请核实 Pod IP 是否来自
+按 AZ 隔离的子网或节点 CIDR 池。若 CNI 允许跨 AZ 复用，请为读端显式设置 `TALON_ZONE`。
 
 LOAD/BatchLoad 使用本 AZ primary，不会改派到远端 owner。本地 AZ 故障时，严格模式会返回错误，其他 AZ 存活不代表请求可以成功。
 同 AZ 的其他候选是否被尝试仍由客户端的候选数量及错误分类决定；多部署 Worker
@@ -26,10 +29,11 @@ LOAD/BatchLoad 使用本 AZ primary，不会改派到远端 owner。本地 AZ �
 
 ## 2. 部署前检查
 
-1. 使用支持当前 schema 6 持久成员协议的 Coordinator、Worker 和全部 SDK。
-   不支持与历史 lease-only/schema-5 discovery 混用。所有镜像使用经过测试的固定 tag。
-2. Helm 的 `multiAz` 模式要求 Kubernetes 1.30+；需要至少两个不同 AZ，并在每个
-   AZ 准备有正确 `topology.kubernetes.io/zone` 标签、可调度且容量足够的节点。
+1. 从 v0.4.0 升级时，先完成所有 Coordinator 的升级，再以任意顺序升级 Worker 和读端。
+   Helm 默认镜像 `0.4.0` 使用 schema 6，切换读端前须显式选择经过测试的 schema 7
+   镜像。见 [滚动升级手册](../how-to/rolling-upgrade.md)。
+2. 使用 `kubernetes` 或 `etcd` 后端，并为需要本地读取的 AZ 准备带有
+   `topology.kubernetes.io/zone` 标签的可调度节点及 Worker 存储。
 3. 使用持久 PVC。每个 Worker 保存自己的 `worker_identity` 和缓存目录；不得共享
    同一目录启动多个 Worker。预先核对 StorageClass、PV 的 node affinity 和实际磁盘 AZ。
 4. 准备后端凭据 Secret、管理 API token Secret、网络连通性及既有生产安全配置。
@@ -71,9 +75,6 @@ worker:
 multiAz:
   enabled: true
   zones: [zone-a, zone-b, zone-c]
-  clientServiceAccounts:
-    - name: talon-gateway
-      namespace: talon
 ```
 
 ```sh
@@ -94,24 +95,21 @@ API dry-run 前应先创建 namespace 和必要的 CRD；Secret/PV 是否可用�
 
 外部 etcd 模式改为 `coordinator.backend=etcd`，并配置
 `coordinator.etcd.existingSecret`，格式见
-[etcd Secret 示例](../../deploy/kubernetes/etcd-secret.example.yaml)。两种后端均会创建
-Worker zone 查询所需 RBAC；它不依赖 Coordinator 是否使用 Kubernetes 状态后端。
+[etcd Secret 示例](../../deploy/kubernetes/etcd-secret.example.yaml)。两种后端均为
+Coordinator 授予集群范围的 `get/list/watch pods,nodes`，为 Worker 授予 `get nodes`。
+已有 `multiAz.enabled=true` 的部署升级时，会新增 Coordinator 对 `nodes` 和 `pods`
+的集群级只读 RBAC。升级后的 schema 7 Coordinator 会向读端发布 `zone_affinity=true`。
 
-Chart 对 Coordinator 和 Worker 同时施加：指定 AZ 列表的 required node affinity、
-`topology.kubernetes.io/zone` 上的 `maxSkew: 1`、`DoNotSchedule` 和
-`minDomains: AZ 数量`。副本数不能少于 AZ 数量。缺失 AZ、卷绑定冲突或容量不足可能让
-Pod 保持 Pending，这是需要处理的交付失败；不要通过移除硬约束来伪造跨 AZ 成功。
+默认优先均衡分布，副本数可少于 AZ 数量；`multiAz.zones` 可限制新 Pod 的落点。
+启用 `multiAz.strictSpread=true` 时需要 Kubernetes 1.30+，详见
+[Helm 调度配置](../../deploy/helm/talon/README.md#multi-az-deployments)。
 已有 Pod 的分布仍须现场核对，调度约束不会自动搬迁所有存量 Pod。
 
 Worker 自动注入 `TALON_NODE_NAME=spec.nodeName`，通过仅含 `get nodes` 的 ClusterRole
-查询 zone。`clientServiceAccounts` 只绑定已有业务 ServiceAccount，不创建它。
-如果平台禁止 Node 查询，需用与硬调度约束一致的显式 `TALON_ZONE` 注入方案，不能
-仅填一个全局固定 AZ。Chart 默认的跨 AZ discovery 路径需要上述 RBAC。
+查询 zone。若平台禁止 Node 查询，请注入与实际落点一致的 `TALON_ZONE`。
 
-原始 YAML 入口见 [deploy/kubernetes](../../deploy/kubernetes/README.md)。它们是模板，
-不包含 Helm 的完整 zone 清单及 `minDomains` 校验；部署团队须按同一契约补齐硬约束。
-无论 etcd 还是 Kubernetes 后端，使用自动 zone 查询时都应配置
-[node-zone-rbac.yaml](../../deploy/kubernetes/node-zone-rbac.yaml)。
+原始 YAML 的 Coordinator 拓扑 RBAC 和亲和性开关见
+[原始清单部署说明](../../deploy/kubernetes/README.md#multi-az-client-discovery)。
 
 ## 4. 业务请求端配置
 
@@ -123,32 +121,8 @@ Worker 自动注入 `TALON_NODE_NAME=spec.nodeName`，通过仅含 `get nodes` �
 `http://127.0.0.1:8080`（Azure 按模板附带 account 路径）。示例为 development mode，
 适用于同 Pod loopback；不能直接创建面向网络的 Service 暴露该监听端口。
 
-关键配置如下：
-
-```yaml
-spec:
-  template:
-    spec:
-      serviceAccountName: talon-gateway
-      containers:
-        - name: talon-gateway
-          # 其余镜像、协议、凭据、资源配置按对应模板设置
-          env:
-            - name: TALON_COORDINATOR_ADDR
-              value: talon-coordinator.talon.svc.cluster.local:7000
-            - name: TALON_ZONE_AFFINITY
-              value: "true"
-            - name: TALON_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-```
-
-这里是合并配置片段，不是可独立 apply 的完整 Deployment。业务 Deployment 也应按
-第 3 节配置三 AZ spread、zone node affinity 和足够副本。业务在其他 namespace 时，
-创建当地 ServiceAccount，并将该 namespace 填入 Helm `clientServiceAccounts`；
-不要把 RBAC 绑定到错误 namespace。同 Pod 的第一跳为 loopback，第二跳由 Talon
-placement 限制在本 AZ。
+设置 `TALON_COORDINATOR_ADDR=talon-coordinator.talon.svc.cluster.local:7000`。
+同 Pod 第一跳为 loopback；亲和性将第二跳限制在 Gateway 所在 AZ。
 
 已有集中式 Gateway 必须保留其生产 TLS、认证与授权配置。Kubernetes Service 的
 Topology Aware Routing / `trafficDistribution` 是偏好，可以跨 AZ；
@@ -156,54 +130,16 @@ Topology Aware Routing / `trafficDistribution` 是偏好，可以跨 AZ；
 使用 sidecar 或每 AZ 独立 Service、仅选择该 AZ 的 Gateway，并确保业务调用匹配的
 Service。不要仅凭 Service annotation 宣称两跳均不跨 AZ。
 
-### Rust / C / Python / Java SDK
+### SDK、FUSE 与 CLI
 
-SDK 未配置 `TALON_ZONE` 时，采用与 Worker/Gateway 相同的 Node zone 查询机制。
-业务 Deployment 的 Pod 模板加入以下配置，不需要为每个 AZ 硬编码 zone：
+SDK、FUSE 和通过 Coordinator 执行读取或加载的 CLI 均可使用自动提示。
+读端配置优先级、可选旧版 Node 查询以及 Rust/Java 的 `ZoneOptions` 见
+[亲和性配置](zone-affinity.md#configuration-and-discovery)。
 
-```yaml
-spec:
-  template:
-    spec:
-      serviceAccountName: talon-application
-      automountServiceAccountToken: true
-      containers:
-        - name: application
-          env:
-            - name: TALON_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: TALON_ZONE_AFFINITY
-              value: "true"
-```
+### 显式 zone 配置与网络路径
 
-创建业务 namespace 中的 `talon-application` ServiceAccount，再将它加入 Helm 配置：
-
-```yaml
-multiAz:
-  clientServiceAccounts:
-    - name: talon-application
-      namespace: your-application-namespace
-```
-
-保留 values 中其他已配置的 ServiceAccount；上述列表是需要合并的片段。使用原始 YAML
-时，将该账号与 namespace 加入 `node-zone-rbac.yaml` 的 ClusterRoleBinding subjects。
-业务 Pod 仍须配置第 3 节的跨 AZ 调度约束。
-
-SDK 使用 `KUBERNETES_SERVICE_HOST/PORT` 和挂载的 ServiceAccount token/CA，调用
-`GET /api/v1/nodes/{TALON_NODE_NAME}`，读取 `topology.kubernetes.io/zone` 标签。
-仅在客户端构造时查询一次，连接超时 2 秒，HTTP 请求超时 5 秒；读请求不会再查 API。
-Rust/C/Python 复用现有 backend 解析器，Java 使用纯 JVM HTTPS 实现。
-这个方案不依赖 Kubernetes 1.35；缺少凭据、403、超时或没有 zone 标签时保持 zone
-未知，亲和性仍开启，读和 LOAD 失败关闭。修复初次发现失败后，需重新构造客户端。
-
-Rust/Java 的显式 per-client `ZoneOptions` 会覆盖环境配置并跳过自动发现，包括显式
-传入未指定的 zone（Rust `None` / Java `null`）；需审查业务代码是否覆盖了部署设置。C/Python 沿用 Rust 构造器，无 ABI 变更。
-
-### 显式 zone 配置与 FUSE
-
-设置 `TALON_ZONE` 会跳过 Node 查询，无需 Node 读取权限。FUSE 仍须显式配置 zone。
+自动发现需要保留真实业务 Pod IP。若 SNAT、代理或 `hostNetwork` 影响识别，
+请显式设置与调度匹配的 `TALON_ZONE`。亲和性开启且 zone 未知时，读和 LOAD 失败关闭。
 以下为 zone-a 业务 Deployment 合并片段；zone-b/zone-c 分别使用匹配的硬调度和 env 值：
 
 ```yaml
@@ -228,7 +164,6 @@ spec:
 ```
 
 显式注入时，必须验证 zone 与实际落地节点一致，且 Pod 重建后仍一致。
-上述自动发现方案通过 Downward API 注入节点名，不要求平台将 Node zone 复制到 Pod 标签。
 
 ## 5. 验收：先证明成功请求本地，再验证故障关闭
 
@@ -236,8 +171,11 @@ spec:
 kubectl -n talon get pods -o wide
 kubectl get nodes -L topology.kubernetes.io/zone
 kubectl auth can-i get nodes --as=system:serviceaccount:talon:talon-worker
-kubectl auth can-i get nodes --as=system:serviceaccount:talon:talon-gateway
-kubectl auth can-i get nodes --as=system:serviceaccount:your-application-namespace:talon-application
+# 使用原始 etcd 清单时，将账号改为 talon-coordinator-etcd。
+for verb in get list watch; do
+  kubectl auth can-i "$verb" nodes --as=system:serviceaccount:talon:talon-coordinator
+  kubectl auth can-i "$verb" pods --all-namespaces --as=system:serviceaccount:talon:talon-coordinator
+done
 ```
 
 通过带认证的管理连接查看 `GET /api/v1/worker-membership` 和
@@ -246,10 +184,12 @@ kubectl auth can-i get nodes --as=system:serviceaccount:your-application-namespa
 
 | 场景 | 必须观察到的结果 |
 |---|---|
-| 三 AZ 正常 | 每 AZ 均有 Coordinator/Worker；各 AZ 客户端读成功且命中本 AZ Worker |
+| 已规划的 AZ 正常 | 各目标 AZ 有可用 Worker，读成功且命中本 AZ；若配置硬调度，同时核对 Coordinator 和 Worker 的实际分布 |
+| 显式 AZ 白名单 | 新建的 Coordinator 和 Worker Pod 只落在名单内。空名单部署可在所有符合节点和存储约束的 AZ 调度 |
 | 本 AZ 缓存冷 | 本地 Worker 回源并预热；重复读取命中本地缓存 |
 | 本地 owner 离线或冲突 | 请求失败或按既定策略尝试同 AZ 候选；远端 Worker 不接到该读请求 |
 | 本地 zone 无成员 / 客户端 zone 未知 | 严格模式读及 LOAD 失败，不选择全局 owner |
+| 新增本地 Worker | 保持原客户端进程运行。在原本无本地成员的 AZ 手动提供容量并启动 Worker（启用白名单时先加入该 AZ）。注册并进入 Serving 后，客户端在成功刷新 discovery 后命中本 AZ Worker |
 | 单 AZ 所有 Worker 不可达 | 该 AZ 请求失败；其他 AZ 独立验证仍能正常读 |
 | LOAD / BatchLoad | 请求只发送至本 AZ primary；失败不改派远端 |
 | Worker 保留 PVC 重启 | worker_id/zone 不变，地址或 instance_id 可变；恢复后重新本地服务 |

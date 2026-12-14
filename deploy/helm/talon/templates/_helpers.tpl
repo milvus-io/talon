@@ -42,6 +42,18 @@ Resolve the image tag: explicit override or the chart appVersion.
 {{ .Values.image.registry }}/{{ .Values.image.worker }}:{{ include "talon.imageTag" . }}
 {{- end -}}
 
+{{/* Helm decodes YAML numbers as floats. JSON keeps safe byte counts in decimal and preserves fractions. */}}
+{{- define "talon.workerByteEnv" -}}
+{{- if kindIs "float64" . -}}
+{{- if ge . 9007199254740992.0 -}}
+{{- fail "static worker byte counts of 2^53 or more must be passed as quoted decimal strings to preserve precision" -}}
+{{- end -}}
+{{- mustToJson . | quote -}}
+{{- else -}}
+{{- . | quote -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Validate the state backend and HA/replica invariants once, early.
 */}}
@@ -65,9 +77,13 @@ Effective coordinator replica count (memory backend is single-node).
 {{/* Shared zone placement; selectors count only this release's component. */}}
 {{- define "talon.zoneSpread" -}}
 - maxSkew: 1
+  {{- if .root.Values.multiAz.strictSpread }}
   minDomains: {{ len .root.Values.multiAz.zones }}
-  topologyKey: topology.kubernetes.io/zone
   whenUnsatisfiable: DoNotSchedule
+  {{- else }}
+  whenUnsatisfiable: ScheduleAnyway
+  {{- end }}
+  topologyKey: topology.kubernetes.io/zone
   labelSelector:
     matchLabels:
       app.kubernetes.io/instance: {{ .root.Release.Name }}
@@ -87,23 +103,34 @@ nodeAffinity:
 
 {{- define "talon.validateMultiAz" -}}
 {{- if .Values.multiAz.enabled -}}
-{{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
-{{- fail "multiAz requires Kubernetes 1.30+ (minDomains)" -}}
+{{- if or (eq .Values.coordinator.backend "memory") (lt (int .Values.coordinator.replicas) 1) -}}
+{{- fail "multiAz requires an HA backend and at least one coordinator" -}}
 {{- end -}}
 {{- $zones := .Values.multiAz.zones -}}
-{{- if or (lt (len $zones) 2) (ne (len $zones) (len (uniq $zones))) -}}
-{{- fail "multiAz.zones must list at least two distinct zones" -}}
+{{- if not (kindIs "slice" $zones) -}}
+{{- fail "multiAz.zones must be a list" -}}
 {{- end -}}
 {{- range $zone := $zones -}}
-{{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $zone) -}}
+{{- if or (not (kindIs "string" $zone)) (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $zone)) -}}
 {{- fail "multiAz.zones entries must be valid nonempty Kubernetes label values" -}}
 {{- end -}}
 {{- end -}}
-{{- if or (eq .Values.coordinator.backend "memory") (lt (int .Values.coordinator.replicas) (len $zones)) -}}
-{{- fail "multiAz requires an HA backend and at least one coordinator per zone" -}}
+{{- if ne (len $zones) (len (uniq $zones)) -}}
+{{- fail "multiAz.zones entries must be distinct" -}}
+{{- end -}}
+{{- if .Values.multiAz.strictSpread -}}
+{{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "multiAz.strictSpread requires Kubernetes 1.30+ (minDomains)" -}}
+{{- end -}}
+{{- if lt (len $zones) 2 -}}
+{{- fail "multiAz.strictSpread requires at least two zones" -}}
+{{- end -}}
+{{- if lt (int .Values.coordinator.replicas) (len $zones) -}}
+{{- fail "multiAz.strictSpread requires at least one coordinator per zone" -}}
 {{- end -}}
 {{- if and .Values.worker.enabled (lt (int .Values.worker.replicas) (len $zones)) -}}
-{{- fail "multiAz requires at least one worker per zone" -}}
+{{- fail "multiAz.strictSpread requires at least one worker per zone" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

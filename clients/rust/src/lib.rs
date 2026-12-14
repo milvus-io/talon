@@ -19,11 +19,13 @@
 //!
 //! # Availability zones
 //!
-//! Construction reads `TALON_ZONE` and `TALON_ZONE_AFFINITY` (default off).
-//! Without `TALON_ZONE`, construction resolves the Kubernetes Node zone using
-//! `TALON_NODE_NAME` and the Pod service account (`get nodes` RBAC required).
-//! [`ClientBuilder::with_zone_options`] overrides environment and discovery per
-//! client. With affinity enabled, reads and LOAD stay in the local zone; missing local owners fail closed. See [`ZoneOptions`].
+//! Construction reads `TALON_ZONE` and `TALON_ZONE_AFFINITY` overrides.
+//! Discovery supplies any unset affinity or zone. If discovery has no zone,
+//! the environment-based client can look up `TALON_NODE_NAME` using its Pod
+//! service account (`get nodes` RBAC required).
+//! [`ClientBuilder::with_zone_options`] supplies explicit per-client overrides.
+//! With affinity enabled, reads and LOAD stay in the local zone and fail
+//! when no local owner can serve them.
 //!
 //! # Typed errors
 //!

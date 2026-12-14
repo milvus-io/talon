@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use talon_core::{CachePlacementTable, NodeInfo};
+use talon_core::{worker_membership::WorkerDiscovery, CachePlacementTable, NodeInfo};
 
+use super::zone::{EffectiveZone, ZonePolicy};
 use crate::lock::RwLockExt;
 
 /// One immutable membership view and its equality-only content token.
@@ -25,23 +26,26 @@ pub struct MembershipSnapshot {
     pub valid_until: std::time::Instant,
 }
 
+/// Bind the placement and read classification to the same publication.
+#[derive(Clone)]
+pub(crate) struct PublishedMembership {
+    pub(crate) snapshot: MembershipSnapshot,
+    pub(crate) effective_zone: EffectiveZone,
+}
+
 /// Short-TTL membership cache that retains stale data across refresh errors.
 pub struct MembershipCache {
     ttl_ms: u64,
-    /// The reader's own zone, when known.
-    zone: Option<String>,
-    /// Whether same-zone placement filtering is enabled (default off).
-    zone_affinity: bool,
-    entry: RwLock<Option<MembershipSnapshot>>,
+    zone_policy: ZonePolicy,
+    entry: RwLock<Option<PublishedMembership>>,
 }
 
 impl MembershipCache {
-    /// Create an empty cache with zone affinity disabled.
+    /// Create an empty cache that inherits zone policy from discovery.
     pub fn new(ttl_ms: u64) -> Self {
         Self {
             ttl_ms,
-            zone: None,
-            zone_affinity: false,
+            zone_policy: ZonePolicy::default(),
             entry: RwLock::new(None),
         }
     }
@@ -49,67 +53,108 @@ impl MembershipCache {
     /// Configure zone-affine placement (ADR 0006). With `enabled` and a known
     /// `zone`, placement tables are built from the same-zone worker subset;
     /// an unknown zone or empty subset fails closed.
-    pub fn with_zone_affinity(mut self, zone: Option<String>, enabled: bool) -> Self {
-        self.zone = zone;
-        self.zone_affinity = enabled;
+    pub fn with_zone_affinity(self, zone: Option<String>, enabled: bool) -> Self {
+        self.with_zone_policy(ZonePolicy::explicit(zone, enabled))
+    }
+
+    /// Set deployment overrides and fallback for published membership.
+    pub fn with_zone_policy(mut self, policy: ZonePolicy) -> Self {
+        self.zone_policy = policy;
         self
     }
 
     pub(crate) fn empty_with_same_policy(&self) -> Self {
-        Self::new(self.ttl_ms).with_zone_affinity(self.zone.clone(), self.zone_affinity)
+        Self::new(self.ttl_ms).with_zone_policy(self.zone_policy.clone())
     }
 
     /// Return the snapshot only while its refresh TTL is current.
     pub fn fresh(&self) -> Option<MembershipSnapshot> {
-        self.entry.read_recover().as_ref().and_then(|snapshot| {
-            (std::time::Instant::now() < snapshot.valid_until).then(|| snapshot.clone())
+        self.entry.read_recover().as_ref().and_then(|entry| {
+            (std::time::Instant::now() < entry.snapshot.valid_until).then(|| entry.snapshot.clone())
         })
     }
 
     /// Return the last successful snapshot regardless of age.
     pub fn last_good(&self) -> Option<MembershipSnapshot> {
+        self.entry
+            .read_recover()
+            .as_ref()
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub(crate) fn last_published(&self) -> Option<PublishedMembership> {
         self.entry.read_recover().as_ref().cloned()
     }
 
     /// Install bounded instance discovery while reusing unchanged logical placement.
+    /// This publishes immediately, using any already resolved Node fallback.
     pub fn replace(
         &self,
-        view: talon_core::worker_membership::WorkerDiscovery,
+        view: WorkerDiscovery,
         observed: std::time::Instant,
         pool: &crate::ConnectionPool,
+    ) -> MembershipSnapshot {
+        let effective_zone = self.zone_policy.resolve_cached(&view);
+        self.install(view, observed, pool, effective_zone)
+    }
+
+    /// Resolve the optional Node fallback and publish a one-shot discovery response.
+    pub async fn replace_from_discovery(
+        &self,
+        view: WorkerDiscovery,
+        observed: std::time::Instant,
+        pool: &crate::ConnectionPool,
+    ) -> MembershipSnapshot {
+        let effective_zone = self.resolve_zone(&view).await;
+        self.install(view, observed, pool, effective_zone)
+    }
+
+    pub(crate) async fn resolve_zone(&self, view: &WorkerDiscovery) -> EffectiveZone {
+        self.zone_policy.resolve(view).await
+    }
+
+    pub(crate) fn install(
+        &self,
+        view: WorkerDiscovery,
+        observed: std::time::Instant,
+        pool: &crate::ConnectionPool,
+        effective_zone: EffectiveZone,
     ) -> MembershipSnapshot {
         use talon_core::worker_membership::InstanceState;
         // Build the next view without blocking foreground snapshot readers.
         // Discovery has a single background publisher.
-        let previous = self.last_good();
-        let old = previous.as_ref();
-        let local: Vec<_> = view
-            .workers
-            .iter()
-            .filter(|w| {
-                self.zone_affinity
-                    && self
-                        .zone
-                        .as_ref()
-                        .is_some_and(|z| Some(z) == w.member.zone.as_ref())
-            })
-            .collect();
-        let selected: Vec<_> = if !self.zone_affinity {
-            view.workers.iter().collect()
-        } else {
-            local
-        };
-        let nodes: Vec<_> = selected
-            .iter()
-            .map(|w| NodeInfo {
-                id: talon_core::NodeId::new(w.member.worker_id.clone()),
-                address: String::new(),
-                role: talon_core::NodeRole::Worker,
-            })
-            .collect();
-        let placement = match old {
-            Some(old) if old.epoch == view.topology_token => old.placement.clone(),
-            _ => Arc::new(CachePlacementTable::new(&nodes)),
+        let previous = self.last_published();
+        let old = previous.as_ref().map(|entry| &entry.snapshot);
+        // A zone hint only changes ownership when affinity is active. LOAD
+        // uses placement identity to detect a topology change during an ACK.
+        let placement = match previous.as_ref() {
+            Some(entry)
+                if entry.snapshot.epoch == view.topology_token
+                    && entry.effective_zone.affinity == effective_zone.affinity
+                    && (!effective_zone.affinity
+                        || entry.effective_zone.zone == effective_zone.zone) =>
+            {
+                entry.snapshot.placement.clone()
+            }
+            _ => {
+                let nodes: Vec<_> = view
+                    .workers
+                    .iter()
+                    .filter(|worker| {
+                        !effective_zone.affinity
+                            || effective_zone
+                                .zone
+                                .as_ref()
+                                .is_some_and(|zone| Some(zone) == worker.member.zone.as_ref())
+                    })
+                    .map(|worker| NodeInfo {
+                        id: talon_core::NodeId::new(worker.member.worker_id.clone()),
+                        address: String::new(),
+                        role: talon_core::NodeRole::Worker,
+                    })
+                    .collect();
+                Arc::new(CachePlacementTable::new(&nodes))
+            }
         };
         let mut instances = HashMap::new();
         let mut zones = HashMap::new();
@@ -147,7 +192,10 @@ impl MembershipCache {
                         .min(talon_core::worker_membership::DISCOVERY_MAX_AGE_MS),
                 ),
         };
-        *self.entry.write_recover() = Some(snapshot.clone());
+        *self.entry.write_recover() = Some(PublishedMembership {
+            snapshot: snapshot.clone(),
+            effective_zone,
+        });
         snapshot
     }
 }
@@ -251,6 +299,8 @@ mod tests {
             topology_token: registry.topology_token(),
             state_token: 1,
             valid_for_ms: 500,
+            zone_affinity: false,
+            client_zone: None,
             workers: registry
                 .members
                 .into_iter()
@@ -381,6 +431,8 @@ mod tests {
             topology_token: 7,
             state_token: 1,
             valid_for_ms: 500,
+            zone_affinity: false,
+            client_zone: None,
             workers: vec![
                 DiscoveredWorker {
                     member: WorkerMember {

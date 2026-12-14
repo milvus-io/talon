@@ -50,9 +50,9 @@ public final class RollingUpgradeTest {
                                     if (header.length == 0) break;
                                     Frame request = Frame.decode(header);
                                     Messages.Response message = Messages.decodeBody(in.readNBytes(request.length()));
-                                    Bincode.Writer body = new Bincode.Writer().u16(6);
-                                    if (message.tag == Messages.TAG_MEMBERSHIP_QUERY) {
-                                        body.variant(Messages.TAG_MEMBERSHIP_LIST).u64(7).u64(9).u64(500).u64(1)
+                                    Bincode.Writer body = new Bincode.Writer().u16(7);
+                                    if (message.tag == Messages.TAG_MEMBERSHIP_QUERY && message.schema == 7) {
+                                        body.variant(Messages.TAG_MEMBERSHIP_LIST).u64(7).u64(9).u64(500).u8(0).u8(0).u64(1)
                                             .string("worker").u8(0).u8(0).variant(offline.get() ? 0 : 2);
                                         if (!offline.get()) body.string(incarnation.get()).string(address);
                                     } else throw new AssertionError("unexpected control request");
@@ -141,8 +141,8 @@ public final class RollingUpgradeTest {
                         Messages.Response message = Messages.decodeBody(in.readNBytes(request.length()));
                         if (message.tag != Messages.TAG_MEMBERSHIP_QUERY) throw new AssertionError("unexpected control request");
                         discoveries.incrementAndGet();
-                        byte[] payload = new Bincode.Writer().u16(6).variant(Messages.TAG_MEMBERSHIP_LIST)
-                            .u64(7).u64(9).u64(500).u64(1).string("worker").u8(0).u8(0)
+                        byte[] payload = new Bincode.Writer().u16(7).variant(Messages.TAG_MEMBERSHIP_LIST)
+                            .u64(7).u64(9).u64(500).u8(0).u8(0).u64(1).string("worker").u8(0).u8(0)
                             .variant(2).string("instance").string(address).toBytes();
                         socket.getOutputStream().write(new Frame(Frame.MsgType.CONTROL, 0, request.requestId(), payload.length).encode());
                         socket.getOutputStream().write(payload);
@@ -216,9 +216,9 @@ public final class RollingUpgradeTest {
                                 if (header.length == 0) break;
                                 Frame request = Frame.decode(header);
                                 Messages.Response message = Messages.decodeBody(in.readNBytes(request.length()));
-                                Bincode.Writer body = new Bincode.Writer().u16(6);
+                                Bincode.Writer body = new Bincode.Writer().u16(7);
                                 if (message.tag == Messages.TAG_MEMBERSHIP_QUERY) {
-                                    body.variant(Messages.TAG_MEMBERSHIP_LIST).u64(7).u64(9).u64(500).u64(1)
+                                    body.variant(Messages.TAG_MEMBERSHIP_LIST).u64(7).u64(9).u64(500).u8(0).u8(0).u64(1)
                                         .string("worker").u8(0).u8(0).variant(2)
                                         .string(activated.get() ? "new" : "old")
                                         .string(activated.get() ? newAddress : oldAddress);

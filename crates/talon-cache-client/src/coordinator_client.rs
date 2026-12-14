@@ -15,7 +15,7 @@
 //! one framed [`ControlMessage`] back. Connections are reused from a shared
 //! [`ConnectionPool`] so warm lookups skip the TCP handshake (issue #181). The
 //! transport framing/codec is reused verbatim
-//! ([`talon_transport::encode`]/[`decode`](talon_transport::decode)), so this
+//! ([`talon_transport::encode`]/[`codec::decode_reply_parts`]), so this
 //! module only owns the connect + read-a-frame glue and the response matching.
 
 #[cfg(test)]
@@ -27,6 +27,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use talon_core::{BlockId, NamespaceId, NodeId, NodeInfo, ObjectId};
+use talon_transport::codec::{self, CONTROL_SCHEMA_VERSION};
 use talon_transport::frame::{FrameHeader, MsgType, HEADER_LEN};
 use talon_transport::{ControlMessage, ZonedNodeInfo, MAX_CONTROL_PAYLOAD_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -159,11 +160,20 @@ impl CoordinatorClient {
     pub async fn discovery(
         &self,
     ) -> Result<talon_core::worker_membership::WorkerDiscovery, CoordinatorError> {
+        self.discovery_with_namespace(&NamespaceId::Unattributed)
+            .await
+    }
+
+    /// Fetch membership with the supplied request namespace.
+    pub async fn discovery_with_namespace(
+        &self,
+        namespace: &NamespaceId,
+    ) -> Result<talon_core::worker_membership::WorkerDiscovery, CoordinatorError> {
         match self
             .round_trip(
                 ControlMessage::MembershipQuery {},
                 "MembershipQuery",
-                &NamespaceId::Unattributed,
+                namespace,
             )
             .await?
         {
@@ -416,8 +426,8 @@ impl ResolvedPlacement {
 /// Read one framed [`ControlMessage`] from `stream`.
 ///
 /// Reads the 16-byte header, validates the payload against
-/// [`MAX_CONTROL_PAYLOAD_LEN`] before allocation, then decodes the full frame
-/// with the control codec. `expected` names the request for error context only.
+/// [`MAX_CONTROL_PAYLOAD_LEN`] before allocation, then decodes the reply in
+/// the schema used by the request. `expected` names the request for error context only.
 async fn read_control_frame(
     stream: &mut TcpStream,
     expected: &'static str,
@@ -440,13 +450,13 @@ async fn read_control_frame(
     }
     let mut payload = vec![0u8; header.length as usize];
     stream.read_exact(&mut payload).await?;
-    // Reassemble header || payload for the codec's decode.
-    let mut full = header_buf.to_vec();
-    full.extend_from_slice(&payload);
-    let (_hdr, msg) = talon_transport::decode(&full)?;
     // `expected` retained for future richer diagnostics.
     let _ = expected;
-    Ok(msg)
+    Ok(codec::decode_reply_parts(
+        &header,
+        &payload,
+        CONTROL_SCHEMA_VERSION,
+    )?)
 }
 
 #[cfg(test)]
@@ -477,6 +487,10 @@ mod tests {
     /// Spawn a one-shot mock coordinator that reads a single control frame and
     /// replies with `reply`. Returns the bound address.
     async fn mock_coordinator(reply: ControlMessage) -> String {
+        mock_coordinator_with_schema(reply, CONTROL_SCHEMA_VERSION).await
+    }
+
+    async fn mock_coordinator_with_schema(reply: ControlMessage, schema: u16) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
@@ -487,7 +501,7 @@ mod tests {
             let header = FrameHeader::decode(&hdr).unwrap();
             let mut body = vec![0u8; header.length as usize];
             sock.read_exact(&mut body).await.unwrap();
-            let out = talon_transport::encode(header.request_id, &reply).unwrap();
+            let out = codec::encode_for_schema(header.request_id, &reply, schema).unwrap();
             sock.write_all(&out).await.unwrap();
             sock.flush().await.unwrap();
         });
@@ -532,6 +546,8 @@ mod tests {
             topology_token: 11,
             state_token: 22,
             valid_for_ms: 300,
+            zone_affinity: true,
+            client_zone: Some("az-a".into()),
             workers: members,
         };
         let addr = mock_coordinator(ControlMessage::MembershipList { view: view.clone() }).await;
@@ -562,6 +578,19 @@ mod tests {
         let nodes = client.membership().await.unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].address, "10.0.0.1:7001");
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_v6_reply_to_v7_request() {
+        let addr = mock_coordinator_with_schema(membership_fixture::plain(vec![]), 6).await;
+        let err = CoordinatorClient::new(addr).discovery().await.unwrap_err();
+        assert!(matches!(
+            err,
+            CoordinatorError::Codec(talon_transport::CodecError::ReplySchemaMismatch {
+                expected: 7,
+                got: 6,
+            })
+        ));
     }
 
     #[tokio::test]
