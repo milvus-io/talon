@@ -2,8 +2,10 @@ pub(crate) mod directory;
 pub(crate) mod gc;
 mod maintenance;
 mod recency;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 mod test_support;
+#[cfg(feature = "fuzzing")]
+pub use test_support::{FuzzPackedCatalog, FuzzPackedLocation};
 mod visibility;
 
 use super::format::invalid;

@@ -211,6 +211,60 @@ pub(super) fn decode(input: &[u8]) -> SmallKey {
     SmallKey::new(&key)
 }
 
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_packed_key_roundtrip(
+    backend: Backend,
+    bucket: &str,
+    object_path: &str,
+    offset: u64,
+    block_size: u32,
+    version: &str,
+    exact_range: bool,
+) {
+    let key = SmallRef {
+        kind: if exact_range {
+            UnitKind::ExactRange
+        } else {
+            UnitKind::Whole
+        },
+        block: BlockRef {
+            object: ObjectRef {
+                backend,
+                bucket,
+                object_path,
+            },
+            offset,
+            block_size,
+            version,
+        },
+    };
+    if super::format::validate_key(&key).is_err() {
+        return;
+    }
+    let encoded = encode(&key);
+    let mut scratch = Default::default();
+    let decoded = validated(&encoded, &mut scratch).expect("encoded packed key must validate");
+    assert_eq!(decoded, key);
+    assert_eq!(decode(&encoded).view(), key);
+    assert_eq!(logical_len(&encoded), super::format::key_len(&key));
+    let mut b_buf = Vec::new();
+    let mut p_buf = Vec::new();
+    assert_eq!(object(&encoded, &mut b_buf, &mut p_buf), key.block.object);
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_packed_key_decode_raw(bytes: &[u8]) {
+    let mut scratch = Default::default();
+    if let Ok(decoded) = validated(bytes, &mut scratch) {
+        let reencoded = encode(&decoded);
+        assert_eq!(
+            reencoded.as_slice(),
+            bytes,
+            "canonical validated packed key must round-trip byte-identically"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::format;

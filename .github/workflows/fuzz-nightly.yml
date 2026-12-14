@@ -1,0 +1,162 @@
+name: Fuzz Nightly (ClusterFuzzLite)
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Seconds to fuzz per target batch'
+        required: false
+        default: '300'
+        type: string
+      sanitizer:
+        description: 'ClusterFuzzLite sanitizer to build and run with'
+        required: false
+        default: 'address'
+        type: choice
+        options:
+          - address
+          - undefined
+      storage_backend:
+        description: 'ClusterFuzzLite filestore backend (auto uses git storage-repo if FUZZ_STORAGE_REPO is set, else built-in GitHub Actions Artifacts)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - artifacts
+          - git
+
+concurrency:
+  group: fuzz-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  # Nightly continuous fuzzing via ClusterFuzzLite.
+  #
+  # Storage policy: performs ZERO writes to GitHub's repository cache quota
+  # (which is saturated by ci.yml). Uses ClusterFuzzLite's real GitHub Actions
+  # filestores directly:
+  #   - Default (`artifacts`): built-in GitHub Actions artifact filestore
+  #     (requires `actions: read` and `github-token: secrets.GITHUB_TOKEN`).
+  #   - Optional (`git`): external Git storage repo (`vars.FUZZ_STORAGE_REPO` +
+  #     `secrets.FUZZ_STORAGE_TOKEN`) passed directly via `storage-repo` and
+  #     `storage-repo-branch` to ClusterFuzzLite.
+  fuzz:
+    name: clusterfuzzlite (${{ inputs.sanitizer || 'address' }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate ClusterFuzzLite configuration
+        id: config
+        env:
+          INPUT_SECONDS: ${{ inputs.fuzz_seconds }}
+          INPUT_SANITIZER: ${{ inputs.sanitizer }}
+          INPUT_BACKEND: ${{ inputs.storage_backend }}
+          VAR_BACKEND: ${{ vars.FUZZ_STORAGE_BACKEND }}
+          VAR_REPO: ${{ vars.FUZZ_STORAGE_REPO }}
+          VAR_REPO_BRANCH: ${{ vars.FUZZ_STORAGE_REPO_BRANCH }}
+          HAS_STORAGE_TOKEN: ${{ secrets.FUZZ_STORAGE_TOKEN != '' }}
+        run: |
+          FUZZ_SECONDS="${INPUT_SECONDS:-300}"
+          if ! [[ "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: fuzz_seconds must be a positive integer (got '${FUZZ_SECONDS}')" >&2
+            exit 1
+          fi
+
+          SANITIZER="${INPUT_SANITIZER:-address}"
+          case "${SANITIZER}" in
+            address | undefined) ;;
+            *)
+              echo "error: unsupported ClusterFuzzLite sanitizer '${SANITIZER}' (allowed: address, undefined)" >&2
+              exit 1
+              ;;
+          esac
+
+          REQUESTED_BACKEND="${INPUT_BACKEND:-${VAR_BACKEND:-auto}}"
+          STORAGE_REPO_PATH=""
+          case "${REQUESTED_BACKEND}" in
+            auto)
+              if [[ -n "${VAR_REPO}" ]]; then
+                STORAGE_MODE="git"
+              else
+                STORAGE_MODE="artifacts"
+              fi
+              ;;
+            artifacts | git)
+              STORAGE_MODE="${REQUESTED_BACKEND}"
+              ;;
+            *)
+              echo "error: unsupported storage_backend '${REQUESTED_BACKEND}' (allowed: auto, artifacts, git)" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ "${STORAGE_MODE}" == "git" ]]; then
+            if [[ -z "${VAR_REPO}" ]]; then
+              echo "error: storage_backend=git requires repository variable vars.FUZZ_STORAGE_REPO" >&2
+              exit 1
+            fi
+            if [[ "${HAS_STORAGE_TOKEN}" != "true" ]]; then
+              echo "error: vars.FUZZ_STORAGE_REPO is configured without required write credential secrets.FUZZ_STORAGE_TOKEN" >&2
+              exit 1
+            fi
+            if [[ "${VAR_REPO}" == *"@"* ]]; then
+              echo "error: vars.FUZZ_STORAGE_REPO must not embed credentials; supply write access via secrets.FUZZ_STORAGE_TOKEN" >&2
+              exit 1
+            fi
+            cleaned="${VAR_REPO#https://}"
+            cleaned="${cleaned#http://}"
+            cleaned="${cleaned%.git}"
+            if [[ "${cleaned}" =~ ^[^/]+/[^/]+$ ]]; then
+              STORAGE_REPO_PATH="github.com/${cleaned}.git"
+            else
+              STORAGE_REPO_PATH="${cleaned}.git"
+            fi
+          fi
+
+          {
+            echo "fuzz_seconds=${FUZZ_SECONDS}"
+            echo "sanitizer=${SANITIZER}"
+            echo "storage_mode=${STORAGE_MODE}"
+            echo "storage_repo_path=${STORAGE_REPO_PATH}"
+            echo "storage_repo_branch=${VAR_REPO_BRANCH:-main}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Configured ClusterFuzzLite: sanitizer=${SANITIZER} fuzz_seconds=${FUZZ_SECONDS} storage_mode=${STORAGE_MODE}"
+
+      - name: Build fuzzers (ClusterFuzzLite)
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        with:
+          language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          sanitizer: ${{ steps.config.outputs.sanitizer }}
+          storage-repo: ${{ steps.config.outputs.storage_mode == 'git' && format('https://x-access-token:{0}@{1}', secrets.FUZZ_STORAGE_TOKEN, steps.config.outputs.storage_repo_path) || '' }}
+          storage-repo-branch: ${{ steps.config.outputs.storage_repo_branch }}
+
+      - name: Run fuzzers (ClusterFuzzLite batch mode)
+        id: run
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: ${{ steps.config.outputs.fuzz_seconds }}
+          mode: 'batch'
+          sanitizer: ${{ steps.config.outputs.sanitizer }}
+          storage-repo: ${{ steps.config.outputs.storage_mode == 'git' && format('https://x-access-token:{0}@{1}', secrets.FUZZ_STORAGE_TOKEN, steps.config.outputs.storage_repo_path) || '' }}
+          storage-repo-branch: ${{ steps.config.outputs.storage_repo_branch }}
+
+      - name: Upload crash artifacts from ClusterFuzzLite out/artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-nightly-crashes-${{ steps.config.outputs.sanitizer }}-${{ github.run_id }}
+          path: out/artifacts
+          retention-days: 14
+          if-no-files-found: ignore

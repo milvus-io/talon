@@ -488,6 +488,41 @@ impl SmallObjectStore {
             .await
     }
 
+    #[cfg(feature = "fuzzing")]
+    pub fn fuzz_bind_lru(&self, index: &Arc<crate::BlockIndex>, track_clock: bool) -> Arc<Lru> {
+        let mut units = Vec::new();
+        let blocks = if track_clock { self.len() } else { 0 };
+        self.restore_policy_units(index, &mut units, track_clock);
+        let lru = Arc::new(Lru::from_recovered(
+            index.clone(),
+            units,
+            blocks,
+            track_clock,
+        ));
+        self.bind_policy(lru.clone());
+        lru
+    }
+
+    #[cfg(feature = "fuzzing")]
+    pub async fn fuzz_seal_for_shutdown(self: &Arc<Self>) -> io::Result<()> {
+        self.seal_for_shutdown(None).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    pub async fn fuzz_get_range(
+        &self,
+        id: &(impl SmallStoreKey + ?Sized),
+        offset: u64,
+        len: u64,
+    ) -> io::Result<Option<BlockHandle>> {
+        self.get_range(id, offset, len).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    pub fn fuzz_len(&self) -> usize {
+        self.len()
+    }
+
     pub fn stats(&self) -> io::Result<SmallStoreStats> {
         let mut total = SmallStoreStats::default();
         for stream in self.streams() {

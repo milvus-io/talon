@@ -205,7 +205,7 @@ impl PagedMutation {
         self.index.try_claim_catalog_ownership(candidate)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn last_access(&self, page: u32) -> Option<u64> {
         self.index
             .with_pages(&self.id, false, |_, rows| rows.get(page)?.age())?

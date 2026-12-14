@@ -52,6 +52,12 @@ pub use write_back::write_cache::{FlushItem, WriteCache};
 #[cfg(feature = "fuzzing")]
 pub use fs::page_access_shard::fuzz_page_access_shard;
 #[cfg(feature = "fuzzing")]
+pub use meta::packed::catalog::{FuzzPackedCatalog, FuzzPackedLocation};
+#[cfg(feature = "fuzzing")]
+pub use meta::packed::key_codec::{fuzz_packed_key_decode_raw, fuzz_packed_key_roundtrip};
+#[cfg(feature = "fuzzing")]
 pub use store::catalog::{
     fuzz_catalog_record, fuzz_catalog_recovery, fuzz_catalog_snapshot_record,
 };
+#[cfg(feature = "fuzzing")]
+pub use store::paged_store::lifecycle::{FuzzCheckpointOutcome, FuzzPagedEnv};

@@ -10,6 +10,7 @@ description = "Pure-Rust fuzz target entrypoints and stable corpus replay harnes
 [workspace]
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
@@ -26,7 +27,8 @@ talon-journal = { path = "../../crates/talon-journal", features = ["fuzzing"] }
 talon-transport = { path = "../../crates/talon-transport" }
 talon-uring = { path = "../../crates/talon-uring" }
 talon-worker = { path = "../../crates/talon-worker", default-features = false, features = ["fuzzing"] }
-tokio = { version = "1", features = ["rt", "macros"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 url = "2.5.9"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
