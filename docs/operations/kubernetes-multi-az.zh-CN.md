@@ -19,6 +19,9 @@ sidecar，或直接使用 SDK。Coordinator 之间共享 Kubernetes 或 etcd
 亲和性默认为关闭，按读端显式配置、Coordinator 设置的顺序解析。关闭时使用全局
 placement。开启后仅使用本 AZ 成员，zone 未知或缺少本地成员时，READ 和 LOAD 均失败关闭。
 
+自动推断要求 Pod IP 不会跨 AZ 复用。使用托管 Kubernetes 时，请核实 Pod IP 是否来自
+按 AZ 隔离的子网或节点 CIDR 池。若 CNI 允许跨 AZ 复用，请为读端显式设置 `TALON_ZONE`。
+
 LOAD/BatchLoad 使用本 AZ primary，不会改派到远端 owner。本地 AZ 故障时，严格模式会返回错误，其他 AZ 存活不代表请求可以成功。
 同 AZ 的其他候选是否被尝试仍由客户端的候选数量及错误分类决定；多部署 Worker
 不等于每个块都有多副本。缓存通过各 AZ 独立回源预热，没有跨 AZ 自动复制保证。
@@ -94,6 +97,8 @@ API dry-run 前应先创建 namespace 和必要的 CRD；Secret/PV 是否可用�
 `coordinator.etcd.existingSecret`，格式见
 [etcd Secret 示例](../../deploy/kubernetes/etcd-secret.example.yaml)。两种后端均为
 Coordinator 授予集群范围的 `get/list/watch pods,nodes`，为 Worker 授予 `get nodes`。
+已有 `multiAz.enabled=true` 的部署升级时，会新增 Coordinator 对 `nodes` 和 `pods`
+的集群级只读 RBAC。升级后的 schema 7 Coordinator 会向读端发布 `zone_affinity=true`。
 
 默认优先均衡分布，副本数可少于 AZ 数量；`multiAz.zones` 可限制新 Pod 的落点。
 启用 `multiAz.strictSpread=true` 时需要 Kubernetes 1.30+，详见

@@ -9,6 +9,7 @@ use tokio::sync::OnceCell;
 pub struct ZonePolicy {
     zone: Option<String>,
     affinity: Option<bool>,
+    explicit: bool,
     node_zone: Option<Arc<OnceCell<Option<String>>>>,
 }
 
@@ -19,11 +20,12 @@ pub(crate) struct EffectiveZone {
 }
 
 impl ZonePolicy {
-    /// Set explicit API options. An omitted zone can be supplied by discovery.
+    /// Set explicit API options and skip automatic zone discovery.
     pub fn explicit(zone: Option<String>, affinity: bool) -> Self {
         Self {
             zone,
             affinity: Some(affinity),
+            explicit: true,
             node_zone: None,
         }
     }
@@ -53,6 +55,7 @@ impl ZonePolicy {
         Ok(Self {
             zone,
             affinity,
+            explicit: false,
             node_zone,
         })
     }
@@ -71,7 +74,7 @@ impl ZonePolicy {
         let zone = self
             .zone
             .as_ref()
-            .or(view.client_zone.as_ref())
+            .or_else(|| view.client_zone.as_ref().filter(|_| !self.explicit))
             .or_else(|| self.node_zone.as_ref()?.get()?.as_ref())
             .filter(|zone| !zone.trim().is_empty())
             .cloned();
@@ -142,10 +145,14 @@ mod tests {
         let resolved = overrides.resolve_with(&view, skip_lookup).await;
         assert_eq!(resolved.zone.as_deref(), Some("explicit"));
         assert!(!resolved.affinity);
-        let resolved = ZonePolicy::explicit(None, false)
+        let resolved = ZonePolicy::explicit(None, true)
             .resolve_with(&view, skip_lookup)
             .await;
-        assert_eq!(resolved.zone.as_deref(), Some("coordinator"));
-        assert!(!resolved.affinity);
+        assert_eq!(resolved.zone, None);
+        assert!(resolved.affinity);
+        assert_eq!(
+            ZonePolicy::default().resolve_cached(&view).zone.as_deref(),
+            Some("coordinator")
+        );
     }
 }

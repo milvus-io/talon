@@ -53,6 +53,7 @@ public record ZoneOptions(String zone, boolean affinity) {
     static final class Policy {
         private final String zone;
         private final Boolean affinity;
+        private boolean explicit;
         private Supplier<String> discover;
         private String nodeZone;
 
@@ -66,7 +67,9 @@ public record ZoneOptions(String zone, boolean affinity) {
         }
 
         static Policy explicit(ZoneOptions options) {
-            return new Policy(options.zone(), options.affinity(), null);
+            Policy policy = new Policy(options.zone(), options.affinity(), null);
+            policy.explicit = true;
+            return policy;
         }
 
         static Policy fromEnvironment(Function<String, String> get) {
@@ -84,7 +87,7 @@ public record ZoneOptions(String zone, boolean affinity) {
 
         // Only the client's discovery thread calls this method.
         ZoneOptions resolve(Messages.Discovery view) {
-            String resolved = zone == null ? view.clientZone() : zone;
+            String resolved = zone == null && !explicit ? view.clientZone() : zone;
             if (resolved == null) {
                 if (discover != null) {
                     nodeZone = discover.get();
