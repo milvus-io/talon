@@ -229,6 +229,14 @@ impl Lru {
         *total = total.saturating_sub(bytes);
     }
 
+    #[cfg(feature = "fuzzing")]
+    pub fn fuzz_with_index(index: Arc<crate::BlockIndex>, compact: bool) -> Self {
+        if compact {
+            index.enable_compact_policy(true);
+        }
+        Self::from_recovered(index, Vec::new(), 0, true)
+    }
+
     /// Create an empty tracker.
     pub fn new() -> Self {
         Self::with_tracking(true)

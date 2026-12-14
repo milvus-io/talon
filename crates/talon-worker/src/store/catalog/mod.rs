@@ -259,9 +259,20 @@ impl Catalog {
         self.journal.stop_checkpoints();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) async fn checkpoint(&self) -> anyhow::Result<()> {
         Ok(self.journal.checkpoint().await?)
+    }
+
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn page_checksum(&self, block: &BlockId, page: u32) -> Option<u64> {
+        let directory = self.live.directory.read().unwrap();
+        let checksum = directory
+            .store_geometry(StoreKind::Paged, block)?
+            .pages_with_checksums_after(page.checked_sub(1))
+            .find(|(p, _, _)| *p == page)
+            .and_then(|(_, _, checksum)| checksum);
+        checksum
     }
 
     pub(crate) async fn pages(&self, store: &str, block: &BlockId) -> anyhow::Result<Vec<u32>> {

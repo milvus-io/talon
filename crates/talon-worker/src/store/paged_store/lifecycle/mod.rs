@@ -24,7 +24,9 @@ mod mutation;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use checkpoint::{CheckpointInventory, PageSnapshot};
+#[cfg(test)]
+pub(crate) use checkpoint::PageSnapshot;
+pub(crate) use checkpoint::{CheckpointInventory, PreparedShardCheckpoint};
 pub(crate) use mutation::{GcCandidate, PagedMutation};
 
 // A slot can be reused between batches. Identify its incarnation without
@@ -312,5 +314,329 @@ impl PageLifecycle {
             work += examined.max(1);
         }
         (out, report)
+    }
+}
+
+/// Outcome of a single shard access checkpoint step for L2 model assertions.
+#[cfg(feature = "fuzzing")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FuzzCheckpointOutcome {
+    pub ran: bool,
+    pub full: bool,
+    pub blocks: usize,
+    pub touched_concurrently: bool,
+}
+
+/// Cohesive stateful harness wiring real `Catalog`, `PagedBlockStore`, `BlockIndex`,
+/// `PageLifecycle`, and `page_access_shard` for L2 model-based fuzzing.
+#[cfg(feature = "fuzzing")]
+pub struct FuzzPagedEnv {
+    paged_root: std::path::PathBuf,
+    page_size: u32,
+    _lock: Arc<crate::page_access_store::CacheRootLock>,
+    _service: Arc<talon_journal::JournalService>,
+    catalog: Arc<crate::store::catalog::Catalog>,
+    paged: Arc<crate::PagedBlockStore>,
+    index: Arc<crate::BlockIndex>,
+    lifecycle: Arc<PageLifecycle>,
+}
+
+#[cfg(feature = "fuzzing")]
+impl FuzzPagedEnv {
+    pub fn open(root: &std::path::Path, page_size: u32, now: u64) -> anyhow::Result<(Self, usize)> {
+        std::fs::create_dir_all(root)?;
+        let lock = Arc::new(crate::page_access_store::CacheRootLock::acquire(root)?);
+        let service = crate::store::catalog::service(lock.clone())?;
+        let catalog = crate::store::catalog::Catalog::open_deferred(
+            &service,
+            root,
+            crate::store::catalog::transaction_budget(),
+            None,
+        )?;
+        let paged_root = root.join("paged");
+        let path = catalog.store_path(&paged_root)?;
+        if !catalog.registered(&path, page_size)? {
+            catalog.register(&path, page_size)?;
+        }
+        std::fs::create_dir_all(&paged_root)?;
+        let paged = Arc::new(
+            crate::PagedBlockStore::open(&paged_root, page_size)?
+                .with_catalog(catalog.clone(), path)
+                .with_root_lock(lock.clone()),
+        );
+        let (index, recovered_pages) = catalog.startup_index(page_size)?;
+        let lifecycle = Arc::new(PageLifecycle::with_index(index.clone(), true));
+
+        let mut restored_known = 0usize;
+        for (shard, blocks) in recovered_pages.iter().enumerate() {
+            let dir = paged_root.join(format!("{shard:02x}"));
+            let recovered_shard = crate::fs::page_access_shard::load(&dir, shard, page_size, now);
+            if let Some(recovered) = &recovered_shard {
+                lifecycle
+                    .checkpoint_work()
+                    .set_checkpoint_journal(shard, recovered.journal);
+            }
+            if recovered_shard.is_some() || !blocks.is_empty() {
+                lifecycle.checkpoint_work().checkpoint_recovered(shard);
+            }
+            if let Some(recovered) = recovered_shard {
+                for (address, access) in recovered.records {
+                    let Address::Catalog(disk_id) = address else {
+                        continue;
+                    };
+                    let Some(block) = blocks.get(&disk_id) else {
+                        continue;
+                    };
+                    if !access.records.is_empty() {
+                        restored_known +=
+                            lifecycle.restore_catalog_ages(block.slot, &access.records) as usize;
+                    }
+                }
+            }
+        }
+        catalog.start_checkpoints();
+
+        Ok((
+            Self {
+                paged_root,
+                page_size,
+                _lock: lock,
+                _service: service,
+                catalog,
+                paged,
+                index,
+                lifecycle,
+            },
+            restored_known,
+        ))
+    }
+
+    pub async fn commit_page(
+        &self,
+        id: &BlockId,
+        page: PageIndex,
+        block_len: u64,
+        payload: talon_uring::Payload,
+        now: u64,
+    ) -> talon_core::Result<Option<u64>> {
+        let (_allocated, disk_id) = self
+            .paged
+            .commit_page_payload(id, page, block_len, payload)
+            .await?;
+        self.lifecycle
+            .block(id)
+            .register(page, Some(now), now, true);
+        Ok(disk_id.map(DiskId::raw))
+    }
+
+    pub async fn get_page_bytes(
+        &self,
+        id: &BlockId,
+        page: PageIndex,
+        len: u64,
+    ) -> talon_core::Result<bytes::Bytes> {
+        self.paged.get_page_bytes(id, page, len).await
+    }
+
+    pub fn presence(&self, id: &BlockId, start: PageIndex, end: PageIndex) -> crate::Presence {
+        self.index.presence(id, start, end)
+    }
+
+    pub fn disk_id(&self, id: &BlockId) -> Option<u64> {
+        self.catalog
+            .disk_id("paged", id)
+            .ok()
+            .flatten()
+            .map(DiskId::raw)
+    }
+
+    pub fn stored_page_checksum(&self, id: &BlockId, page: u32) -> Option<u64> {
+        self.catalog.page_checksum(id, page)
+    }
+
+    pub fn touch_page(&self, id: &BlockId, page: PageIndex, now: u64) -> bool {
+        let Some(guard) = self.lifecycle.block(id).acquire(page) else {
+            return false;
+        };
+        guard.record_access_and_release(Some(now));
+        true
+    }
+
+    pub fn page_age(&self, id: &BlockId, page: u32) -> Option<u64> {
+        self.lifecycle.block(id).last_access(page)
+    }
+
+    pub async fn evict_page(&self, id: &BlockId, page: PageIndex) -> talon_core::Result<()> {
+        self.paged.evict_page_async(id, page).await
+    }
+
+    pub async fn delete_block(&self, id: &BlockId) -> talon_core::Result<()> {
+        self.paged.delete_block_async(id).await
+    }
+
+    /// Run a TTI scan, optionally pinning `pin_target` to prove pinned pages cannot be claimed,
+    /// optionally aborting the first candidate to prove retry preservation, and evicting claimed
+    /// expired pages through the real catalog-backed store.
+    pub async fn evict_by_tti(
+        &self,
+        now: u64,
+        tti: u64,
+        max_deletes: usize,
+        pin_target: Option<(&BlockId, PageIndex)>,
+        abort_first: bool,
+    ) -> anyhow::Result<Vec<(BlockId, u32)>> {
+        let pinned_guard = pin_target.and_then(|(id, page)| self.lifecycle.block(id).acquire(page));
+        let mut cursor = ScanCursor::default();
+        let (candidates, _report) =
+            self.lifecycle
+                .scan(&mut cursor, 64, now, Some(tti), max_deletes);
+        let mut evicted = Vec::new();
+        let mut aborted_one = false;
+        for candidate in candidates {
+            let block_id = candidate.block.id.materialize();
+            if let Some((pin_id, pin_page)) = pin_target {
+                if pinned_guard.is_some() && &block_id == pin_id && candidate.page == pin_page {
+                    assert!(
+                        !candidate.block.claim(&candidate, now, Some(tti)),
+                        "pinned page must never be claimed for TTI eviction"
+                    );
+                    continue;
+                }
+            }
+            if !candidate.block.claim(&candidate, now, Some(tti)) {
+                continue;
+            }
+            if abort_first && !aborted_one {
+                candidate.block.abort(&candidate, 1);
+                aborted_one = true;
+                assert!(
+                    candidate.block.acquire(candidate.page).is_some(),
+                    "aborted TTI claim must restore page readability"
+                );
+                continue;
+            }
+            self.paged
+                .evict_page_async(&block_id, candidate.page)
+                .await?;
+            evicted.push((block_id, candidate.page.0));
+        }
+        drop(pinned_guard);
+        Ok(evicted)
+    }
+
+    pub async fn checkpoint_catalog(&self) -> anyhow::Result<()> {
+        self.catalog.checkpoint().await
+    }
+
+    /// Checkpoint a single shard's advisory page-access journal using the shared
+    /// production `prepare_shard_checkpoint` / `flush` / `finish_shard_checkpoint`
+    /// orchestration.
+    ///
+    /// When `commit_sample` is false, drops the prepared checkpoint before sync
+    /// to verify dirty retry preservation. When `concurrent_touch` is provided,
+    /// touches that page strictly between prepare and durable sync/commit to
+    /// verify dirty acknowledgment respects concurrent touches.
+    pub async fn checkpoint_access_shard(
+        &self,
+        shard: usize,
+        force_full: bool,
+        commit_sample: bool,
+        concurrent_touch: Option<(&BlockId, PageIndex, u64)>,
+    ) -> anyhow::Result<FuzzCheckpointOutcome> {
+        let shard = shard % SHARDS;
+        let _gate = self.lifecycle.checkpoint_gate(shard).lock_owned().await;
+        let mut inventory = None;
+        let Some(PreparedShardCheckpoint {
+            membership,
+            snapshots,
+            journal,
+            full,
+            bytes,
+        }) = self.lifecycle.prepare_shard_checkpoint(
+            &self.paged_root,
+            self.page_size,
+            shard,
+            1,
+            &mut inventory,
+            CheckpointLock::Wait,
+            crate::fs::page_access_shard::MAX_BYTES,
+            force_full,
+        )?
+        else {
+            return Ok(FuzzCheckpointOutcome::default());
+        };
+        if !commit_sample {
+            // Simulate I/O failure before sync: drop prepared snapshots without
+            // committing so dirty retry state stays armed for this shard.
+            drop(snapshots);
+            return Ok(FuzzCheckpointOutcome {
+                ran: false,
+                full,
+                blocks: 0,
+                touched_concurrently: false,
+            });
+        }
+        let touched_concurrently =
+            concurrent_touch.is_some_and(|(id, page, now)| self.touch_page(id, page, now));
+        let dir = self.paged_root.join(format!("{shard:02x}"));
+        let flushed =
+            crate::fs::page_access_shard::flush(&dir, self.page_size, journal, full, bytes, None)
+                .await;
+        let (blocks, _written) = self
+            .lifecycle
+            .finish_shard_checkpoint(shard, membership, snapshots, flushed)?;
+        Ok(FuzzCheckpointOutcome {
+            ran: true,
+            full,
+            blocks,
+            touched_concurrently,
+        })
+    }
+
+    pub fn corrupt_access_shard(&self, shard: usize, target_log: bool, truncate_to: usize) -> bool {
+        let shard = shard % SHARDS;
+        let dir = self.paged_root.join(format!("{shard:02x}"));
+        let name = if target_log {
+            crate::fs::page_access_shard::LOG_NAME
+        } else {
+            crate::fs::page_access_shard::FILE_NAME
+        };
+        let path = dir.join(name);
+        if let Ok(mut bytes) = std::fs::read(&path) {
+            let cut = truncate_to.min(bytes.len());
+            bytes.truncate(cut);
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0x5a;
+            }
+            return std::fs::write(&path, bytes).is_ok();
+        }
+        false
+    }
+
+    pub fn page_count(&self) -> u64 {
+        self.index.page_count()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.lifecycle.checkpoint_work().dirty_summary().0
+    }
+
+    pub fn shard_is_dirty(&self, shard: usize) -> bool {
+        self.lifecycle
+            .checkpoint_work()
+            .checkpoint_status(shard % SHARDS, CheckpointLock::Wait)
+            .map_or(true, |(_, dirty)| dirty)
+    }
+
+    pub fn block_shard(id: &BlockId) -> usize {
+        crate::fs::storage_address::disk_shard(id)
+    }
+
+    pub fn close(self) {
+        self.catalog.stop_checkpoints();
     }
 }

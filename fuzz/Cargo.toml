@@ -55,3 +55,24 @@ path = "fuzz_targets/backend_http_ktls.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "paged_store_lifecycle"
+path = "fuzz_targets/paged_store_lifecycle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "small_store_stateful"
+path = "fuzz_targets/small_store_stateful.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_access_meta_packed"
+path = "fuzz_targets/index_access_meta_packed.rs"
+test = false
+doc = false
+bench = false

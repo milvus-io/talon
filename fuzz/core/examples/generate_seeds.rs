@@ -1,4 +1,4 @@
-//! Deterministic generator for curated L1 fuzz seed corpora.
+//! Deterministic generator for curated L1 and L2 fuzz seed corpora.
 //!
 //! Run with:
 //! `cargo run --manifest-path fuzz/core/Cargo.toml --example generate_seeds`
@@ -63,6 +63,9 @@ fn main() {
     gen_worker_catalog_seeds(fuzz_root);
     gen_gateway_seeds(fuzz_root);
     gen_backend_http_ktls_seeds(fuzz_root);
+    gen_paged_store_lifecycle_seeds(fuzz_root);
+    gen_small_store_stateful_seeds(fuzz_root);
+    gen_index_access_meta_packed_seeds(fuzz_root);
 
     println!(
         "Generated curated seed corpora under {}",
@@ -593,5 +596,613 @@ fn gen_backend_http_ktls_seeds(root: &Path) {
         target,
         "07_content_range_edge_cases.txt",
         b"bytes 0-99/*",
+    );
+}
+
+fn push_enum_tag(out: &mut Vec<u8>, index: u64, count: u64) {
+    // Exact inverse of derive_arbitrary's `(u64::from(u32::arbitrary(u)?) * count) >> 32`.
+    let raw = (index << 32).div_ceil(count) as u32;
+    assert_eq!((u64::from(raw) * count) >> 32, index);
+    out.extend_from_slice(&raw.to_le_bytes());
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(u8::from(v));
+}
+
+fn push_opt_u8(out: &mut Vec<u8>, v: Option<u8>) {
+    match v {
+        None => out.push(0),
+        Some(x) => {
+            out.push(1);
+            out.push(x);
+        }
+    }
+}
+
+fn write_regression(root: &Path, target: &str, name: &str, bytes: &[u8]) {
+    let dir = root.join("regressions").join(target);
+    fs::create_dir_all(&dir).expect("create target regressions dir");
+    fs::write(dir.join(name), bytes).expect("write regression file");
+}
+
+// --- Deliberate arbitrary encoders for L2 paged_store_lifecycle (9 variants) ---
+const PAGED_VARIANTS: u64 = 9;
+fn paged_put(out: &mut Vec<u8>, block: u8, page: u8, seed: u8, cksum: bool, adv: u16) {
+    push_enum_tag(out, 0, PAGED_VARIANTS);
+    out.extend_from_slice(&[block, page, seed, u8::from(cksum)]);
+    push_u16(out, adv);
+}
+fn paged_read(out: &mut Vec<u8>, block: u8, page: u8, touch: bool, adv: u16) {
+    push_enum_tag(out, 1, PAGED_VARIANTS);
+    out.extend_from_slice(&[block, page, u8::from(touch)]);
+    push_u16(out, adv);
+}
+#[allow(clippy::too_many_arguments)]
+fn paged_evict_tti(
+    out: &mut Vec<u8>,
+    adv: u16,
+    tti: u16,
+    max_del: u8,
+    pin_blk: u8,
+    pin_pg: u8,
+    pin_en: bool,
+    abort_first: bool,
+) {
+    push_enum_tag(out, 2, PAGED_VARIANTS);
+    push_u16(out, adv);
+    push_u16(out, tti);
+    out.extend_from_slice(&[
+        max_del,
+        pin_blk,
+        pin_pg,
+        u8::from(pin_en),
+        u8::from(abort_first),
+    ]);
+}
+fn paged_del_page(out: &mut Vec<u8>, block: u8, page: u8) {
+    push_enum_tag(out, 3, PAGED_VARIANTS);
+    out.extend_from_slice(&[block, page]);
+}
+fn paged_del_block(out: &mut Vec<u8>, block: u8) {
+    push_enum_tag(out, 4, PAGED_VARIANTS);
+    out.push(block);
+}
+fn paged_ckpt_catalog(out: &mut Vec<u8>) {
+    push_enum_tag(out, 5, PAGED_VARIANTS);
+}
+fn paged_ckpt_access(
+    out: &mut Vec<u8>,
+    block: u8,
+    force_full: bool,
+    commit: bool,
+    touch_during_sync: bool,
+) {
+    push_enum_tag(out, 6, PAGED_VARIANTS);
+    out.extend_from_slice(&[
+        block,
+        u8::from(force_full),
+        u8::from(commit),
+        u8::from(touch_during_sync),
+    ]);
+}
+fn paged_corrupt(out: &mut Vec<u8>, block: u8, target_log: bool, truncate_to: u16) {
+    push_enum_tag(out, 7, PAGED_VARIANTS);
+    out.extend_from_slice(&[block, u8::from(target_log)]);
+    push_u16(out, truncate_to);
+}
+fn paged_restart(out: &mut Vec<u8>, consecutive: bool, adv: u16) {
+    push_enum_tag(out, 8, PAGED_VARIANTS);
+    out.push(u8::from(consecutive));
+    push_u16(out, adv);
+}
+
+fn gen_paged_store_lifecycle_seeds(root: &Path) {
+    let target = "paged_store_lifecycle";
+
+    // Seed 1: Committed checkpoint + unsynced later touch + another dirty shard + 2 consecutive restarts.
+    let mut s1 = vec![0]; // 16-byte pages
+    paged_put(&mut s1, 0, 0, 11, true, 10);
+    paged_put(&mut s1, 0, 1, 12, false, 15);
+    paged_put(&mut s1, 1, 0, 21, true, 20); // distinct shard left dirty (unsynced)
+    paged_ckpt_access(&mut s1, 0, true, true, false); // commit shard of block 0
+    paged_read(&mut s1, 0, 0, true, 50); // unsynced later touch on block 0
+    paged_ckpt_catalog(&mut s1);
+    paged_restart(&mut s1, true, 25); // TWO consecutive restarts!
+    paged_read(&mut s1, 0, 0, true, 10);
+    paged_read(&mut s1, 1, 0, false, 5);
+    write_seed(root, target, "01_put_read_checkpoint_restart_16b.bin", &s1);
+
+    // Seed 2: Checksummed puts, read-guard pinning, claim abort retry, and TTI eviction (64B pages).
+    let mut s2 = vec![1]; // 64-byte pages
+    paged_put(&mut s2, 0, 0, 1, true, 5);
+    paged_put(&mut s2, 0, 1, 2, true, 5);
+    paged_put(&mut s2, 2, 0, 3, true, 5);
+    paged_read(&mut s2, 0, 0, true, 10);
+    paged_evict_tti(&mut s2, 500, 100, 4, 0, 0, true, true);
+    paged_evict_tti(&mut s2, 500, 100, 4, 0, 0, false, false);
+    paged_restart(&mut s2, false, 20);
+    write_seed(
+        root,
+        target,
+        "02_checksummed_puts_and_tti_evict_64b.bin",
+        &s2,
+    );
+
+    // Seed 3: Uncommitted checkpoint retry preservation, concurrent touch during sync,
+    // and modeled shard corruption + restart recovery (256B pages).
+    let mut s3 = vec![2]; // 256-byte pages
+    paged_put(&mut s3, 0, 0, 31, true, 10);
+    paged_put(&mut s3, 3, 0, 32, true, 10);
+    paged_ckpt_access(&mut s3, 0, false, false, false); // drop before sync -> stays dirty
+    paged_ckpt_access(&mut s3, 0, true, true, true); // commit with concurrent touch -> stays dirty
+    paged_ckpt_access(&mut s3, 3, true, true, false); // clean commit shard 3
+    paged_corrupt(&mut s3, 3, false, 8); // corrupt shard 3 snapshot on disk
+    paged_restart(&mut s3, false, 30); // shard 0 preserves synced age; shard 3 allows advisory loss
+    paged_ckpt_access(&mut s3, 3, true, true, false); // full rebuild repairs shard 3
+    paged_restart(&mut s3, false, 15);
+    write_seed(
+        root,
+        target,
+        "03_access_shard_retry_and_corrupt_256b.bin",
+        &s3,
+    );
+
+    // Seed 4: 4 KiB pages, multi-shard checkpoint + delta + consecutive restarts.
+    let mut s4 = vec![3]; // 4096-byte pages
+    paged_put(&mut s4, 0, 0, 41, true, 10);
+    paged_put(&mut s4, 1, 0, 42, false, 10);
+    paged_ckpt_access(&mut s4, 0, true, true, false);
+    paged_read(&mut s4, 0, 0, true, 40);
+    let offset_before_delta = s4.len();
+    paged_ckpt_access(&mut s4, 0, false, true, false); // delta append
+    let offset_before_restart = s4.len();
+    paged_restart(&mut s4, true, 20);
+    write_seed(root, target, "04_consecutive_restarts_4k_pages.bin", &s4);
+
+    // Regression 1: torn delta log prefix before restart (`CorruptAccessShard(0, true, 21)` at offset 46).
+    let mut reg_torn_prefix = s4[..offset_before_restart].to_vec();
+    paged_corrupt(&mut reg_torn_prefix, 0, true, 21);
+    reg_torn_prefix.extend_from_slice(&s4[offset_before_restart..]);
+    write_regression(
+        root,
+        target,
+        "torn_delta_prefix_recovery.bin",
+        &reg_torn_prefix,
+    );
+
+    // Regression 2: log corruption before delta checkpoint (`CorruptAccessShard(0, true, 0)` at offset 38).
+    let mut reg_corrupt_before_delta = s4[..offset_before_delta].to_vec();
+    paged_corrupt(&mut reg_corrupt_before_delta, 0, true, 0);
+    reg_corrupt_before_delta.extend_from_slice(&s4[offset_before_delta..]);
+    write_regression(
+        root,
+        target,
+        "corrupt_log_before_delta_checkpoint.bin",
+        &reg_corrupt_before_delta,
+    );
+
+    // Seed 5: DeletePage, DeleteBlock, repopulate with new DiskId, checkpoint & restart.
+    let mut s5 = vec![1]; // 64-byte pages
+    paged_put(&mut s5, 2, 0, 51, true, 10);
+    paged_put(&mut s5, 2, 1, 52, true, 10);
+    paged_ckpt_access(&mut s5, 2, true, true, false);
+    paged_del_page(&mut s5, 2, 0);
+    paged_ckpt_access(&mut s5, 2, false, true, false);
+    paged_del_block(&mut s5, 2);
+    paged_put(&mut s5, 2, 0, 99, true, 50);
+    paged_ckpt_access(&mut s5, 2, true, true, false);
+    paged_restart(&mut s5, false, 10);
+    write_seed(root, target, "05_delete_block_and_repopulate.bin", &s5);
+}
+
+// --- Deliberate arbitrary encoders for L2 small_store_stateful (8 variants) ---
+const SMALL_VARIANTS: u64 = 8;
+fn small_put(out: &mut Vec<u8>, key: u8, len: u16, seed: u8) {
+    push_enum_tag(out, 0, SMALL_VARIANTS);
+    out.push(key);
+    push_u16(out, len);
+    out.push(seed);
+}
+fn small_read(out: &mut Vec<u8>, key: u8, start: u16, len: u16) {
+    push_enum_tag(out, 1, SMALL_VARIANTS);
+    out.push(key);
+    push_u16(out, start);
+    push_u16(out, len);
+}
+fn small_del(out: &mut Vec<u8>, key: u8) {
+    push_enum_tag(out, 2, SMALL_VARIANTS);
+    out.push(key);
+}
+fn small_del_readmit(out: &mut Vec<u8>, key: u8, len: u16, seed: u8) {
+    push_enum_tag(out, 3, SMALL_VARIANTS);
+    out.push(key);
+    push_u16(out, len);
+    out.push(seed);
+}
+fn small_pin(out: &mut Vec<u8>, key: u8, pin: bool) {
+    push_enum_tag(out, 4, SMALL_VARIANTS);
+    out.extend_from_slice(&[key, u8::from(pin)]);
+}
+fn small_evict(out: &mut Vec<u8>, budget_kb: u8) {
+    push_enum_tag(out, 5, SMALL_VARIANTS);
+    out.push(budget_kb);
+}
+fn small_maintain(out: &mut Vec<u8>, checkpoint: bool) {
+    push_enum_tag(out, 6, SMALL_VARIANTS);
+    out.push(u8::from(checkpoint));
+}
+fn small_restart(out: &mut Vec<u8>, clean: bool) {
+    push_enum_tag(out, 7, SMALL_VARIANTS);
+    out.push(u8::from(clean));
+}
+
+fn gen_small_store_stateful_seeds(root: &Path) {
+    let target = "small_store_stateful";
+
+    // Seed 1: Put (Whole + ExactRange), conflict check, range read, maintain, clean restart.
+    let mut s1 = vec![0]; // track_clock = false
+    small_put(&mut s1, 0, 4096, 1);
+    small_put(&mut s1, 0, 4096, 2); // conflicting immutable overwrite -> must be rejected
+    small_put(&mut s1, 6, 512, 3); // ExactRange
+    small_read(&mut s1, 0, 128, 512);
+    small_read(&mut s1, 6, 64, 128);
+    small_maintain(&mut s1, true);
+    small_restart(&mut s1, true);
+    small_read(&mut s1, 0, 0, 256);
+    write_seed(root, target, "01_put_read_range_audit_compact.bin", &s1);
+
+    // Seed 2: Clock-tracked pins, eviction budget, maintain, clean restart.
+    let mut s2 = vec![1]; // track_clock = true
+    for k in 0u8..6 {
+        small_put(&mut s2, k, 5000, k + 10);
+    }
+    small_pin(&mut s2, 0, true);
+    small_evict(&mut s2, 8);
+    small_pin(&mut s2, 0, false);
+    small_maintain(&mut s2, true);
+    small_restart(&mut s2, true);
+    write_seed(root, target, "02_clock_tracked_evict_and_restart.bin", &s2);
+
+    // Seed 3: Guaranteed segment rollover (> 77,824 bytes written across 16 x 6,000B = 96,000B)
+    // via Whole puts + DeleteAndReadmit, followed by maintain + clean restart!
+    let mut s3 = vec![0]; // track_clock = false
+    for k in 0u8..6 {
+        small_put(&mut s3, k, 6000, k + 1);
+    }
+    for round in 0u8..2 {
+        for k in 0u8..5 {
+            small_del_readmit(&mut s3, k, 6000, 30 + round * 10 + k);
+        }
+    }
+    small_maintain(&mut s3, true);
+    small_restart(&mut s3, true);
+    small_read(&mut s3, 0, 512, 1024);
+    small_read(&mut s3, 5, 1024, 2048);
+    write_seed(root, target, "03_delete_readmit_and_rollover.bin", &s3);
+
+    // Seed 4: Unsealed crash reopen + clean reopen + clock tracking.
+    let mut s4 = vec![1]; // track_clock = true
+    small_put(&mut s4, 0, 4096, 11);
+    small_put(&mut s4, 1, 4096, 12);
+    small_maintain(&mut s4, true); // durable
+    small_put(&mut s4, 2, 4096, 13); // unsealed
+    small_put(&mut s4, 7, 512, 14); // unsealed ExactRange
+    small_restart(&mut s4, false); // crash reopen
+    small_del(&mut s4, 0);
+    small_put(&mut s4, 3, 2048, 15);
+    small_restart(&mut s4, true); // clean reopen
+    write_seed(root, target, "04_unsealed_crash_and_clean_reopen.bin", &s4);
+
+    // Seed 5: Pin budget, ExactRange + Whole mix, maintain without checkpoint, and restart.
+    let mut s5 = vec![0];
+    small_put(&mut s5, 0, 3072, 21);
+    small_put(&mut s5, 1, 3072, 22);
+    small_put(&mut s5, 6, 512, 23);
+    small_put(&mut s5, 8, 512, 24);
+    small_pin(&mut s5, 6, true);
+    small_evict(&mut s5, 2);
+    small_maintain(&mut s5, false);
+    small_pin(&mut s5, 6, false);
+    small_restart(&mut s5, true);
+    write_seed(root, target, "05_pin_budget_and_maintain.bin", &s5);
+}
+
+// --- Deliberate arbitrary encoders for L2 index_access_meta_packed ---
+const INDEX_VARIANTS: u64 = 10;
+fn idx_commit_whole(out: &mut Vec<u8>, key: u8, ver: u8, len_kb: u8, alloc_kb: u8) {
+    push_enum_tag(out, 0, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver, len_kb, alloc_kb]);
+}
+fn idx_init_paged(out: &mut Vec<u8>, key: u8, ver: u8, page_size_idx: u8) {
+    push_enum_tag(out, 1, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver, page_size_idx]);
+}
+fn idx_mark_page(out: &mut Vec<u8>, key: u8, ver: u8, page: u8, alloc_kb: u8) {
+    push_enum_tag(out, 2, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver, page, alloc_kb]);
+}
+fn idx_clear_page(out: &mut Vec<u8>, key: u8, ver: u8, page: u8) {
+    push_enum_tag(out, 3, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver, page]);
+}
+fn idx_remove_block(out: &mut Vec<u8>, key: u8, ver: u8) {
+    push_enum_tag(out, 4, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver]);
+}
+fn idx_presence(out: &mut Vec<u8>, key: u8, ver: u8, start: u8, end: u8) {
+    push_enum_tag(out, 5, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver, start, end]);
+}
+fn idx_pin(out: &mut Vec<u8>, key: u8, ver: u8, page_opt: Option<u8>, pin: bool) {
+    push_enum_tag(out, 7, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, ver]);
+    push_opt_u8(out, page_opt);
+    push_bool(out, pin);
+}
+fn idx_evict_to_fit(out: &mut Vec<u8>, cap_kb: u8) {
+    push_enum_tag(out, 8, INDEX_VARIANTS);
+    out.push(cap_kb);
+}
+fn idx_evict_superseded(out: &mut Vec<u8>, key: u8, keep_ver: u8) {
+    push_enum_tag(out, 9, INDEX_VARIANTS);
+    out.extend_from_slice(&[key, keep_ver]);
+}
+
+const PACKED_VARIANTS: u64 = 9;
+fn packed_insert(
+    out: &mut Vec<u8>,
+    key: u8,
+    len_sel: u8,
+    legacy_cksum: bool,
+    use_stage: bool,
+    wide_jump: bool,
+) {
+    push_enum_tag(out, 0, PACKED_VARIANTS);
+    out.extend_from_slice(&[
+        key,
+        len_sel,
+        u8::from(legacy_cksum),
+        u8::from(use_stage),
+        u8::from(wide_jump),
+    ]);
+}
+fn packed_lookup(out: &mut Vec<u8>, key: u8) {
+    push_enum_tag(out, 1, PACKED_VARIANTS);
+    out.push(key);
+}
+fn packed_touch(out: &mut Vec<u8>, key: u8) {
+    push_enum_tag(out, 2, PACKED_VARIANTS);
+    out.push(key);
+}
+fn packed_remove(out: &mut Vec<u8>, key: u8) {
+    push_enum_tag(out, 3, PACKED_VARIANTS);
+    out.push(key);
+}
+fn packed_flush(out: &mut Vec<u8>, seg_idx: u8, invalid_mid: bool) {
+    push_enum_tag(out, 4, PACKED_VARIANTS);
+    out.extend_from_slice(&[seg_idx, u8::from(invalid_mid)]);
+}
+fn packed_seal(out: &mut Vec<u8>, seg_idx: u8) {
+    push_enum_tag(out, 5, PACKED_VARIANTS);
+    out.push(seg_idx);
+}
+fn packed_relocate(out: &mut Vec<u8>, seg_idx: u8) {
+    push_enum_tag(out, 6, PACKED_VARIANTS);
+    out.push(seg_idx);
+}
+fn packed_compact_evict(out: &mut Vec<u8>, budget_kb: u8, limit: u8) {
+    push_enum_tag(out, 7, PACKED_VARIANTS);
+    out.extend_from_slice(&[budget_kb, limit]);
+}
+fn packed_recover(out: &mut Vec<u8>) {
+    push_enum_tag(out, 8, PACKED_VARIANTS);
+}
+
+fn build_index_packed_input(
+    compact_lru: bool,
+    compact_packed: bool,
+    raw_key: &[u8],
+    idx_ops: &[u8],
+    packed_ops: &[u8],
+) -> Vec<u8> {
+    assert!(raw_key.len() <= 255);
+    let mut out = Vec::new();
+    out.push(u8::from(compact_lru));
+    out.push(u8::from(compact_packed));
+    out.push(raw_key.len() as u8);
+    out.extend_from_slice(raw_key);
+    // 4 KeyCodecSamples (each 17 bytes: 4 u8 + u64 + u32 + bool).
+    for i in 0u8..4 {
+        out.extend_from_slice(&[i, i, i, i]);
+        out.extend_from_slice(&(u64::from(i) * 4096).to_le_bytes());
+        out.extend_from_slice(&(4096u32 * u32::from(i + 1)).to_le_bytes());
+        out.push(i & 1);
+    }
+    // `index_access_meta_packed::fuzz` splits remaining bytes at `remaining.len() / 2`.
+    // Balance both halves to the exact same byte length using no-op CheckPresence (8B) and
+    // Lookup (5B) ops (gcd(8, 5) == 1 guarantees exact equality with zero stray trailing bytes).
+    let mut left = idx_ops.to_vec();
+    let mut right = packed_ops.to_vec();
+    while left.len() != right.len() {
+        if left.len() < right.len() {
+            idx_presence(&mut left, 0, 0, 0, 0);
+        } else {
+            packed_lookup(&mut right, 0);
+        }
+    }
+    out.extend_from_slice(&left);
+    out.extend_from_slice(&right);
+    out
+}
+
+fn gen_index_access_meta_packed_seeds(root: &Path) {
+    let target = "index_access_meta_packed";
+
+    // Seed 1: Legacy LRU + duplicate MarkPage replacement + packed relocate & recover.
+    let mut idx1 = Vec::new();
+    idx_init_paged(&mut idx1, 0, 0, 0);
+    idx_mark_page(&mut idx1, 0, 0, 0, 1);
+    idx_pin(&mut idx1, 0, 0, Some(0), true);
+    idx_mark_page(&mut idx1, 0, 0, 0, 4); // duplicate MarkPage replacement while pinned!
+    idx_presence(&mut idx1, 0, 0, 0, 1);
+    idx_pin(&mut idx1, 0, 0, Some(0), false);
+    idx_commit_whole(&mut idx1, 1, 0, 8, 8);
+    idx_evict_to_fit(&mut idx1, 4);
+
+    let mut pk1 = Vec::new();
+    packed_insert(&mut pk1, 0, 1, false, false, false);
+    packed_insert(&mut pk1, 1, 2, false, true, false);
+    packed_insert(&mut pk1, 8, 0, false, false, false); // ExactRange
+    packed_flush(&mut pk1, 0, true); // mid-record flush must be rejected
+    packed_flush(&mut pk1, 0, false);
+    packed_seal(&mut pk1, 0);
+    packed_remove(&mut pk1, 0);
+    packed_relocate(&mut pk1, 0);
+    packed_recover(&mut pk1);
+    write_seed(
+        root,
+        target,
+        "01_legacy_lru_and_packed_relocate.bin",
+        &build_index_packed_input(false, false, b"\x00bucket\x00key\x00v1", &idx1, &pk1),
+    );
+
+    // Seed 2: Compact LRU + duplicate MarkPage replacement + compact packed evict.
+    let mut idx2 = Vec::new();
+    idx_init_paged(&mut idx2, 0, 0, 1);
+    idx_mark_page(&mut idx2, 0, 0, 0, 2);
+    idx_pin(&mut idx2, 0, 0, Some(0), true);
+    idx_mark_page(&mut idx2, 0, 0, 0, 6); // duplicate MarkPage replacement in compact LRU!
+    idx_mark_page(&mut idx2, 0, 0, 1, 3);
+    idx_evict_to_fit(&mut idx2, 6); // pinned page 0 survives, unpinned page 1 evicted
+    idx_pin(&mut idx2, 0, 0, Some(0), false);
+    idx_clear_page(&mut idx2, 0, 0, 0);
+
+    let mut pk2 = Vec::new();
+    for k in 0u8..5 {
+        packed_insert(&mut pk2, k, 2, false, k % 2 == 0, false);
+    }
+    packed_touch(&mut pk2, 0);
+    packed_flush(&mut pk2, 0, false);
+    packed_compact_evict(&mut pk2, 4, 3);
+    packed_recover(&mut pk2);
+    write_seed(
+        root,
+        target,
+        "02_compact_lru_and_compact_packed.bin",
+        &build_index_packed_input(true, true, b"\x01\xff\x00\x00bad", &idx2, &pk2),
+    );
+
+    // Seed 3: WideRow promotion (len > 4 MiB + offset > 64 MiB), flush & recover.
+    let mut idx3 = Vec::new();
+    idx_commit_whole(&mut idx3, 0, 0, 4, 4);
+    idx_commit_whole(&mut idx3, 0, 1, 8, 8);
+    idx_evict_superseded(&mut idx3, 0, 1);
+    idx_remove_block(&mut idx3, 0, 1);
+
+    let mut pk3 = Vec::new();
+    packed_insert(&mut pk3, 0, 3, true, false, false); // len > 4 MiB -> WideRow
+    packed_insert(&mut pk3, 1, 1, true, true, true); // offset > 64 MiB -> WideRow
+    packed_flush(&mut pk3, 0, true);
+    packed_flush(&mut pk3, 0, false);
+    packed_insert(&mut pk3, 2, 0, true, false, false); // unflushed tail dropped on recover
+    packed_recover(&mut pk3);
+    write_seed(
+        root,
+        target,
+        "03_wide_row_flush_and_recover.bin",
+        &build_index_packed_input(false, true, b"raw-key-edge\x00\xff", &idx3, &pk3),
+    );
+
+    // Seed 4: Superseded versions with unrelated object, old versions, and pinned sibling!
+    let mut idx4 = Vec::new();
+    idx_commit_whole(&mut idx4, 1, 0, 4, 4); // unrelated object key=1 -> MUST stay
+    idx_commit_whole(&mut idx4, 0, 0, 4, 4); // superseded v0 whole -> MUST be evicted
+    idx_init_paged(&mut idx4, 0, 1, 0);
+    idx_mark_page(&mut idx4, 0, 1, 0, 2); // superseded v1 page 0 unpinned -> MUST be evicted
+    idx_mark_page(&mut idx4, 0, 1, 1, 2); // superseded v1 page 1 pinned -> MUST stay
+    idx_pin(&mut idx4, 0, 1, Some(1), true);
+    idx_commit_whole(&mut idx4, 0, 2, 8, 8); // kept v2 whole -> MUST stay
+    idx_evict_superseded(&mut idx4, 0, 2);
+    idx_pin(&mut idx4, 0, 1, Some(1), false);
+    idx_evict_superseded(&mut idx4, 0, 2); // now unpinned v1 page 1 MUST be evicted!
+
+    let mut pk4 = Vec::new();
+    packed_insert(&mut pk4, 0, 1, false, false, false);
+    packed_insert(&mut pk4, 9, 0, false, false, false);
+    packed_seal(&mut pk4, 0);
+    packed_relocate(&mut pk4, 0);
+    write_seed(
+        root,
+        target,
+        "04_superseded_versions_and_pins.bin",
+        &build_index_packed_input(true, false, b"\x00\x00\x00\x00", &idx4, &pk4),
+    );
+
+    // Seed 5: Key codec edge cases + compact LRU + compact packed evict/recover.
+    let mut idx5 = Vec::new();
+    idx_init_paged(&mut idx5, 2, 0, 0);
+    idx_mark_page(&mut idx5, 2, 0, 0, 4);
+    idx_mark_page(&mut idx5, 2, 0, 0, 8); // replacement
+    idx_mark_page(&mut idx5, 2, 0, 1, 4);
+    idx_commit_whole(&mut idx5, 2, 1, 4, 4);
+    idx_evict_superseded(&mut idx5, 2, 1);
+
+    let mut pk5 = Vec::new();
+    packed_insert(&mut pk5, 0, 0, false, true, false);
+    packed_insert(&mut pk5, 1, 3, false, false, true);
+    packed_flush(&mut pk5, 0, false);
+    packed_seal(&mut pk5, 0);
+    packed_compact_evict(&mut pk5, 2, 2);
+    packed_recover(&mut pk5);
+    write_seed(
+        root,
+        target,
+        "05_key_codec_edge_cases_and_evict.bin",
+        &build_index_packed_input(
+            true,
+            true,
+            b"\x04escaped\x00path\x000123456789abcdef",
+            &idx5,
+            &pk5,
+        ),
+    );
+
+    // Committed regressions for Findings 4 and 6:
+    // 1. Exact Finding 4 counterexample: InitPaged(0,0,0), MarkPage(0,0,0,1), MarkPage(0,0,0,2)
+    //    in both legacy and compact LRU modes.
+    let mut reg_dup = Vec::new();
+    idx_init_paged(&mut reg_dup, 0, 0, 0);
+    idx_mark_page(&mut reg_dup, 0, 0, 0, 1);
+    idx_mark_page(&mut reg_dup, 0, 0, 0, 2);
+    write_regression(
+        root,
+        target,
+        "mark_page_replacement_legacy.bin",
+        &build_index_packed_input(false, false, b"", &reg_dup, &[]),
+    );
+    write_regression(
+        root,
+        target,
+        "mark_page_replacement_compact.bin",
+        &build_index_packed_input(true, false, b"", &reg_dup, &[]),
+    );
+
+    // 2. Exact Finding 6 regression: unrelated object + old versions + pinned sibling.
+    write_regression(
+        root,
+        target,
+        "superseded_victims_exact_set_legacy.bin",
+        &build_index_packed_input(false, false, b"", &idx4, &[]),
+    );
+    write_regression(
+        root,
+        target,
+        "superseded_victims_exact_set_compact.bin",
+        &build_index_packed_input(true, false, b"", &idx4, &[]),
     );
 }

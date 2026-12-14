@@ -1,4 +1,15 @@
 use super::*;
+use crate::fs::page_access_shard::{self, JournalState};
+use std::path::Path;
+
+/// Prepared shard access checkpoint ready for durable frame sync and commit.
+pub(crate) struct PreparedShardCheckpoint {
+    pub membership: u64,
+    pub snapshots: Vec<PageSnapshot>,
+    pub journal: JournalState,
+    pub full: bool,
+    pub bytes: Vec<u8>,
+}
 
 /// A round's inventory lets compaction find clean members. It only holds
 /// physical slots, which can be reused between inventory and sampling.
@@ -304,5 +315,141 @@ impl PageLifecycle {
         }
         *remaining_bytes = available;
         Ok(Some(sample))
+    }
+
+    /// Prepare one shard's advisory page-access checkpoint using the shared
+    /// production sampling and frame encoding sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_shard_checkpoint(
+        &self,
+        paged_root: &Path,
+        page_size: u32,
+        shard: usize,
+        remaining: usize,
+        inventory: &mut Option<CheckpointInventory>,
+        lock: CheckpointLock,
+        body_limit: usize,
+        force_full: bool,
+    ) -> anyhow::Result<Option<PreparedShardCheckpoint>> {
+        let (mut ceiling, mut membership, dirty) = self.checkpoint_start_with(shard, lock)?;
+        let (journal, removed) = self
+            .checkpoint_work()
+            .checkpoint_journal(shard, membership, lock)?;
+        if matches!(lock, CheckpointLock::Try) && !force_full && journal.compact() {
+            return Ok(None);
+        }
+        let full = force_full || (dirty && journal.compact());
+        if full && inventory.is_none() {
+            *inventory = Some(CheckpointInventory::gather(self, shard, remaining));
+        }
+        // Retire this shard's slots on its turn, including clean and delta ticks.
+        let slots = inventory
+            .as_mut()
+            .map(|inventory| inventory.take_shard(shard));
+        if !dirty && !force_full {
+            return Ok(None);
+        }
+        let slots = if full {
+            slots.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if full {
+            // The inventory can predate this gate by many ticks. Capture
+            // the shard cut after gathering it, under directory -> shard order.
+            (ceiling, membership, _) = self.checkpoint_start_with(shard, lock)?;
+        }
+        let mut snapshots = Vec::new();
+        let mut remaining_bytes = body_limit
+            .checked_sub(removed.len() * RECORD_HEADER)
+            .ok_or(CheckpointTooLarge)?;
+        let mut sample_slot = |slot| -> anyhow::Result<()> {
+            if let Some(snapshot) =
+                self.checkpoint_snapshot(shard, slot, full, membership, lock, &mut remaining_bytes)?
+            {
+                snapshots.push(snapshot);
+            }
+            Ok(())
+        };
+        for &slot in &slots {
+            sample_slot(slot as usize)?;
+        }
+        // New paged members publish existing dirty bits. A bit persists until
+        // a sample consumes it or removal records a tombstone. Any pre-cut
+        // member the inventory missed is therefore found by this same walk
+        // used for deltas. Inventory slots have already had their sample.
+        let mut cursor = 0;
+        while cursor < ceiling {
+            for slot in
+                self.checkpoint_work()
+                    .checkpoint_dirty_slots(shard, &mut cursor, ceiling, lock)?
+            {
+                if slots.binary_search(&(slot as u32)).is_err() {
+                    sample_slot(slot)?;
+                }
+            }
+        }
+        if full {
+            PageSnapshot::keep_latest(&mut snapshots);
+        }
+        let dir = paged_root.join(format!("{shard:02x}"));
+        if !dir.try_exists()? && snapshots.iter().all(|sample| !sample.resident) {
+            if matches!(lock, CheckpointLock::Wait) {
+                for sample in snapshots {
+                    sample.commit();
+                }
+                self.checkpoint_work()
+                    .checkpoint_finished(shard, membership);
+            }
+            return Ok(None);
+        }
+        let bytes = page_access_shard::prepare(
+            &dir,
+            page_size,
+            journal,
+            full,
+            removed
+                .into_iter()
+                .map(|address| (address, &[][..], true))
+                .chain(
+                    snapshots
+                        .iter()
+                        .filter(|sample| !full || sample.resident)
+                        .map(|sample| (sample.address, sample.records.as_slice(), sample.replace)),
+                ),
+        )?;
+        Ok(Some(PreparedShardCheckpoint {
+            membership,
+            snapshots,
+            journal,
+            full,
+            bytes,
+        }))
+    }
+
+    /// Finalize a prepared shard checkpoint strictly after durable frame sync.
+    pub(crate) fn finish_shard_checkpoint(
+        &self,
+        shard: usize,
+        membership: u64,
+        snapshots: Vec<PageSnapshot>,
+        flushed: anyhow::Result<(JournalState, usize)>,
+    ) -> anyhow::Result<(usize, usize)> {
+        let (journal, bytes) = match flushed {
+            Ok(published) => published,
+            Err(error) => {
+                self.checkpoint_work().require_checkpoint_rebuild(shard);
+                return Err(error);
+            }
+        };
+        let count = snapshots.iter().filter(|sample| sample.resident).count();
+        self.checkpoint_work()
+            .set_checkpoint_journal(shard, journal);
+        for sample in snapshots {
+            sample.commit();
+        }
+        self.checkpoint_work()
+            .checkpoint_finished(shard, membership);
+        Ok((count, bytes))
     }
 }
