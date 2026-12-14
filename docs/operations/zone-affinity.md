@@ -15,13 +15,16 @@ zone-local placement. See the [multi-AZ runbook](kubernetes-multi-az.zh-CN.md).
 Reader zone precedence is explicit zone, Coordinator hint, then optional
 legacy Node lookup. Explicit affinity overrides the Coordinator's setting and
 defaults to global placement if neither supplies a value. Rust and Java
-`ZoneOptions` replace environment settings and skip legacy lookup. An absent
-zone still allows the Coordinator hint.
+`ZoneOptions` replace environment settings and skip both automatic zone sources.
+With explicit affinity enabled, an absent zone leaves no Worker candidates.
 
 The Coordinator maps the TCP peer's Pod IP to its Node's zone using cluster-wide
 `get/list/watch` on Pods and Nodes. Use an explicit zone when SNAT, a terminating
 proxy or host networking obscures the Pod IP. Unavailable topology can leave
-the hint empty while affinity stays enabled.
+the hint empty while affinity stays enabled. Inference assumes Pod IPs are never
+reused across AZs. Verify that Pod IP allocation is AZ-scoped, for example with
+[same-AZ subnets on EKS Linux nodes using Amazon VPC CNI subnet discovery](https://docs.aws.amazon.com/eks/latest/userguide/cni-subnet-selection.html).
+Set `TALON_ZONE` explicitly on readers if your CNI allows cross-AZ Pod IP reuse.
 
 For optional legacy lookup, inject `spec.nodeName` as `TALON_NODE_NAME` and
 mount the reader's ServiceAccount token and CA. Grant `get nodes` via Helm

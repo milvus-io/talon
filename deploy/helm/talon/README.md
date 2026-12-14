@@ -77,6 +77,12 @@ Helm shares `image.tag` across Coordinator and Worker and defaults to schema-6
 Keep the Worker replica count fixed and set the partition to that count to
 hold existing Worker Pods on their current revision.
 
+When upgrading an existing `multiAz.enabled=true` deployment, the chart adds
+cluster-wide read-only Coordinator RBAC for Nodes and Pods. Schema-7
+Coordinators advertise `zone_affinity=true`. Set `multiAz.strictSpread=true`
+before upgrading to preserve the previous `DoNotSchedule` and `minDomains`
+constraints.
+
 ```sh
 worker_replicas=$(kubectl -n talon get statefulset talon-worker -o jsonpath='{.spec.replicas}')
 helm upgrade talon deploy/helm/talon -n talon -f values-production.yaml \

@@ -1347,7 +1347,8 @@ mod tests {
         let hits_b = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let worker_a = mock_worker(hits_a.clone()).await;
         let worker_b = mock_worker(hits_b.clone()).await;
-        let coordinator = mock_zoned_coordinator(worker_a, worker_b, None).await;
+        let (_policy, routing) = tokio::sync::watch::channel((true, Some("az-a".into())));
+        let coordinator = mock_zoned_coordinator(worker_a, worker_b, Some(routing)).await;
         for api in READ_APIS {
             for zone in [None, Some("az-c".into())] {
                 let reader = BlockReader::new(

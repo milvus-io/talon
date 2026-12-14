@@ -29,9 +29,12 @@ public final class ZoneAffinityTest {
             }
         }
         for (String zone : new String[] {null, "absent"}) {
-            try (Cluster cluster = new Cluster(2, null); TalonClient client = cluster.client(zone)) {
-                expectUnavailable(client);
-                if (cluster.localHits.get() + cluster.remoteHits.get() != 0) throw new AssertionError("unknown zone dialed");
+            try (Cluster cluster = new Cluster(2, null)) {
+                cluster.routing.set(new Routing(true, "a"));
+                try (TalonClient client = cluster.client(zone)) {
+                    expectUnavailable(client);
+                    if (cluster.localHits.get() + cluster.remoteHits.get() != 0) throw new AssertionError("unknown zone dialed");
+                }
             }
         }
         for (TalonException.Code code : TalonException.Code.values()) {
