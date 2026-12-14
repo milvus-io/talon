@@ -227,20 +227,26 @@ impl State {
                 let disk_id = resident.or(pending.sibling_address(kind, &intent)?);
                 if let Some(restored) = intent.disk_id {
                     anyhow::ensure!(
-                        (1..=lsn).contains(&restored.sequence())
-                            && disk_id.map_or(true, |id| id == restored),
+                        disk_id.map_or(true, |id| id == restored),
                         "inconsistent pending disk ID"
                     );
                 }
-                intent.disk_id = Some(match disk_id.or(intent.disk_id) {
-                    Some(id) => id,
+                let resolved = match disk_id.or(intent.disk_id) {
+                    Some(id) => {
+                        anyhow::ensure!(
+                            (1..=lsn).contains(&id.sequence()),
+                            "inconsistent pending disk ID"
+                        );
+                        id
+                    }
                     None => DiskId::new(
                         lsn,
                         intent
                             .shard
                             .ok_or_else(|| anyhow::anyhow!("missing block shard"))?,
                     )?,
-                });
+                };
+                intent.disk_id = Some(resolved);
                 pending.insert(lsn, kind, intent);
             }
             Record::Resolve { transaction } => self.finish(transaction, None)?,
@@ -577,5 +583,81 @@ impl Machine for State {
             return Err(invalid("catalog snapshot record count mismatch"));
         }
         Ok(())
+    }
+}
+
+/// Decode a single catalog WAL record (legacy JSON or binary) and verify binary round-trip.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_catalog_record(bytes: &[u8]) {
+    let was_legacy = codec::legacy(bytes);
+    let Ok(record) = State::decode(bytes) else {
+        return;
+    };
+    let encoded_len = State::encoded_len(&record).expect("decoded catalog record has encoded_len");
+    let encoded = State::encode(&record).expect("decoded catalog record re-encodes");
+    assert_eq!(encoded.len(), encoded_len);
+    if !was_legacy {
+        let _ = State::decode(&encoded).expect("re-encoded binary catalog record decodes cleanly");
+    } else {
+        // Legacy JSON serde accepts non-zero raw u64 values with zero sequence bits
+        // that binary DiskId::from_raw rejects; decoding must still never panic.
+        let _ = State::decode(&encoded);
+    }
+}
+
+/// Decode a single catalog snapshot frame (legacy JSON or binary).
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_catalog_snapshot_record(bytes: &[u8]) {
+    let _ = State::decode_snapshot(bytes);
+}
+
+/// Replay a sequence of snapshot and WAL frames through catalog recovery and snapshot round-trip.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_catalog_recovery(snapshot_frames: &[&[u8]], wal_frames: &[(u64, &[u8])]) {
+    let mut state = State::default();
+    let mut restored_ok = true;
+    for frame in snapshot_frames {
+        match State::decode_snapshot(frame) {
+            Ok(record) => {
+                if state.restore(record).is_err() {
+                    restored_ok = false;
+                    break;
+                }
+            }
+            Err(_) => {
+                restored_ok = false;
+                break;
+            }
+        }
+    }
+    if restored_ok && state.finish_snapshot_restore().is_err() {
+        restored_ok = false;
+    }
+    if !restored_ok {
+        return;
+    }
+    for &(lsn, frame) in wal_frames {
+        let Ok(record) = State::decode(frame) else {
+            break;
+        };
+        if state.apply(lsn, record).is_err() {
+            break;
+        }
+    }
+    if let Ok(snapshot) = state.snapshot() {
+        let mut replayed = State::default();
+        for frame in snapshot {
+            let Ok(bytes) = frame else {
+                return;
+            };
+            let decoded = State::decode_snapshot(&bytes)
+                .expect("catalog-generated binary snapshot frame must decode");
+            replayed
+                .restore(decoded)
+                .expect("catalog-generated binary snapshot frame must restore");
+        }
+        replayed
+            .finish_snapshot_restore()
+            .expect("catalog-generated binary snapshot must finish restore");
     }
 }

@@ -1,0 +1,6 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Object attr="a>b"><Key>plain/key.bin</Key></Object>
+  <Object><Key>escaped/&amp;&lt;&gt;&quot;&apos;&#65;&#x42;</Key></Object>
+  <Quiet>true</Quiet>
+</Delete>

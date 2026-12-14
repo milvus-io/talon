@@ -544,3 +544,48 @@ fn invalid(message: &str) -> io::Error {
 fn stopped() -> io::Error {
     io::Error::other("journal stream stopped; restart required")
 }
+
+/// A single decoded `(lsn, payload)` journal record returned by fuzzing helpers.
+#[cfg(feature = "fuzzing")]
+pub type FuzzRecord = (u64, Vec<u8>);
+
+/// Decode raw framed journal bytes in memory for fuzzing and corpus replay.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_decode_frames(bytes: Vec<u8>) -> io::Result<Vec<FuzzRecord>> {
+    frame::decode(bytes, |body| Ok(body.to_vec()))
+}
+
+/// Encode a single journal frame into `bytes` for fuzz round-trip checks and seed generation.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_encode_frame(bytes: &mut Vec<u8>, lsn: u64, body: &[u8]) -> io::Result<()> {
+    frame::encode_into(bytes, lsn, body)
+}
+
+/// Decode a `CURRENT` manifest and re-encode it to verify canonical layout round-trip.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_decode_current_roundtrip(bytes: &[u8]) -> io::Result<Bytes> {
+    let current = disk::Current::decode(bytes)?;
+    current.encode()
+}
+
+/// Replay framed journal bytes through the streaming framing and checksum pipeline in memory.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_replay_bytes(
+    bytes: &[u8],
+    tail_ok: bool,
+    threads: usize,
+) -> io::Result<(u64, Vec<FuzzRecord>)> {
+    let mut records = Vec::new();
+    let offset = replay::read_reader(
+        io::Cursor::new(bytes),
+        bytes.len() as u64,
+        tail_ok,
+        threads,
+        |body| Ok(body.to_vec()),
+        |lsn, body| {
+            records.push((lsn, body));
+            Ok(())
+        },
+    )?;
+    Ok((offset, records))
+}

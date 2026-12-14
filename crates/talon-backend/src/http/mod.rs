@@ -296,6 +296,13 @@ pub(crate) fn parse_content_range(value: &str) -> Result<ContentRange, String> {
     Ok(ContentRange { start, end, total })
 }
 
+/// Parse an HTTP `Content-Range` header into `(start, end, total)` for fuzzing.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>), String> {
+    let range = parse_content_range(value)?;
+    Ok((range.start, range.end, range.total))
+}
+
 /// Whether a mutation failed before dispatch or could have reached the origin.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpMutationError {

@@ -1,0 +1,49 @@
+name: Fuzz Regression Replay
+
+on:
+  pull_request:
+    paths:
+      - 'fuzz/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/prepare_monoio.py'
+      - 'patches/**'
+      - '.github/workflows/fuzz-regression.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # Replay all curated fuzz seeds and committed regression inputs on the pinned
+  # stable toolchain (rust-toolchain.toml: 1.96.1).
+  #
+  # Deliberately avoids GitHub Actions cache writes: the repository's
+  # 10GB Actions cache quota is saturated by ci.yml, so this workflow must not
+  # write any cache entries.
+  replay:
+    name: stable corpus replay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare patched Monoio
+        run: python3 scripts/prepare_monoio.py
+      - name: Install toolchain (rustfmt)
+        run: rustup component add rustfmt
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Check fuzz formatting
+        run: |
+          cargo fmt --manifest-path fuzz/core/Cargo.toml --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Replay curated seeds and regressions
+        run: cargo test --manifest-path fuzz/core/Cargo.toml --locked

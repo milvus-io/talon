@@ -48,3 +48,10 @@ pub use worker_metrics::WorkerMetrics;
 pub use write_back::flusher::{FlushOutcome, FlushPolicy, FlushStats, Flusher};
 pub use write_back::staging::{Checksum, Stager};
 pub use write_back::write_cache::{FlushItem, WriteCache};
+
+#[cfg(feature = "fuzzing")]
+pub use fs::page_access_shard::fuzz_page_access_shard;
+#[cfg(feature = "fuzzing")]
+pub use store::catalog::{
+    fuzz_catalog_record, fuzz_catalog_recovery, fuzz_catalog_snapshot_record,
+};

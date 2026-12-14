@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = [".patched-deps/monoio", ".patched-deps/rustls"]
+exclude = [".patched-deps/monoio", ".patched-deps/rustls", "fuzz", "fuzz/core"]
 members = [
     "crates/talon-uring",
     "crates/talon-journal",

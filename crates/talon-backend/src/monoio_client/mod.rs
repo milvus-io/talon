@@ -4,6 +4,9 @@
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use async_trait::async_trait;
 use monoio::io::sink::SinkExt;
+#[cfg(feature = "fuzzing")]
+pub mod body;
+#[cfg(not(feature = "fuzzing"))]
 mod body;
 mod ktls;
 mod policy;
@@ -398,6 +401,12 @@ fn connection_close(headers: &http::HeaderMap) -> bool {
                     .any(|part| part.trim().eq_ignore_ascii_case("close"))
             })
         })
+}
+
+/// Check whether a kTLS origin response is eligible for streaming page checksum capture.
+#[cfg(feature = "fuzzing")]
+pub fn ktls_checksum_response(offset: u64, len: usize, response: &http::response::Parts) -> bool {
+    <ktls::KtlsStream as body::OriginIo>::checksum_response(offset, len, response)
 }
 
 #[async_trait]

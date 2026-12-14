@@ -54,3 +54,4 @@ xxhash-rust.workspace = true
 [features]
 uring = ["dep:monoio-codec", "dep:libc", "dep:talon-uring", "dep:monoio", "dep:monoio-http", "dep:zeroize", "dep:webpki-roots", "dep:http"]
 telemetry = ["talon-telemetry/export"]
+fuzzing = ["uring"]
