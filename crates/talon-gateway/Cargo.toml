@@ -15,6 +15,7 @@ description = "Shared bounded HTTP runtime for Talon object-store gateways"
 telemetry = ["talon-telemetry/export"]
 default = ["http2"]
 http2 = ["axum/http2"]
+fuzzing = []
 
 [dependencies]
 talon-telemetry.workspace = true

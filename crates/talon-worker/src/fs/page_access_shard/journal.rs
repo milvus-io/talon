@@ -47,6 +47,16 @@ pub(super) fn replay(
             .take((HEADER + 2 * MAX_BYTES + 1) as u64)
             .read_to_end(&mut log)?,
     };
+    replay_bytes(&log, generation, shard, page_size, records)
+}
+
+pub(super) fn replay_bytes(
+    log: &[u8],
+    generation: u64,
+    shard: usize,
+    page_size: u32,
+    records: &mut HashMap<Address, Ages>,
+) -> anyhow::Result<u64> {
     if log.starts_with(b"TLNPAL01") || log.starts_with(b"TLNPAL02") {
         return Ok(0);
     }
@@ -57,7 +67,7 @@ pub(super) fn replay(
     {
         return Ok(0);
     }
-    read_header(&log, LOG_MAGIC, page_size)?;
+    read_header(log, LOG_MAGIC, page_size)?;
     anyhow::ensure!(log.len() <= HEADER + 2 * MAX_BYTES, "oversized access log");
     let mut input = &log[HEADER..];
     while let Some((frame, rest)) = input.split_at_checked(FRAME_HEADER) {

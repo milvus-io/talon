@@ -17,6 +17,8 @@ pub(crate) use crate::index::access::take_page_rows_visited;
 pub(crate) use crate::index::access::Operation;
 use crate::{index::access::StoredBlock, page_access_store::CacheRootLock};
 use codec::{Intent, Record};
+#[cfg(feature = "fuzzing")]
+pub use model::{fuzz_catalog_record, fuzz_catalog_recovery, fuzz_catalog_snapshot_record};
 use model::{valid_store, LiveModel, State};
 use std::{
     path::{Path, PathBuf},

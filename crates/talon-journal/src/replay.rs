@@ -23,8 +23,8 @@ struct Batch {
     end: u64,
 }
 
-struct Frames {
-    file: BufReader<std::fs::File>,
+struct Frames<R: Read> {
+    file: R,
     length: u64,
     position: u64,
     header: Option<[u8; HEADER]>,
@@ -32,18 +32,28 @@ struct Frames {
     finished: bool,
 }
 
-impl Frames {
+impl Frames<BufReader<std::fs::File>> {
     fn open(path: &Path, tail_ok: bool) -> io::Result<Self> {
         let file = std::fs::File::open(path)?;
         let length = file.metadata()?.len();
-        Ok(Self {
-            file: BufReader::with_capacity(READ_BUFFER, file),
+        Ok(Self::from_reader(
+            BufReader::with_capacity(READ_BUFFER, file),
+            length,
+            tail_ok,
+        ))
+    }
+}
+
+impl<R: Read> Frames<R> {
+    fn from_reader(file: R, length: u64, tail_ok: bool) -> Self {
+        Self {
+            file,
             length,
             position: 0,
             header: None,
             tail_ok,
             finished: false,
-        })
+        }
     }
 
     fn next(&mut self) -> io::Result<Option<Batch>> {
@@ -110,9 +120,31 @@ pub(crate) fn read<T: Send>(
     tail_ok: bool,
     threads: usize,
     decode: fn(&[u8]) -> io::Result<T>,
+    visit: impl FnMut(u64, T) -> io::Result<()>,
+) -> io::Result<u64> {
+    let frames = Frames::open(path, tail_ok)?;
+    read_frames(frames, threads, decode, visit)
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn read_reader<R: Read, T: Send>(
+    reader: R,
+    length: u64,
+    tail_ok: bool,
+    threads: usize,
+    decode: fn(&[u8]) -> io::Result<T>,
+    visit: impl FnMut(u64, T) -> io::Result<()>,
+) -> io::Result<u64> {
+    let frames = Frames::from_reader(reader, length, tail_ok);
+    read_frames(frames, threads, decode, visit)
+}
+
+fn read_frames<R: Read, T: Send>(
+    mut frames: Frames<R>,
+    threads: usize,
+    decode: fn(&[u8]) -> io::Result<T>,
     mut visit: impl FnMut(u64, T) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let mut frames = Frames::open(path, tail_ok)?;
     let threads = threads
         .max(1)
         .min(frames.length.div_ceil(BATCH_BYTES as u64).max(1) as usize);

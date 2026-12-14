@@ -259,6 +259,24 @@ fn parse_target(
     Ok(ParsedTarget { container, blob })
 }
 
+/// Exercise Azure target, query, range, and mutation header parsers for fuzzing.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_classify_request(request: &Request, path_style: bool, object_size: u64) {
+    let config = if path_style {
+        AzureAdapterConfig::path_style("devstoreaccount1")
+    } else {
+        AzureAdapterConfig::public_cloud("devstoreaccount1")
+    };
+    let _ = parse_target(request, &config);
+    if let Ok(query) = AzureQuery::parse(request.uri().query()) {
+        let _ = query.max_results();
+        if let Ok(Some(mutation)) = classify_mutation(request, &query, &config) {
+            let _ = mutation_headers(request.headers(), &mutation);
+        }
+    }
+    let _ = reads::requested_range(request.headers(), object_size);
+}
+
 fn decode_path(value: &str) -> Result<String, AzureRequestError> {
     validate_percent_encoding(value, "path")?;
     percent_encoding::percent_decode_str(value)

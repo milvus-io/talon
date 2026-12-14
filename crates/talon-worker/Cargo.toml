@@ -89,6 +89,7 @@ prost-build.workspace = true
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
 telemetry = ["talon-telemetry/export"]
+fuzzing = []
 
 [[bench]]
 name = "eviction_benches"

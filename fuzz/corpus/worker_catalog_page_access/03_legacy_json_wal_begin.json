@@ -1,0 +1,1 @@
+{"Begin":{"intent":{"store":"paged","block":{"object":{"backend":"S3","bucket":"bucket","object_path":"dir/file.bin"},"offset":0,"block_size":16384,"version":"v1"},"operation":{"Put":{"page":1,"len":8192,"checksum":null}},"shard":3}}}

@@ -175,6 +175,8 @@ mod s3_delete_xml;
 mod tests;
 mod write_body;
 
+#[cfg(feature = "fuzzing")]
+pub use self::aws_chunked::{decode_aws_chunked, ChecksumAlgorithm, ChunkDecodeError};
 #[cfg(test)]
 use multipart::MultipartBinding;
 use multipart::MultipartRegistry;
@@ -370,6 +372,35 @@ fn parse_target(
     Ok(ParsedTarget { bucket, key })
 }
 
+/// Exercise strict S3 DeleteObjects XML parsing for fuzzing.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_delete_objects(body: &[u8]) -> Option<Vec<String>> {
+    parse_delete_objects(body).ok()
+}
+
+/// Exercise S3 target, query, range, and mutation header parsers for fuzzing.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_classify_request(request: &Request, path_style: bool, object_size: u64) {
+    let config = if path_style {
+        S3AdapterConfig::path_style("s3.us-east-1.amazonaws.com")
+    } else {
+        S3AdapterConfig::aws("us-east-1")
+    };
+    let _ = parse_target(request, &config);
+    if let Ok(query) = S3Query::parse(request.uri().query()) {
+        let _ = require_known_sub_resources(&query);
+        let _ = require_v1_list_shape(&query);
+        let _ = require_delete_objects_shape(&query);
+        let _ = query.max_keys();
+        let copy = request.headers().contains_key("x-amz-copy-source");
+        let _ = query.multipart_operation(request.method(), copy);
+    }
+    let _ = reads::requested_range(request.headers(), object_size);
+    let _ = reads::conditional_headers(request.headers());
+    let _ = mutation_headers(request.headers(), false);
+    let _ = mutation_headers(request.headers(), true);
+}
+
 fn validate_percent_encoding(value: &str, component: &str) -> Result<(), S3RequestError> {
     let bytes = value.as_bytes();
     let mut index = 0;
@@ -460,7 +491,9 @@ impl S3Query {
                 // are read from the raw query by the authenticator. Recording
                 // them as unrecognized sub-resources would reject every
                 // presigned URL.
-                other if other.len() > 6 && other[..6].eq_ignore_ascii_case("x-amz-") => {}
+                other
+                    if other.len() > 6 && other.as_bytes()[..6].eq_ignore_ascii_case(b"x-amz-") => {
+                }
                 other => {
                     if parsed.unknown.is_none() {
                         parsed.unknown = Some(other.to_string());

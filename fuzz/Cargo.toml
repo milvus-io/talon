@@ -1,0 +1,57 @@
+[package]
+name = "talon-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+exclude = ["core"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+talon-fuzz-core = { path = "core" }
+
+# Patches do not propagate from a dependency's workspace. Mirror root Cargo.toml
+# so cargo-fuzz builds against the prepared Monoio, monoio-http, and rustls trees.
+[patch.crates-io]
+monoio = { path = "../.patched-deps/monoio" }
+monoio-http = { path = "../.patched-deps/monoio-http" }
+rustls = { path = "../.patched-deps/rustls" }
+
+[[bin]]
+name = "transport_codec"
+path = "fuzz_targets/transport_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_record"
+path = "fuzz_targets/journal_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_catalog_page_access"
+path = "fuzz_targets/worker_catalog_page_access.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_s3_azure"
+path = "fuzz_targets/gateway_s3_azure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backend_http_ktls"
+path = "fuzz_targets/backend_http_ktls.rs"
+test = false
+doc = false
+bench = false

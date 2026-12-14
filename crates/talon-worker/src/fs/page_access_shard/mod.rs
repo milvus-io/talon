@@ -96,18 +96,7 @@ pub(crate) fn load(dir: &Path, shard: usize, page_size: u32, now: u64) -> Option
         let mut bytes = magic.to_vec();
         file.take((HEADER + MAX_BYTES + CHECKSUM + 1 - magic.len()) as u64)
             .read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            (HEADER + CHECKSUM..=HEADER + MAX_BYTES + CHECKSUM).contains(&bytes.len()),
-            "invalid access snapshot length"
-        );
-        let generation = read_header(&bytes, MAGIC, page_size)?;
-        let end = bytes.len() - CHECKSUM;
-        anyhow::ensure!(
-            xxh3_64(&bytes[..end]) == u64::from_le_bytes(bytes[end..].try_into()?),
-            "access snapshot checksum mismatch"
-        );
-        let mut records = HashMap::new();
-        apply_records(&bytes[HEADER..end], shard, true, &mut records)?;
+        let (generation, mut records) = decode_snapshot_bytes(&bytes, shard, page_size)?;
         let log_bytes = journal::replay(dir, generation, shard, page_size, &mut records)?;
         let records = records
             .into_iter()
@@ -244,4 +233,46 @@ fn apply_records(
         }
     }
     Ok(())
+}
+
+fn decode_snapshot_bytes(
+    bytes: &[u8],
+    shard: usize,
+    page_size: u32,
+) -> anyhow::Result<(u64, HashMap<Address, Ages>)> {
+    anyhow::ensure!(
+        (HEADER + CHECKSUM..=HEADER + MAX_BYTES + CHECKSUM).contains(&bytes.len()),
+        "invalid access snapshot length"
+    );
+    let generation = read_header(bytes, MAGIC, page_size)?;
+    let end = bytes.len() - CHECKSUM;
+    anyhow::ensure!(
+        xxh3_64(&bytes[..end]) == u64::from_le_bytes(bytes[end..].try_into()?),
+        "access snapshot checksum mismatch"
+    );
+    let mut records = HashMap::new();
+    apply_records(&bytes[HEADER..end], shard, true, &mut records)?;
+    Ok((generation, records))
+}
+
+/// Exercise advisory page-access snapshot and delta-log decoding in memory.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_page_access_shard(snapshot: &[u8], log: &[u8], shard: usize, page_size: u32, now: u64) {
+    let mut records = HashMap::new();
+    let generation = match decode_snapshot_bytes(snapshot, shard, page_size) {
+        Ok((gen, decoded)) => {
+            records = decoded;
+            gen
+        }
+        Err(_) => 1,
+    };
+    let _ = journal::replay_bytes(log, generation, shard, page_size, &mut records);
+    for ages in records.values_mut() {
+        ages.retain(|_, age| *age <= now);
+    }
+    // Also exercise raw record decoding directly without outer header/checksum gating.
+    let mut raw_full = HashMap::new();
+    let _ = apply_records(snapshot, shard, true, &mut raw_full);
+    let mut raw_delta = HashMap::new();
+    let _ = apply_records(log, shard, false, &mut raw_delta);
 }

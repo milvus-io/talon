@@ -10,7 +10,7 @@ use xxhash_rust::xxh3::xxh3_64;
 const CURRENT_MAGIC: &[u8; 8] = b"TLNJCU01";
 pub(crate) const MAX_GENERATIONS: usize = 64;
 #[derive(Clone)]
-struct Current {
+pub(crate) struct Current {
     snapshot: u64,
     lsn: u64,
     bytes: u64,
@@ -20,7 +20,7 @@ struct Current {
     pending: u64,
 }
 impl Current {
-    fn encode(&self) -> io::Result<Bytes> {
+    pub(crate) fn encode(&self) -> io::Result<Bytes> {
         if self.logs.len() > MAX_GENERATIONS || self.garbage.len() > MAX_GENERATIONS * 2 {
             return Err(invalid("too many journal generations"));
         }
@@ -46,7 +46,7 @@ impl Current {
         b.extend_from_slice(&xxh3_64(&b).to_le_bytes());
         Ok(b.into())
     }
-    fn decode(b: &[u8]) -> io::Result<Self> {
+    pub(crate) fn decode(b: &[u8]) -> io::Result<Self> {
         if b.len() < 72
             || !b.starts_with(CURRENT_MAGIC)
             || xxh3_64(&b[..b.len() - 8])

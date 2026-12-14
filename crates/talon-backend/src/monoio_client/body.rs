@@ -9,9 +9,12 @@ use monoio_http::h1::codec::decoder::ResponseHeadDecoder;
 use std::{future::Future, io};
 use talon_uring::{Download, DownloadBody};
 
-pub(super) trait OriginIo: AsyncReadRent + AsyncWriteRent {
+/// Line-delimited and raw-payload transport seam for Monoio HTTP/1.1 framing.
+pub trait OriginIo: AsyncReadRent + AsyncWriteRent {
+    /// Read a single LF-terminated header or chunk line up to `limit` total bytes.
     fn line(&mut self, output: &mut Vec<u8>, limit: usize) -> impl Future<Output = io::Result<()>>;
 
+    /// Whether responses on this transport can capture streaming page checksums.
     fn checksum_response(_offset: u64, _len: usize, _response: &http::response::Parts) -> bool {
         false
     }
@@ -72,7 +75,8 @@ impl OriginIo for monoio::net::TcpStream {
     }
 }
 
-pub(super) async fn head<IO: OriginIo>(io: &mut IO) -> Result<http::response::Parts, String> {
+/// Decode an HTTP/1.1 response head from `io`.
+pub async fn head<IO: OriginIo>(io: &mut IO) -> Result<http::response::Parts, String> {
     let mut header = Vec::new();
     loop {
         io.line(&mut header, 32768)
@@ -94,7 +98,8 @@ pub(super) async fn head<IO: OriginIo>(io: &mut IO) -> Result<http::response::Pa
     }
 }
 
-pub(super) async fn payload<IO: OriginIo>(
+/// Decode a Content-Length or chunked HTTP/1.1 response body from `io`.
+pub async fn payload<IO: OriginIo>(
     io: &mut IO,
     headers: &http::HeaderMap,
     bound: Option<usize>,
