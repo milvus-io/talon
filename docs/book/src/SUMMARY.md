@@ -31,6 +31,7 @@
 - [Kubernetes 多 AZ 部署](./operations/kubernetes-multi-az.zh-CN.md)
 - [Security hardening](./operations/security.md)
 - [Latency lab](./testing/latency-lab.md)
+- [Continuous fuzzing & soak testing](./testing/continuous-fuzzing.md)
 - [Object-store gateway deployment](./operations/object-store-gateway.md)
 
 # Client SDKs

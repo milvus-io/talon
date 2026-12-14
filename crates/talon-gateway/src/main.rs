@@ -987,7 +987,8 @@ async fn run() -> MainResult<()> {
     let metrics = GatewayMetrics::new();
     let credentials_observer: Arc<dyn CredentialsObserver> =
         Arc::new(OriginCredentialsObserver(metrics.clone()));
-    let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
+    let exchange_http: Arc<dyn talon_backend::HttpClient> =
+        Arc::new(ReqwestClient::from_env().map_err(invalid)?);
     let cache = settings
         .coordinator
         .as_ref()
@@ -1001,7 +1002,7 @@ async fn run() -> MainResult<()> {
             }
             let (origin, source) = prepare_azure_origin(&settings)?
                 .build(
-                    Arc::new(ReqwestClient::new()),
+                    Arc::new(ReqwestClient::from_env().map_err(invalid)?),
                     Arc::clone(&exchange_http),
                     Arc::clone(&credentials_observer),
                 )
@@ -1018,7 +1019,7 @@ async fn run() -> MainResult<()> {
             }
             let (origin, source) = prepare_s3_origin(&settings)?
                 .build(
-                    Arc::new(ReqwestClient::new()),
+                    Arc::new(ReqwestClient::from_env().map_err(invalid)?),
                     Arc::clone(&exchange_http),
                     Arc::clone(&credentials_observer),
                 )

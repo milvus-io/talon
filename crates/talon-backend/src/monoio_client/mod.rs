@@ -51,8 +51,26 @@ impl Default for MonoioClient {
 
 impl MonoioClient {
     pub fn new() -> Self {
-        let roots =
+        Self::with_extra_root_certs(Vec::new()).expect("default webpki root certificates")
+    }
+
+    /// Build a client that also trusts PEM root certificates from `SSL_CERT_FILE`
+    /// when configured, preserving strict TLS certificate verification.
+    pub fn from_env() -> Result<Self, String> {
+        let extra = crate::http::load_env_ca_certificates()?;
+        Self::with_extra_root_certs(extra)
+    }
+
+    fn with_extra_root_certs(
+        extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<Self, String> {
+        let mut roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in extra_roots {
+            roots
+                .add(cert)
+                .map_err(|err| format!("failed to add CA certificate from SSL_CERT_FILE: {err}"))?;
+        }
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -60,7 +78,7 @@ impl MonoioClient {
         .expect("ring TLS protocols")
         .with_root_certificates(roots)
         .with_no_client_auth();
-        Self::with_tls_config(Arc::new(config))
+        Ok(Self::with_tls_config(Arc::new(config)))
     }
 
     /// Explicit trust configuration, also used by local HTTPS integration tests.
@@ -213,12 +231,13 @@ impl MonoioClient {
                                         }
                                         Err(_) => return Err("origin TLS handshake/certificate verification failed".into()),
                                     };
-                                    tracing::debug!(protocol = ?stream.protocol(), origin_tls = if use_kernel { "ktls" } else { "rustls" }, "origin TLS negotiated");
+                                    let protocol = stream.protocol();
+                                    tracing::debug!(?protocol, origin_tls = if use_kernel { "ktls" } else { "rustls" }, "origin TLS negotiated");
                                     if !use_kernel { break Ok(Connection::Tls(Box::new(stream))); }
-                                    let rekey_supported = stream.protocol().1.is_some_and(|suite| capabilities.supports_key_update(suite));
+                                    let rekey_supported = protocol.1.is_some_and(|suite| capabilities.supports_key_update(suite));
                                     match ktls::KtlsStream::connect(stream, rekey_supported).await {
                                         Ok(stream) => {
-                                            tracing::debug!(origin_tls = "ktls", "origin TLS record layer selected");
+                                            tracing::debug!(?protocol, origin_tls = "ktls", "origin TLS record layer selected");
                                             break Ok(Connection::Ktls(Box::new(stream)));
                                         }
                                         Err(error) if tls_mode == TlsMode::Auto => {
@@ -251,6 +270,17 @@ impl MonoioClient {
                             continue;
                         }
                         let (response, reusable) = result?;
+                        let record_layer = match &connection {
+                            Connection::Plain(_) => "plain",
+                            Connection::Tls(_) => "rustls",
+                            Connection::Ktls(_) => "ktls",
+                        };
+                        tracing::debug!(
+                            origin_tls = record_layer,
+                            status = response.status,
+                            body_bytes = response.body.len(),
+                            "origin HTTP exchange completed"
+                        );
                         if reusable {
                             pool::put(&tls, authority, connection);
                         }

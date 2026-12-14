@@ -1,0 +1,209 @@
+# Continuous Fuzzing & Soak Testing
+
+Talon runs a three-tier continuous fuzzing and fault-injection architecture designed to catch wire-parser bugs, on-disk corruption, state-machine divergence, and production data-plane regressions without saturating GitHub Actions' shared build cache.
+
+## Architecture
+
+| Tier | Scope | Execution Environment | Trigger & Gate |
+| --- | --- | --- | --- |
+| **L1** | Input, wire, HTTP/kTLS, auth, and on-disk format parsers (5 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
+| **L2** | Structure-aware stateful reference-model fuzzers for storage, catalog, index, and packed metadata (3 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
+| **L3** | End-to-end native (`io_uring` + kTLS) vs Tokio soak & fault-injection harness | Self-hosted Linux runner (`scripts/l3_soak_fuzz.py`) | `workflow_dispatch` + opt-in schedule (`fuzz-l3-soak.yml`) |
+
+### Target Inventory
+
+| Tier | Target | Source | What It Tests |
+| --- | --- | --- | --- |
+| L1 | `transport_codec` | `fuzz/core/src/transport_codec.rs` | `talon-transport` wire framing, envelopes, control codec, data plane, and error payloads |
+| L1 | `journal_record` | `fuzz/core/src/journal_record.rs` | `talon-journal` frame decoding, checksums, `CURRENT` manifest round-trips, and torn-tail replay |
+| L1 | `worker_catalog_page_access` | `fuzz/core/src/worker_catalog_page_access.rs` | `talon-worker` File Catalog binary/JSON WAL & snapshot recovery and page-access shards |
+| L1 | `gateway_s3_azure` | `fuzz/core/src/gateway_s3_azure.rs` | `talon-gateway` S3 SigV4 / XML / `aws-chunked` and Azure SharedKey / SAS parsers |
+| L1 | `backend_http_ktls` | `fuzz/core/src/backend_http_ktls.rs` | `talon-backend` Monoio HTTP/1.1 framing, `Content-Range`, and kTLS receive-span / XXH3 checksum invariants |
+| L2 | `paged_store_lifecycle` | `fuzz/core/src/paged_store_lifecycle.rs` | `PagedBlockStore` + `Catalog` + `PageLifecycle` + advisory `page_access_shard` checkpoints, eviction, corruption, and restarts against a reference model |
+| L2 | `small_store_stateful` | `fuzz/core/src/small_store_stateful.rs` | `SmallObjectStore` + `Lru` policy binding, immutable-identity conflict rejection, rollover/compaction, full-byte audit, and clean/crash reopen against a reference model |
+| L2 | `index_access_meta_packed` | `fuzz/core/src/index_access_meta_packed.rs` | `BlockIndex`, legacy & compact `Lru` policies, and `meta::packed` (`key_codec`, `Records`, `segments::Model`, `LiveCatalog`, `Directory` pack/unpack/relocate/reopen) against a reference model |
+| L3 | `l3_soak_fuzz.py` | `scripts/l3_soak_fuzz.py` | Real `talon-coordinator` + `talon-worker` + `talon-gateway` stack under open-loop arrival-rate load, programmable S3 origin faults, `/proc` & cgroup v2 resource bounds, and post-fault restart SHA-256 verification |
+
+Because `fuzz/core` is a standalone workspace (`[workspace]` in `fuzz/core/Cargo.toml`) excluded from the root workspace and does not link `libfuzzer-sys`, PR CI replays every curated seed and committed regression artifact on the pinned stable toolchain (`rust-toolchain.toml`: `1.96.1`). The nightly libFuzzer wrappers in `fuzz/fuzz_targets/*.rs` are thin adapters calling into `talon_fuzz_core`.
+
+## Local Workflows
+
+Ensure Talon's patched Monoio / `monoio-http` / `rustls` trees are prepared before running any Cargo command:
+
+```bash
+python3 scripts/prepare_monoio.py
+```
+
+### 1. Stable `1.96.1` Regression Corpus Replay
+
+Replays every curated seed under `fuzz/corpus/<target>/`, every promoted regression under `fuzz/regressions/<target>/`, edge inputs (empty and 1-byte), and the deterministic mutation smoke pass across all 8 targets:
+
+```bash
+cargo test --manifest-path fuzz/core/Cargo.toml --locked -- --nocapture
+```
+
+To run a longer time-bounded randomized mutation smoke pass across all 8 targets on stable `1.96.1` (without requiring nightly `cargo-fuzz`):
+
+```bash
+cargo run --manifest-path fuzz/core/Cargo.toml --locked --example smoke_fuzz -- --seconds-per-target 2
+```
+
+### 2. Local Seed Regeneration
+
+Curated seeds are generated deterministically by `fuzz/core/examples/generate_seeds.rs`:
+
+```bash
+cargo run --manifest-path fuzz/core/Cargo.toml --locked --example generate_seeds
+```
+
+After regenerating seeds, run the stable replay suite and verify formatting:
+
+```bash
+cargo fmt --manifest-path fuzz/core/Cargo.toml -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+cargo test --manifest-path fuzz/core/Cargo.toml --locked
+```
+
+### 3. Local Nightly `cargo-fuzz` Execution
+
+Install the pinned nightly toolchain and `cargo-fuzz` version matching `.clusterfuzzlite/Dockerfile`:
+
+```bash
+rustup toolchain install nightly-2026-12-01 --profile minimal --component rust-src
+cargo +nightly-2026-12-01 install cargo-fuzz --version 0.13.2 --locked
+```
+
+Run a target against its curated seed corpus (with AddressSanitizer enabled by default):
+
+```bash
+cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz transport_codec fuzz/corpus/transport_codec -- -max_total_time=60
+```
+
+## Corpus Minimization & Crash Minimization
+
+### Minimizing a Corpus (`cmin`)
+
+Periodically deduplicate and minimize a local or downloaded corpus directory before checking in new high-value seeds:
+
+```bash
+cargo +nightly-2026-12-01 fuzz cmin --fuzz-dir fuzz <target> fuzz/corpus/<target>
+```
+
+### Minimizing a Crash Artifact (`tmin`)
+
+When ClusterFuzzLite, OSS-Fuzz, or a local `cargo-fuzz` run produces a crash file (for example `fuzz/artifacts/<target>/crash-<hash>`), minimize it before committing:
+
+```bash
+cargo +nightly-2026-12-01 fuzz tmin --fuzz-dir fuzz <target> fuzz/artifacts/<target>/crash-<hash>
+```
+
+## Crash-to-Regression Promotion Workflow
+
+Every confirmed fuzzer crash or assertion violation must become a permanent regression guard in PR CI:
+
+1. **Reproduce locally**:
+   - Under nightly `cargo-fuzz`:
+     ```bash
+     cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz <target> /path/to/crash-file
+     ```
+   - Or under stable `1.96.1` by temporarily placing the crash file in `fuzz/regressions/<target>/` and running:
+     ```bash
+     cargo test --manifest-path fuzz/core/Cargo.toml --locked replay_all_curated_seeds_and_regressions
+     ```
+2. **Minimize the input** using `cargo fuzz tmin` (keep minimized regression inputs small and free of unrelated binary noise).
+3. **Promote into the repository**: copy the minimized reproducer to `fuzz/regressions/<target>/<issue-or-short-slug>.bin`.
+4. **Verify failure-before-fix**: confirm `cargo test --manifest-path fuzz/core/Cargo.toml --locked` reproduces the panic or invariant violation before applying the fix.
+5. **Fix and verify**: implement the fix in the owning crate, re-run `cargo test --manifest-path fuzz/core/Cargo.toml --locked` (and crate tests / `clippy` / `deslop-please`), and commit the fix together with `fuzz/regressions/<target>/<slug>.bin` in the same PR.
+
+## Pinned Nightly Toolchain & `cargo-fuzz` Bump Procedure
+
+The nightly Rust toolchain (`RUST_NIGHTLY=nightly-2026-12-01`) and `cargo-fuzz` (`CARGO_FUZZ_VERSION=0.13.2`) are pinned to keep ClusterFuzzLite and OSS-Fuzz builds reproducible and strictly newer than `rust-toolchain.toml` (`1.96.1`).
+
+When bumping either version:
+
+1. Update **all three** locations in the same PR so ClusterFuzzLite and OSS-Fuzz never drift:
+   - `.clusterfuzzlite/Dockerfile` (`ARG RUST_NIGHTLY`, `ARG CARGO_FUZZ_VERSION`)
+   - `.clusterfuzzlite/build.sh` (default `RUST_NIGHTLY` fallback on line 9)
+   - `fuzz/oss-fuzz/Dockerfile` (`ARG RUST_NIGHTLY`, `ARG CARGO_FUZZ_VERSION`)
+2. Confirm `RUST_NIGHTLY` is newer than the stable version in `rust-toolchain.toml` so `Cargo.lock` and workspace MSRV resolve cleanly.
+3. Smoke-build the ClusterFuzzLite image locally and run the offline build phase (`build.sh`) with `--network=none` to verify all 8 targets compile and package `$OUT/<target>_seed_corpus.zip` without network access.
+4. Update the version examples in this document if the pinned default changed.
+
+## ClusterFuzzLite Corpus Storage & No-Cache Policy
+
+### Strict No-`actions/cache` Policy
+
+As documented in `.github/workflows/ci.yml` (lines 386–391), the repository's 10 GiB GitHub Actions cache quota is saturated by `ci.yml`'s `rust-cache` entries. **No fuzz workflow** (`fuzz-regression.yml`, `fuzz-nightly.yml`, `fuzz-l3-soak.yml`) may write to `actions/cache` or `Swatinem/rust-cache`.
+
+### Corpus Persistence Backends (`fuzz-nightly.yml`)
+
+`.github/workflows/fuzz-nightly.yml` wires ClusterFuzzLite's native GitHub Actions filestores directly (`build_fuzzers@v1` and `run_fuzzers@v1`), overridable via `workflow_dispatch` `storage_backend` or repository variable `vars.FUZZ_STORAGE_BACKEND`:
+
+1. **Built-in GitHub Actions Artifacts filestore (`artifacts`, default when `vars.FUZZ_STORAGE_REPO` is unset)** — works out of the box on forks and fresh repositories with zero external setup. Uses `github-token: ${{ secrets.GITHUB_TOKEN }}` together with `permissions: actions: read` (required by ClusterFuzzLite to download prior runs' corpus artifacts via the GitHub Actions API) and `security-events: write`. Any crash reproducers written to `out/artifacts` are also uploaded with a bounded `14`-day retention.
+2. **ClusterFuzzLite Git Storage Repo (`git`)** — set repository variable `vars.FUZZ_STORAGE_REPO` (e.g. `owner/talon-fuzz-corpus` or `https://github.com/owner/talon-fuzz-corpus.git`, without embedded credentials), optionally `vars.FUZZ_STORAGE_REPO_BRANCH` (default `main`), and write-scoped personal access token `secrets.FUZZ_STORAGE_TOKEN`. The workflow fails fast if `vars.FUZZ_STORAGE_REPO` is configured without `secrets.FUZZ_STORAGE_TOKEN`, and passes the authenticated URL via ClusterFuzzLite's `storage-repo` and `storage-repo-branch` inputs.
+
+> Note: Cloud object-bucket storage (`cloud-storage-bucket` / GCS) is a ClusterFuzzLite Google Cloud Build / Prow feature rather than a GitHub Actions `run_fuzzers@v1` input. On GitHub Actions, `fuzz-nightly.yml` runs ClusterFuzzLite in `mode: batch` using its native `artifacts` or `git` filestores to persist batch corpora and crash artifacts without writing to `actions/cache`; periodic corpus pruning/minimization is not performed automatically by `fuzz-nightly.yml` and requires a separate ClusterFuzzLite `mode: prune` job or local `cargo fuzz cmin`.
+
+### Nightly Sanitizer Options
+
+`.github/workflows/fuzz-nightly.yml` exposes only ClusterFuzzLite-accepted sanitizer choices (`address` default, or `undefined`, which `.clusterfuzzlite/build.sh` maps to `--sanitizer=none` for Rust `cargo-fuzz` since Rust targets do not use clang UBSan). Invalid choices such as `none` are excluded so ClusterFuzzLite's `config_utils.py` never rejects manual dispatches.
+
+## OSS-Fuzz Onboarding
+
+Packaging templates live under `fuzz/oss-fuzz/`:
+
+- `fuzz/oss-fuzz/project.yaml` — OSS-Fuzz project metadata (`language: rust`, `fuzzing_engines: [libfuzzer]`, `sanitizers: [address]`, `main_repo: https://github.com/milvus-io/talon.git`).
+- `fuzz/oss-fuzz/Dockerfile` — Mirrors `.clusterfuzzlite/Dockerfile` (same pinned `RUST_NIGHTLY` and `CARGO_FUZZ_VERSION`, clones Talon, runs `scripts/prepare_monoio.py`, and pre-fetches both `fuzz/core` and `fuzz` Cargo dependencies for offline builds).
+- `fuzz/oss-fuzz/build.sh` — Delegates directly to `.clusterfuzzlite/build.sh` so target lists, sanitizer mapping, offline flags, and `$OUT/<target>_seed_corpus.zip` packaging stay in one place.
+
+To onboard Talon to OSS-Fuzz:
+
+1. Fork `https://github.com/google/oss-fuzz` and copy `fuzz/oss-fuzz/{project.yaml,Dockerfile,build.sh}` to `projects/talon/`.
+2. Replace `primary_contact` and populate `auto_ccs` in `projects/talon/project.yaml` with active maintainer Google-account emails.
+3. Validate locally with OSS-Fuzz's helper:
+   ```bash
+   python3 infra/helper.py build_image talon
+   python3 infra/helper.py build_fuzzers --sanitizer address talon
+   python3 infra/helper.py check_build --sanitizer address talon
+   ```
+4. Open the PR against `google/oss-fuzz`.
+
+## L3 Soak & Fault-Injection Harness
+
+`scripts/l3_soak_fuzz.py` exercises the real Talon stack (`talon-coordinator`, `talon-worker`, and `talon-gateway` in S3 cache mode) against an in-process programmable S3 fault-injection origin:
+
+- **Explicit runtime mode (`--mode native` vs `--mode tokio`)**:
+  - `--mode native` enforces **fail-if-fallback** and **real HTTPS + kTLS**: pre-flight probes kernel `io_uring` (`/proc/sys/kernel/io_uring_disabled` + `io_uring_setup` syscall) and kTLS (`TCP_ULP="tls"` + `SOL_TLS` TX/RX `setsockopt`), rejects plaintext `http://` origins, starts an in-process HTTPS origin backed by an ephemeral self-signed CA + leaf certificate for `127.0.0.1`/`localhost` (trusted via `SSL_CERT_FILE` with strict TLS verification enabled), starts `talon-worker` with `TALON_WORKER_ORIGIN_IO=uring`, `TALON_WORKER_ORIGIN_TLS=ktls`, and `TALON_WORKER_FORCE_TOKIO_DATA_PLANE=0`, and verifies worker logs confirm both `io_uring` startup and real TLS 1.2/1.3 kTLS record-layer handoff and successful (`200`/`206`) payload transfers (`body_bytes > 0`, counted separately from 4xx/5xx error XML bodies) with zero plaintext or userspace `rustls` fallback.
+  - `--mode tokio` explicitly pins `TALON_WORKER_ORIGIN_IO=tokio`, `TALON_WORKER_ORIGIN_TLS=rustls`, and `TALON_WORKER_FORCE_TOKIO_DATA_PLANE=1` and verifies Tokio startup.
+- **Open-loop arrival-rate load generator & traffic gates**: schedules arrivals on a monotonic clock independently of response completion (Poisson or fixed inter-arrival) across a bounded worker pool so latency stalls cannot mask queueing (no coordinated omission). Reports scheduled vs achieved RPS, p50/p95/p99 latency, peak in-flight depth, known-good success rate, and status/error breakdown. Fails on silent corruption, zero successful known-good responses, unexpected errors in `none`, or zero injected faults under fault profiles.
+- **Programmable fault profiles** (`none`, `mild`, `chaos`, `truncation`, `chunked`): injects origin latency spikes, HTTP 500/503/429/404 bursts, mid-body TCP resets, truncated `Content-Length` EOFs, fragmented and malformed chunked-transfer streams, and HTTP 412 ETag/version mismatches (verifying truncated or malformed responses are never served as valid cached data).
+- **Resource bounds & zero-refetch restart recovery**: periodically samples `/proc/<pid>/status` (`VmRSS`, `Threads`), `/proc/<pid>/fd` count, and cgroup v2 (`memory.current`, `memory.events` `oom`/`oom_kill`), asserting bounded RSS growth, bounded FDs, and zero OOM/unexpected exits. After the fault phase ends, cleanly stops `talon-worker`, switches the origin into zero-refetch recovery mode (allowing metadata `HEAD` requests while counting and rejecting any origin `GET` for known-good objects with HTTP `503`), restarts `talon-worker` against the same on-disk cache root, and verifies `recovery_known_good_origin_gets == 0` while every committed known-good object (full + ranged) reads back from cache with exact SHA-256 byte integrity.
+
+### Running Locally
+
+Build the required binaries first (`talon-coordinator`, `talon-worker`, `talon-gateway`), then run:
+
+```bash
+python3 scripts/l3_soak_fuzz.py \
+  --bin-dir target/debug \
+  --mode tokio \
+  --duration-seconds 30 \
+  --target-rps 20 \
+  --fault-profile chaos \
+  --output-dir /tmp/talon-l3-soak
+```
+
+Run `--mode native` on a host with `io_uring` and kTLS enabled.
+
+### Self-Hosted Runner Provisioning (`.github/workflows/fuzz-l3-soak.yml`)
+
+GitHub-hosted runners may block `io_uring` via seccomp or omit the Linux `tls` kernel module. Provision a dedicated Linux runner for native L3 soak runs:
+
+1. **Kernel requirements**:
+   - Linux 5.15+ (6.1+ recommended for TLS 1.3 kTLS rekey support) with `io_uring` enabled (`/proc/sys/kernel/io_uring_disabled` set to `0` and container/runtime seccomp allowing `io_uring_setup`, `io_uring_enter`, `io_uring_register`).
+   - Kernel TLS module loaded (`modprobe tls`; verify `/sys/module/tls` exists and `SOL_TLS` TX/RX probe succeeds).
+   - `protobuf-compiler`, `python3`, and the pinned Rust toolchain (`1.96.1`) installed on the runner.
+2. **Repository variables**:
+   - `vars.TALON_L3_RUNNER_LABELS`: JSON array of runner labels (default `["self-hosted", "linux", "talon-l3-soak"]`).
+   - `vars.ENABLE_L3_SOAK_SCHEDULE`: set to `'true'` to enable the scheduled nightly run; leave unset on forks or unprovisioned repos so scheduled jobs are skipped cleanly.
+3. **Reports**: each run uploads `report.json` and `summary.md` via `actions/upload-artifact@v4` (14-day retention) with zero Actions cache writes.

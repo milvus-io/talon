@@ -15,9 +15,59 @@ pub mod reqwest_client;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use std::path::Path;
 use std::pin::Pin;
 use talon_core::RequestId;
+
+/// Load and validate additional PEM-encoded CA root certificates from `path`.
+///
+/// Rejects unreadable files, malformed PEM blocks, malformed X.509 DER payloads,
+/// and files containing zero certificates so misconfigured trust bundles fail
+/// fast with the bundle path, certificate index, and parse cause rather than
+/// surfacing a generic HTTP client builder error later.
+pub(crate) fn load_ca_certificates_from_path(
+    path: &Path,
+) -> Result<Vec<CertificateDer<'static>>, String> {
+    let iter = CertificateDer::pem_file_iter(path)
+        .map_err(|err| format!("failed to open CA bundle {}: {err}", path.display()))?;
+    let mut certs = Vec::new();
+    let mut validator = rustls::RootCertStore::empty();
+    for (idx, item) in iter.enumerate() {
+        let cert = item.map_err(|err| {
+            format!(
+                "invalid PEM certificate #{idx} in {}: {err}",
+                path.display()
+            )
+        })?;
+        validator.add(cert.clone()).map_err(|err| {
+            format!(
+                "invalid DER certificate #{idx} in {}: {err}",
+                path.display()
+            )
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(format!(
+            "CA bundle {} contains no PEM certificates",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+/// Load extra PEM root certificates configured via standard `SSL_CERT_FILE`.
+pub(crate) fn load_env_ca_certificates() -> Result<Vec<CertificateDer<'static>>, String> {
+    let Some(path) = std::env::var_os("SSL_CERT_FILE") else {
+        return Ok(Vec::new());
+    };
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    load_ca_certificates_from_path(Path::new(&path))
+}
 
 tokio::task_local! {
     /// The Worker frame ID, scoped to a request and its origin operations.
@@ -481,5 +531,97 @@ mod tests {
         let body = Bytes::from(vec![1u8; 100]);
         let out = range_body(200, body, 500, 100, None).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ca_bundle_loader_rejects_missing_empty_and_malformed_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(super::load_ca_certificates_from_path(&missing).is_err());
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(super::load_ca_certificates_from_path(&empty).is_err());
+
+        let malformed = dir.path().join("malformed.pem");
+        std::fs::write(
+            &malformed,
+            b"-----BEGIN CERTIFICATE-----\n@@@not-base64@@@\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(super::load_ca_certificates_from_path(&malformed).is_err());
+    }
+
+    const TEST_VALID_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBhTCCASugAwIBAgIUTFxa3m03Ac+1rz4AzYG0OWr0xsgwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNdGFsb24tdGVzdC1jYTAeFw0yNjEyMTQxMDAzNDdaFw0zNjEy
+MTExMDAzNDdaMBgxFjAUBgNVBAMMDXRhbG9uLXRlc3QtY2EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAATtAOiSSJAxUTfpeZbxr3hB8ecf2HISW2neJ4S0O/5ucfbZ
+dlAtBKBofJREv5eiBM6Z503VQb4kbw9Cs4HR85qpo1MwUTAdBgNVHQ4EFgQU2Ayq
+bTBsPSQH+KS5ySsZ+776OK8wHwYDVR0jBBgwFoAU2AyqbTBsPSQH+KS5ySsZ+776
+OK8wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEArkvIeuvhpcYb
+6pjbtsJq+I2F4K+3M70/rEKkyAvChwkCICKrnoybM54X8cYW0IBLcK8r1ajQjSl4
+23y11YD+NxW+
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn ca_bundle_loader_parses_valid_pem_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem_path = dir.path().join("ca.pem");
+        std::fs::write(&pem_path, TEST_VALID_CA_PEM).unwrap();
+        let certs = super::load_ca_certificates_from_path(&pem_path).unwrap();
+        assert_eq!(certs.len(), 1);
+        let reqwest_cert = reqwest::Certificate::from_der(certs[0].as_ref()).unwrap();
+        reqwest::Client::builder()
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .expect("validated CA certificate must build reqwest client cleanly");
+    }
+
+    #[test]
+    fn ca_bundle_loader_rejects_malformed_der_with_path_index_and_cause() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Valid PEM base64 wrapping truncated/malformed DER bytes at index #0.
+        let bad_single = dir.path().join("bad-der.pem");
+        std::fs::write(
+            &bad_single,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = super::load_ca_certificates_from_path(&bad_single).unwrap_err();
+        assert!(
+            err.contains(&bad_single.display().to_string()),
+            "error must include CA bundle path: {err}"
+        );
+        assert!(
+            err.contains("#0"),
+            "error must include failing certificate index #0: {err}"
+        );
+        assert!(
+            err.contains("DER") && !err.ends_with(": "),
+            "error must include DER validation cause: {err}"
+        );
+
+        // Valid CA at #0 followed by malformed DER at #1.
+        let bad_second = dir.path().join("bad-second-der.pem");
+        std::fs::write(
+            &bad_second,
+            format!(
+                "{TEST_VALID_CA_PEM}-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+            ),
+        )
+        .unwrap();
+        let err2 = super::load_ca_certificates_from_path(&bad_second).unwrap_err();
+        assert!(
+            err2.contains(&bad_second.display().to_string()),
+            "error must include CA bundle path: {err2}"
+        );
+        assert!(
+            err2.contains("#1"),
+            "error must include failing certificate index #1: {err2}"
+        );
     }
 }
