@@ -66,17 +66,15 @@ The payload is a bincode-encoded envelope:
 
 ```
 struct Envelope {
-    schema: u16,             // CONTROL_SCHEMA_VERSION at time of send
+    schema: u16,             // control schema selected for this message
     message: ControlMessage, // externally tagged enum
 }
 ```
 
-A receiver rejects a schema it cannot decode rather than misinterpreting the
-body. The current version and the oldest decodable version are both published
-in the conformance vector file, so a client can check compatibility without
-hardcoding them. Schema 6 is the only supported control schema; pre-deployment legacy
-registration, heartbeats and membership queries have been consolidated. Receivers
-reject earlier schemas before reading positional enum tags.
+The current control schema is 7 and the minimum is 6. Receivers validate
+it before reading enum tags and encode control replies in the request's schema.
+Clients use schema 7 with Coordinators and schema 6 for Worker LOAD and
+BatchLoad. See [rolling upgrades](../how-to/rolling-upgrade.md).
 
 ### Bincode encoding rules
 
@@ -134,10 +132,9 @@ requests never renew that lifetime. Coordinators refresh independently, so a cli
 switching replicas can temporarily observe different views. The equality tokens
 do not provide monotonic revision ordering.
 
-### File prewarm (control schema 6)
+### File prewarm
 
-These variants are appended after `ControlFailure` in the schema-6 contract.
-Existing variants retain their tags and encoding.
+These variants follow `ControlFailure` in the control message enum.
 
 | Tag | Message | Direction | Fields |
 |---|---|---|---|
@@ -192,9 +189,7 @@ Workers can still return `Ack(false)` for whole-request rejection (readiness or
 admission). Clients conservatively treat this as unconfirmed for all files in
 that frame, since older LOAD workers used the same reply for partial execution.
 For compatibility with those workers, `Ack(true)` means all assignments succeeded.
-Older clients that only understand Ack reject the new result rather than treating
-it as success; upgrade LOAD clients and workers together for detailed results.
-Existing non-LOAD messages retain their schema-6 encodings.
+Clients that predate detailed LOAD results reject a `BatchLoadResult` reply.
 
 LOAD uses the worker's configured origin HTTP retry policy. Transient failures
 (including S3 `429` and `503 SlowDown`) are retried within the block's concurrency
@@ -224,6 +219,7 @@ Supporting types:
 struct ObjectId  { backend: Backend, bucket: String, object_path: String }
 struct BlockId   { object: ObjectId, offset: u64, block_size: u32, version: Version }
 struct WorkerDiscovery { topology_token: u64, state_token: u64, valid_for_ms: u64,
+                         zone_affinity: bool, client_zone: Option<String>,
                          workers: Vec<DiscoveredWorker> }
 struct DiscoveredWorker { member: WorkerMember, state: InstanceState }
 struct WorkerMember { worker_id: String, zone: Option<String>, retired: bool }
@@ -367,12 +363,12 @@ payload, and a `u64` value above 2^32.
 
 ```json
 {
-  "control_schema_version": 6,
+  "control_schema_version": 7,
   "min_control_schema_version": 6,
   "vectors": [
     { "name": "control.object_stat.large_size",
       "note": "A size above 2^32 — decoders that read u32 will silently truncate here",
-      "hex": "544c010000000000000000030000002002000b00000000f2052a010000000a0000000000000030783844414243444546" }
+      "hex": "544c010000000000000000030000002007000900000000f2052a010000000a0000000000000030783844414243444546" }
   ]
 }
 ```
@@ -392,20 +388,23 @@ If that produces a diff, the wire format changed. Bump
 `CONTROL_SCHEMA_VERSION` when the change is not backward compatible, update the
 other clients, and commit the regenerated vectors in the same change.
 
-## Persistent membership and typed failures (schema 6)
+## Persistent membership and typed failures
 
-The single supported control schema uses `MembershipQuery` (tag 4) and
-`MembershipList` (tag 5) for topology, instance availability and freshness.
+Both schemas use `MembershipQuery` (tag 4) and `MembershipList` (tag 5) for
+topology, instance availability and freshness.
 `NodeStatusHeartbeat` (tag 7) reports the process and `NodeStatusAck` (tag 17)
-returns acceptance and serving permission. There is no capability negotiation
-or membership-mode field. Incompatible schemas are rejected explicitly.
+returns acceptance and serving permission.
+
+In schema 7, `zone_affinity: bool` and `client_zone: Option<String>` follow
+`valid_for_ms` and precede the Worker list. Schema 6 omits both hints. The
+Coordinator can omit a zone hint when the Pod IP cannot be resolved or the
+reply would exceed the frame limit. Hints do not affect membership tokens.
 
 A discovered worker contains `WorkerMember` (`worker_id: String`,
 `zone: Option<String>`, `retired: bool`) followed by `InstanceState`: Offline=0,
 Conflict=1, Serving=2. Serving carries `instance_id: String`, then
-`address: String`. The view contains `topology_token`, `state_token`,
-`valid_for_ms` and the workers. Tokens are opaque equality values; address and
-lease changes do not change logical ownership. `valid_for_ms` schedules background
+`address: String`. `client_zone` is capped at 256 UTF-8 bytes. Tokens are opaque
+equality values. `valid_for_ms` schedules background
 refresh, bounded by the client TTL and 30 seconds. Each block read uses one discovery snapshot
 and ranks up to `replicas_k` logical candidates (default one), skipping offline
 or conflicted candidates and advancing after retryable failures. A reused

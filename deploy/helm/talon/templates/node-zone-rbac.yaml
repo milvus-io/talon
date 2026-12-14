@@ -1,4 +1,5 @@
 {{- if .Values.multiAz.enabled }}
+{{- if or .Values.worker.enabled .Values.multiAz.clientServiceAccounts }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -27,4 +28,27 @@ subjects:
     name: {{ required "clientServiceAccounts[].name is required" .name | quote }}
     namespace: {{ required "clientServiceAccounts[].namespace is required" .namespace | quote }}
   {{- end }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-coordinator-topology-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-coordinator-topology-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-coordinator-topology-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-coordinator
+    namespace: {{ .Release.Namespace }}
 {{- end }}

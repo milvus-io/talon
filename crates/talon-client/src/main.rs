@@ -13,10 +13,14 @@
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use talon_core::{BlockId, CachePlacementTable, NamespaceId, NodeRole, ObjectId, Version};
+use talon_cache_client::{
+    membership_cache::MembershipCache, ConnectionPool, CoordinatorClient, ZonePolicy,
+};
+use talon_core::worker_membership::InstanceState;
+use talon_core::{BlockId, NamespaceId, ObjectId, Version};
 use talon_transport::data::{self, RangeRequest};
 use talon_transport::frame::{Flags, HEADER_LEN};
-use talon_transport::{codec, ControlMessage, FrameHeader};
+use talon_transport::FrameHeader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -181,11 +185,15 @@ async fn run_load(
             block_size,
         })
         .collect::<Vec<_>>();
-    let coordinator = talon_cache_client::CoordinatorClient::new(coordinator);
+    let coordinator = CoordinatorClient::new(coordinator);
     let reader = talon_cache_client::BlockReader::new(
         coordinator,
         std::sync::Arc::new(talon_cache_client::PlacementCache::new(30_000)),
         1,
+    )
+    .with_zone_policy(
+        ZonePolicy::from_env().map_err(anyhow::Error::msg)?,
+        std::sync::Arc::new(talon_cache_client::NoopZoneReadObserver),
     );
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -250,23 +258,29 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         return run_load(command, &args.coordinator, namespace).await;
     }
     if args.membership_only {
-        let mut nodes = membership_lookup(&args.coordinator, &namespace)
-            .await?
-            .nodes;
-        nodes.sort_by(|left, right| {
-            left.address
-                .cmp(&right.address)
-                .then_with(|| left.id.0.cmp(&right.id.0))
-        });
-        for node in nodes {
-            if node.role == NodeRole::Worker {
-                let address = if node.address.is_empty() {
-                    "unavailable"
-                } else {
-                    &node.address
+        let view = CoordinatorClient::new(&args.coordinator)
+            .discovery_with_namespace(&namespace)
+            .await?;
+        let mut members = view
+            .workers
+            .into_iter()
+            .filter(|worker| !worker.member.retired)
+            .map(|worker| {
+                let address = match worker.state {
+                    InstanceState::Serving { address, .. } => address,
+                    InstanceState::Offline | InstanceState::Conflict => String::new(),
                 };
-                println!("member {} {}", node.id, address);
-            }
+                (address, worker.member.worker_id)
+            })
+            .collect::<Vec<_>>();
+        members.sort();
+        for (address, id) in members {
+            let address = if address.is_empty() {
+                "unavailable"
+            } else {
+                &address
+            };
+            println!("member {id} {address}");
         }
         return Ok(());
     }
@@ -286,25 +300,26 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         Version::new(PLACEHOLDER_VERSION),
     );
 
+    let zone_policy = ZonePolicy::from_env().map_err(anyhow::Error::msg)?;
     let worker_addr = match args.worker {
         Some(worker) => {
+            if zone_policy.affinity_override() == Some(true) {
+                return Err(unavailable(
+                    "cannot verify zone affinity for a direct worker".into(),
+                ));
+            }
             tracing::info!(worker_addr = %worker, "using direct worker");
             worker
         }
         None => {
-            let membership = membership_lookup(&args.coordinator, &namespace).await?;
-            let placement = CachePlacementTable::new(&membership.nodes);
-            let owner = placement
-                .primary(&block)
-                .ok_or_else(|| unavailable("no registered worker owns this block".into()))?;
-            tracing::info!(owner = %owner.id, "resolved owner");
-            if owner.address.is_empty() {
-                return Err(unavailable(format!(
-                    "worker {} is offline or has conflicting instances",
-                    owner.id
-                )));
-            }
-            let worker_addr = owner.address.clone();
+            let view = CoordinatorClient::new(&args.coordinator)
+                .discovery_with_namespace(&namespace)
+                .await?;
+            let snapshot = MembershipCache::new(30_000)
+                .with_zone_policy(zone_policy)
+                .replace_from_discovery(view, Instant::now(), &ConnectionPool::new())
+                .await;
+            let worker_addr = snapshot.owner(&block)?.addr().to_owned();
             tracing::info!(%worker_addr, "resolved worker address");
             worker_addr
         }
@@ -348,68 +363,12 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct CliMembership {
-    // Logical members remain present even when their serving address is absent.
-    nodes: Vec<talon_core::NodeInfo>,
-}
-
 fn unavailable(message: String) -> anyhow::Error {
     talon_transport::DataPlaneError {
         code: talon_transport::DataErrorCode::Unavailable,
         message,
     }
     .into()
-}
-
-/// Resolve the published membership for this one-shot CLI operation.
-async fn membership_lookup(
-    coordinator: &str,
-    namespace: &NamespaceId,
-) -> anyhow::Result<CliMembership> {
-    use talon_core::worker_membership::InstanceState;
-    match request_control(coordinator, &ControlMessage::MembershipQuery {}, namespace).await? {
-        ControlMessage::MembershipList { view } => {
-            let nodes = view
-                .workers
-                .into_iter()
-                .filter(|w| !w.member.retired)
-                .map(|worker| talon_core::NodeInfo {
-                    id: talon_core::NodeId::new(worker.member.worker_id),
-                    address: match worker.state {
-                        InstanceState::Serving { address, .. } => address,
-                        InstanceState::Offline | InstanceState::Conflict => String::new(),
-                    },
-                    role: NodeRole::Worker,
-                })
-                .collect();
-            Ok(CliMembership { nodes })
-        }
-        other => anyhow::bail!("unexpected membership reply: {other:?}"),
-    }
-}
-
-/// Send a control request over a fresh connection and read one reply.
-async fn request_control(
-    addr: &str,
-    msg: &ControlMessage,
-    namespace: &NamespaceId,
-) -> anyhow::Result<ControlMessage> {
-    let mut stream = TcpStream::connect(addr).await?;
-    let mut buf = codec::encode(0, msg)?;
-    talon_transport::envelope::outbound_namespace(&mut buf, addr, namespace)?;
-    stream.write_all(&buf).await?;
-    stream.flush().await?;
-
-    let mut header_buf = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header_buf).await?;
-    let header = FrameHeader::decode(&header_buf)?;
-    let mut payload = vec![0u8; header.length as usize];
-    stream.read_exact(&mut payload).await?;
-    let mut full = Vec::with_capacity(HEADER_LEN + payload.len());
-    full.extend_from_slice(&header_buf);
-    full.extend_from_slice(&payload);
-    let (_h, reply) = codec::decode(&full)?;
-    Ok(reply)
 }
 
 /// Send a `RangeRequest` to a worker and read the raw response bytes.

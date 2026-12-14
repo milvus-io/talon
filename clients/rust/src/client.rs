@@ -175,7 +175,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Override all AZ environment settings and automatic discovery for this client.
+    /// Override AZ environment settings for this client. An absent zone may
+    /// still come from the Coordinator.
     /// Passing the default options explicitly disables affinity.
     pub fn with_zone_options(mut self, options: crate::ZoneOptions) -> Self {
         self.zone_options = Some(options);
@@ -192,11 +193,13 @@ impl ClientBuilder {
             max_in_flight_block_reads,
             zone_options,
         } = self;
-        let zone_options = match zone_options {
-            Some(options) => options,
-            None => crate::ZoneOptions::from_env()?,
+        let zone_policy = match zone_options {
+            Some(options) => {
+                options.validate()?;
+                talon_cache_client::ZonePolicy::explicit(options.zone, options.affinity)
+            }
+            None => talon_cache_client::ZonePolicy::from_env().map_err(Error::InvalidArgument)?,
         };
-        zone_options.validate()?;
         if coordinator.is_empty() {
             return Err(Error::InvalidArgument(
                 "coordinator must be non-empty".into(),
@@ -229,9 +232,8 @@ impl ClientBuilder {
                 max_idle_per_addr,
                 DEFAULT_IDLE_TTL,
             )))
-            .with_zone_affinity(
-                zone_options.zone,
-                zone_options.affinity,
+            .with_zone_policy(
+                zone_policy,
                 Arc::new(talon_cache_client::NoopZoneReadObserver),
             );
         Ok(Client {
@@ -1036,6 +1038,7 @@ mod tests {
                     frame.extend_from_slice(&payload);
                     let (_, request) = talon_transport::decode(&frame).unwrap();
                     let response = match request {
+                        ControlMessage::MembershipQuery {} => membership_fixture::plain(vec![]),
                         ControlMessage::StatObject { .. } => ControlMessage::ObjectStat {
                             size: 8192,
                             version: "test-version".into(),

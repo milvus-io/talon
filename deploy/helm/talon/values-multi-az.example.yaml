@@ -11,7 +11,7 @@ worker:
     storageClass: talon-local
 multiAz:
   enabled: true
+  # Optional scheduling allowlist. Use [] to let Kubernetes discover zones.
   zones: [zone-a, zone-b, zone-c]
-  clientServiceAccounts:
-    - name: talon-gateway
-      namespace: talon
+  # Uncomment to require Kubernetes 1.30+ and enforce hard zone spread.
+  # strictSpread: true

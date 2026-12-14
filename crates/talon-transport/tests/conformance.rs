@@ -22,6 +22,17 @@ use std::process::Command;
 
 const COMMITTED: &str = include_str!("conformance_vectors.json");
 
+// Byte-exact MembershipList vectors from the v0.4.0 release.
+const RELEASED_MEMBERSHIP_LIST: &str = "544c010000000000000000070000006306000500000001000000000000000200000000000000f40100000000000001000000000000000800000000000000776f726b65722d610000020000000a00000000000000696e7374616e63652d610d0000000000000031302e302e302e313a37303031";
+const RELEASED_MEMBERSHIP_INSTANCES: &str = "544c010000000000000000000000007f06000500000007000000000000000900000000000000f401000000000000020000000000000007000000000000006f66666c696e650101000000000000007a000000000006000000000000006f6e6c696e65000002000000090000000000000070726f636573732d320e000000000000003132372e302e302e313a37303031";
+
+fn unhex(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
 /// Regenerate the vectors with the current code and compare to the committed
 /// file.
 #[test]
@@ -98,11 +109,36 @@ fn vectors_decode_back_to_the_expected_messages() {
             .unwrap_or_else(|| panic!("vector {name} missing"))["hex"]
             .as_str()
             .expect("hex string");
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex"))
-            .collect()
+        unhex(hex)
     };
+
+    for (name, hex, zone) in [
+        ("control.membership_list", RELEASED_MEMBERSHIP_LIST, None),
+        (
+            "control.membership_instances",
+            RELEASED_MEMBERSHIP_INSTANCES,
+            Some("z"),
+        ),
+    ] {
+        let released = unhex(hex);
+        assert_eq!(find(&format!("{name}_v6")), released);
+        let (header, message) = codec::decode(&find(name)).unwrap();
+        assert_eq!(
+            codec::encode_for_schema(header.request_id, &message, 6).unwrap(),
+            released
+        );
+        let ControlMessage::MembershipList { mut view } = message else {
+            panic!("expected membership discovery");
+        };
+        assert_eq!(view.zone_affinity, zone.is_some());
+        assert_eq!(view.client_zone.as_deref(), zone);
+        view.zone_affinity = false;
+        view.client_zone = None;
+        assert_eq!(
+            codec::decode(&released).unwrap().1,
+            ControlMessage::MembershipList { view }
+        );
+    }
 
     // A control message decodes to the values the generator encoded.
     let bytes = find("control.object_stat.large_size");

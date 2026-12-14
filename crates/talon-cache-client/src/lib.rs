@@ -17,6 +17,7 @@ pub mod pool;
 pub mod range_stream;
 pub mod read_plan;
 pub mod worker_client;
+mod zone;
 
 pub use block_reader::{BlockReadError, BlockReader, FileView};
 pub use coordinator_client::{
@@ -31,6 +32,7 @@ pub use pool::{ConnectionPool, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT}
 pub use range_stream::{CacheReadError, RangeChunkStream, DEFAULT_TRANSFER_CHUNK_BYTES};
 pub use read_plan::{iter_read, plan_read, BlockSegment, ReadPlan};
 pub use worker_client::{WorkerClient, WorkerError, WorkerLoadError, WriteClient};
+pub use zone::ZonePolicy;
 
 #[cfg(test)]
 #[path = "../../talon-transport/tests/support/membership.rs"]

@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Reusable coordinator and worker data-plane client for Talon"
 
 [dependencies]
+talon-backend = { path = "../talon-backend" }
 talon-telemetry.workspace = true
 talon-core = { workspace = true, features = ["dns-cache"] }
 talon-transport.workspace = true

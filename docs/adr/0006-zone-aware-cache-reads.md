@@ -13,20 +13,16 @@ Readers and Workers can move with Kubernetes scheduling; a zone assigned to an
 entire application instance may not describe each Pod. Cache data is read-through,
 so each zone can warm its own working set without cross-zone replication.
 
-The original schema-5 discovery design is superseded by schema 6 persistent
-membership. Current clients do not negotiate older membership messages. This
-record describes the current implementation; historical protocol text is in Git.
+Schema 6 carries persistent membership. Schema 7 adds per-client zone and
+affinity hints. Coordinators serve both schemas during a
+[Coordinator-first rollout](../how-to/rolling-upgrade.md).
 
 ## Decision
 
 ### Persistent zone identity
 
-Worker/Gateway startup and default SDK construction use `TALON_ZONE` when
-provided, otherwise a Kubernetes Node label lookup using `TALON_NODE_NAME` and
-`get nodes` permission. Rust/C/Python reuse the backend resolver; Java uses an
-equivalent authenticated HTTPS lookup. Missing metadata yields an unknown zone
-without disabling affinity. FUSE requires explicit zone configuration; explicit
-Rust/Java `ZoneOptions` bypass environment settings and automatic discovery.
+Workers resolve their zone at startup from `TALON_ZONE` or a Kubernetes Node
+lookup using `TALON_NODE_NAME` and `get nodes` permission.
 
 A Worker's logical ID and zone live in `MemberRegistry`, independent of leased
 instance health. Registering the same ID with a different zone fails. An operator
@@ -37,7 +33,10 @@ removes it from that topology. Availability-only updates do not change placement
 
 ### Strict local placement
 
-Affinity remains opt-in for compatibility with existing global deployments.
+The Coordinator can advertise affinity and infer reader zones from the TCP peer
+Pod IP. Explicit reader settings override schema-7 membership hints. See
+[zone discovery](../operations/zone-affinity.md#configuration-and-discovery)
+for precedence, optional legacy lookup and network requirements.
 With affinity enabled, READ and LOAD rank retained members in the reader's zone.
 Unknown zones and absent local membership fail closed. Offline or
 conflicting owners remain in placement and return an availability error; they do
@@ -55,9 +54,8 @@ membership and local read-through do not guarantee durable replicas.
 ### Kubernetes deployment and observability
 
 Spread Coordinators and Workers over the intended zones, with an HA state backend.
-The Helm multi-AZ mode validates replicas, constrains nodes to an explicit zone
-list and uses hard topology spread with `minDomains`. Worker and Gateway zone
-lookup permissions are independent of the Coordinator's chosen state backend.
+Both HA backends use the same read-only Coordinator topology grant. See the
+[Helm scheduling policy](../../deploy/helm/talon/README.md#multi-az-deployments).
 
 Gateway sidecars keep the consumer hop on loopback. For centralized Gateways,
 Kubernetes topology-aware Service preferences do not guarantee locality. Strict

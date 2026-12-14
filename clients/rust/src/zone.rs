@@ -1,9 +1,8 @@
 //! Shared deployment configuration used by the Rust, C, and Python SDKs.
 use crate::Error;
 
-/// Per-client AZ routing. Defaults are read from the environment at build time.
-/// Without `TALON_ZONE`, discover the node zone using the same resolver as
-/// Worker/Gateway. Explicit builder options bypass environment and discovery.
+/// Per-client AZ overrides. Coordinator discovery can supply an unset zone.
+/// Use [`Self::from_env`] to resolve standalone options from the environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZoneOptions {
     /// Reader zone, using the same spelling as Worker membership.

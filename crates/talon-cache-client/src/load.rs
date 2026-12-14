@@ -475,7 +475,8 @@ mod tests {
                     let mut frame = bytes.to_vec();
                     frame.extend_from_slice(&payload);
                     let (operation, response) = if header.msg_type == MsgType::Control {
-                        let (_, message) = codec::decode_request(&frame).unwrap();
+                        let (schema, message, _) =
+                            codec::decode_request_parts(&header, &payload).unwrap();
                         let (operation, reply) = match message {
                             ControlMessage::MembershipQuery {} => {
                                 ("discovery", crate::membership_fixture::plain(vec![node]))
@@ -509,7 +510,18 @@ mod tests {
                             ),
                             other => panic!("unexpected request: {other:?}"),
                         };
-                        (operation, codec::encode(header.request_id, &reply).unwrap())
+                        assert_eq!(
+                            schema,
+                            if matches!(operation, "load" | "batch") {
+                                6
+                            } else {
+                                7
+                            }
+                        );
+                        (
+                            operation,
+                            codec::encode_for_schema(header.request_id, &reply, schema).unwrap(),
+                        )
                     } else {
                         let request = if header.msg_type == MsgType::GetVersionedRangeNamespace {
                             let (_, scoped) =
@@ -1297,6 +1309,82 @@ mod tests {
         }
         offsets.sort_unstable();
         assert_eq!(offsets, (0..17).map(|n| n * 8).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn loads_recover_when_periodic_discovery_adds_a_local_worker() {
+        use talon_core::NamespaceId;
+        use talon_transport::ZonedNodeInfo;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = reader(listener.local_addr().unwrap().to_string(), &[]);
+        let remote = worker("remote", Duration::ZERO, true).await;
+        let local = worker("local", Duration::ZERO, true).await;
+        let member = |worker: &Worker| ZonedNodeInfo {
+            info: worker.node.clone(),
+            zone: Some(worker.node.id.0.clone()),
+        };
+        let deadline = Duration::from_secs(3);
+        let (mut socket, _) = tokio::time::timeout(deadline, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let file = FileView {
+            object: &object(),
+            version: &Version::new("v1"),
+            size: 8,
+            block_size: 8,
+        };
+        let files = std::slice::from_ref(&file);
+        let namespace = NamespaceId::Unattributed;
+        for (workers, available) in [
+            (vec![member(&remote)], false),
+            (vec![member(&local), member(&remote)], true),
+        ] {
+            let (id, query) = tokio::time::timeout(deadline, receive(&mut socket))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(query, ControlMessage::MembershipQuery {});
+            let topology_token = workers.len() as u64;
+            let ControlMessage::MembershipList { mut view } =
+                crate::membership_fixture::zoned(workers)
+            else {
+                unreachable!()
+            };
+            view.topology_token = topology_token;
+            view.zone_affinity = true;
+            view.client_zone = Some("local".into());
+            view.valid_for_ms = 100;
+            socket
+                .write_all(&codec::encode(id, &ControlMessage::MembershipList { view }).unwrap())
+                .await
+                .unwrap();
+            tokio::time::timeout(deadline, async {
+                reader.membership_snapshot().await.unwrap();
+                while reader.has_serving_workers() != available {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let load = reader.load(&file, 0, &namespace).await;
+            let batch = reader.batch_load(files, 0, &namespace).await;
+            if available {
+                assert_eq!(load.unwrap().blocks, 1);
+                assert_eq!(batch.unwrap()[0].blocks, 1);
+            } else {
+                assert!(matches!(
+                    load,
+                    Err(LoadError::Placement(BlockReadError::NoOwners))
+                ));
+                assert!(matches!(batch, Err(LoadError::Batch { source, .. })
+                    if matches!(*source, LoadError::Placement(BlockReadError::NoOwners))));
+            }
+        }
+        assert!(remote.requests.lock().unwrap().is_empty());
+        assert_eq!(local.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

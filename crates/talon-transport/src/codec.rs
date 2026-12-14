@@ -9,7 +9,9 @@
 //! remaining bytes, and deserializes. Unknown or newer message shapes surface a
 //! [`CodecError`] rather than panicking.
 
+use bincode::Options;
 use serde::{Deserialize, Serialize};
+use talon_core::worker_membership::{DiscoveredWorker, WorkerDiscovery, MAX_CLIENT_ZONE_BYTES};
 use talon_core::{
     BlockId, NodeId, NodeInfo, NodeStatus, NodeStatusError, ObjectId, MAX_NODE_STATUS_BYTES,
 };
@@ -21,10 +23,12 @@ use crate::frame::{FrameError, FrameHeader, MsgType, HEADER_LEN};
 /// Bumped when [`ControlMessage`] changes in an incompatible way. Carried in
 /// the envelope so a peer can reject a mismatched schema instead of
 /// misinterpreting bytes.
-pub const CONTROL_SCHEMA_VERSION: u16 = 6;
+pub const CONTROL_SCHEMA_VERSION: u16 = 7;
 
 /// Oldest control schema this build can decode.
-pub const MIN_CONTROL_SCHEMA_VERSION: u16 = CONTROL_SCHEMA_VERSION;
+pub const MIN_CONTROL_SCHEMA_VERSION: u16 = 6;
+
+const MEMBERSHIP_LIST_TAG: u32 = 5;
 
 /// A single control-plane message.
 ///
@@ -64,9 +68,7 @@ pub enum ControlMessage {
     /// Client → coordinator: persistent logical members and their live instances.
     MembershipQuery {},
     /// Coordinator → client: topology, availability, zones and discovery freshness.
-    MembershipList {
-        view: talon_core::worker_membership::WorkerDiscovery,
-    },
+    MembershipList { view: WorkerDiscovery },
     /// Generic acknowledgement / error reply.
     Ack {
         /// True on success; false carries `detail`.
@@ -267,9 +269,11 @@ pub struct ZonedNodeInfo {
 }
 
 impl ControlMessage {
-    /// Schema for the single supported control contract.
+    /// Oldest supported schema with a wire representation of this message.
+    ///
+    /// A schema 6 membership reply omits client zone hints.
     pub fn minimum_schema(&self) -> u16 {
-        CONTROL_SCHEMA_VERSION
+        MIN_CONTROL_SCHEMA_VERSION
     }
 }
 
@@ -278,9 +282,18 @@ impl ControlMessage {
 /// Wraps a [`ControlMessage`] with the schema version so the receiver can
 /// reject an incompatible schema before trusting the payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Envelope {
+struct Envelope<M = ControlMessage> {
     schema: u16,
-    message: ControlMessage,
+    message: M,
+}
+
+/// Released schema 6 membership body, excluding the enum tag.
+#[derive(Serialize, Deserialize)]
+struct MembershipListV6<Workers> {
+    topology_token: u64,
+    state_token: u64,
+    valid_for_ms: u64,
+    workers: Workers,
 }
 
 /// Errors from control-message encode/decode.
@@ -289,6 +302,9 @@ pub enum CodecError {
     /// Batch LOAD exceeds its count or byte limit, or contains no assignments.
     #[error("invalid batch load: {0}")]
     InvalidBatchLoad(String),
+    /// The advertised client zone exceeded its byte limit.
+    #[error("client zone exceeds {MAX_CLIENT_ZONE_BYTES} UTF-8 bytes")]
+    ClientZoneTooLong,
     /// The framing header was invalid.
     #[error("frame error: {0}")]
     Frame(#[from] FrameError),
@@ -310,6 +326,14 @@ pub enum CodecError {
         got: u16,
         /// Schema version this build supports.
         ours: u16,
+    },
+    /// A reply used a supported schema other than the request's schema.
+    #[error("control reply schema mismatch: expected {expected}, got {got}")]
+    ReplySchemaMismatch {
+        /// Schema selected for the request.
+        expected: u16,
+        /// Schema carried by the reply.
+        got: u16,
     },
     /// The selected schema predates the requested message.
     #[error("control message requires schema {required}, but schema {selected} was selected")]
@@ -337,12 +361,36 @@ pub enum CodecError {
 
 /// Encode a control message into `header || bincode(envelope)`.
 pub fn encode(request_id: u32, message: &ControlMessage) -> Result<Vec<u8>, CodecError> {
-    encode_for_schema(request_id, message, message.minimum_schema())
+    encode_for_schema(request_id, message, CONTROL_SCHEMA_VERSION)
+}
+
+/// Encode a reply, reserving the membership frame budget before including an
+/// optional client zone. A previously admitted registry can fill that budget.
+pub fn encode_reply(request_id: u32, message: ControlMessage) -> Result<Vec<u8>, CodecError> {
+    encode_reply_for_schema(request_id, message, CONTROL_SCHEMA_VERSION)
+}
+
+/// Encode a reply in the request's schema, fitting optional hints to the frame budget.
+pub fn encode_reply_for_schema(
+    request_id: u32,
+    mut message: ControlMessage,
+    schema: u16,
+) -> Result<Vec<u8>, CodecError> {
+    let frame = encode_for_schema(request_id, &message, schema)?;
+    if schema >= 7 && frame.len() - HEADER_LEN > crate::MAX_CONTROL_PAYLOAD_LEN as usize {
+        if let ControlMessage::MembershipList { view } = &mut message {
+            if view.client_zone.take().is_some() {
+                return encode_for_schema(request_id, &message, schema);
+            }
+        }
+    }
+    Ok(frame)
 }
 
 /// Encode with an explicitly selected supported schema.
 ///
-/// Incompatible schemas are rejected before serializing any message.
+/// Incompatible schemas are rejected before serializing any message. Schema 6
+/// membership lists omit the zone affinity policy and client zone.
 pub fn encode_for_schema(
     request_id: u32,
     message: &ControlMessage,
@@ -350,11 +398,21 @@ pub fn encode_for_schema(
 ) -> Result<Vec<u8>, CodecError> {
     validate_schema(schema, CONTROL_SCHEMA_VERSION)?;
     validate_message(message, schema)?;
-    let env = Envelope {
-        schema,
-        message: message.clone(),
+    let body = match message {
+        ControlMessage::MembershipList { view } if schema == 6 => bincode::serialize(&Envelope {
+            schema,
+            message: (
+                MEMBERSHIP_LIST_TAG,
+                MembershipListV6 {
+                    topology_token: view.topology_token,
+                    state_token: view.state_token,
+                    valid_for_ms: view.valid_for_ms,
+                    workers: view.workers.as_slice(),
+                },
+            ),
+        })?,
+        _ => bincode::serialize(&Envelope { schema, message })?,
     };
-    let body = bincode::serialize(&env)?;
     let header = FrameHeader::new(MsgType::Control, request_id, body.len() as u32);
     let mut buf = Vec::with_capacity(HEADER_LEN + body.len() + crate::envelope::outbound_reserve());
     buf.extend_from_slice(&header.encode());
@@ -374,20 +432,61 @@ pub fn decode(buf: &[u8]) -> Result<(FrameHeader, ControlMessage), CodecError> {
 /// Decode a request; v2 responses deliberately use the original decode API.
 pub fn decode_request(buf: &[u8]) -> Result<(FrameHeader, ControlMessage), CodecError> {
     let header = FrameHeader::decode(buf)?;
+    let (_, message, _) = decode_request_parts(&header, &buf[HEADER_LEN..])?;
+    Ok((header, message))
+}
+
+/// Decode a framed request's payload into its control schema, message and routing metadata.
+///
+/// The header must already have been validated by the frame reader.
+pub fn decode_request_parts(
+    header: &FrameHeader,
+    payload: &[u8],
+) -> Result<(u16, ControlMessage, crate::envelope::Metadata), CodecError> {
     if header.msg_type != MsgType::Control {
         return Err(CodecError::NotControl(header.msg_type));
     }
-    if header.version == 1 {
-        return decode(buf);
+    if header.version == 1 && payload.len() != header.length as usize {
+        return Err(CodecError::LengthMismatch {
+            declared: header.length as usize,
+            actual: payload.len(),
+        });
     }
-    let (_, business) = crate::envelope::decode(&header, &buf[HEADER_LEN..])?;
-    decode_business(header, business, CONTROL_SCHEMA_VERSION)
+    let (metadata, business) = crate::envelope::decode(header, payload)?;
+    let schema = body_schema(business, CONTROL_SCHEMA_VERSION)?;
+    let message = decode_business(business, schema)?;
+    Ok((schema, message, metadata))
 }
 
-/// Read the schema after the caller has validated a request with `decode_request`.
+/// Read the supported schema from a valid request frame and metadata envelope.
+///
+/// This does not decode or validate the control message.
 pub fn request_schema(header: &FrameHeader, payload: &[u8]) -> Result<u16, CodecError> {
+    if header.msg_type != MsgType::Control {
+        return Err(CodecError::NotControl(header.msg_type));
+    }
     let (_, business) = crate::envelope::decode(header, payload)?;
-    peek_schema(business)
+    body_schema(business, CONTROL_SCHEMA_VERSION)
+}
+
+/// Decode a reply in the schema selected for its request.
+///
+/// The frame reader must already have validated the header. Replies carry a
+/// raw control body even on frame versions that attach metadata to requests.
+pub fn decode_reply_parts(
+    header: &FrameHeader,
+    body: &[u8],
+    expected_schema: u16,
+) -> Result<ControlMessage, CodecError> {
+    validate_control_body(header, body)?;
+    let schema = body_schema(body, CONTROL_SCHEMA_VERSION)?;
+    if schema != expected_schema {
+        return Err(CodecError::ReplySchemaMismatch {
+            expected: expected_schema,
+            got: schema,
+        });
+    }
+    decode_business(body, schema)
 }
 
 fn decode_with_max_schema(
@@ -395,33 +494,65 @@ fn decode_with_max_schema(
     max_schema: u16,
 ) -> Result<(FrameHeader, ControlMessage), CodecError> {
     let header = FrameHeader::decode(buf)?;
+    let body = &buf[HEADER_LEN..];
+    validate_control_body(&header, body)?;
+    let schema = body_schema(body, max_schema)?;
+    Ok((header, decode_business(body, schema)?))
+}
+
+fn validate_control_body(header: &FrameHeader, body: &[u8]) -> Result<(), CodecError> {
     if header.msg_type != MsgType::Control {
         return Err(CodecError::NotControl(header.msg_type));
     }
     let declared = header.length as usize;
-    let body = &buf[HEADER_LEN..];
     if body.len() != declared {
         return Err(CodecError::LengthMismatch {
             declared,
             actual: body.len(),
         });
     }
-    decode_business(header, body, max_schema)
+    Ok(())
 }
 
-fn decode_business(
-    header: FrameHeader,
-    body: &[u8],
-    max_schema: u16,
-) -> Result<(FrameHeader, ControlMessage), CodecError> {
+fn body_schema(body: &[u8], max_schema: u16) -> Result<u16, CodecError> {
     // The schema is the first field in the fixed-int bincode envelope. Check it
     // before deserializing the message so an older peer rejects a newer enum
     // shape cleanly rather than reporting a misleading bincode failure.
     let schema = peek_schema(body)?;
     validate_schema(schema, max_schema)?;
-    let env: Envelope = bincode::deserialize(body)?;
-    validate_message(&env.message, env.schema)?;
-    Ok((header, env.message))
+    Ok(schema)
+}
+
+fn decode_business(body: &[u8], schema: u16) -> Result<ControlMessage, CodecError> {
+    let message = if body[2..].starts_with(&MEMBERSHIP_LIST_TAG.to_le_bytes()) {
+        // Require the selected layout to consume the entire membership body.
+        // The legacy bincode decoder permits trailing bytes on other variants.
+        let options = bincode::options()
+            .with_fixint_encoding()
+            .reject_trailing_bytes();
+        if schema == 6 {
+            let env: Envelope<(u32, MembershipListV6<Vec<DiscoveredWorker>>)> =
+                options.deserialize(body)?;
+            let (_, view) = env.message;
+            ControlMessage::MembershipList {
+                view: WorkerDiscovery {
+                    topology_token: view.topology_token,
+                    state_token: view.state_token,
+                    valid_for_ms: view.valid_for_ms,
+                    zone_affinity: false,
+                    client_zone: None,
+                    workers: view.workers,
+                },
+            }
+        } else {
+            options.deserialize::<Envelope>(body)?.message
+        }
+    } else {
+        let env: Envelope = bincode::deserialize(body)?;
+        env.message
+    };
+    validate_message(&message, schema)?;
+    Ok(message)
 }
 
 fn peek_schema(body: &[u8]) -> Result<u16, CodecError> {
@@ -451,6 +582,17 @@ fn validate_message(message: &ControlMessage, schema: u16) -> Result<(), CodecEr
             required,
             selected: schema,
         });
+    }
+    if schema >= 7 {
+        if let ControlMessage::MembershipList { view } = message {
+            if view
+                .client_zone
+                .as_ref()
+                .is_some_and(|zone| zone.len() > MAX_CLIENT_ZONE_BYTES)
+            {
+                return Err(CodecError::ClientZoneTooLong);
+            }
+        }
     }
     if let ControlMessage::BatchLoad { blocks } = message {
         if blocks.is_empty() || blocks.len() > MAX_BATCH_LOAD_BLOCKS {
@@ -626,8 +768,8 @@ mod tests {
                 peek_schema(&frame[HEADER_LEN..]).unwrap(),
                 CONTROL_SCHEMA_VERSION
             );
-            assert!(decode_with_max_schema(&frame, 5).is_err());
-            for schema in [0, 1, 2, 3, 4, 5, 7] {
+            assert!(decode_with_max_schema(&frame, CONTROL_SCHEMA_VERSION - 1).is_err());
+            for schema in [0, 1, 2, 3, 4, 5, 8] {
                 assert!(matches!(
                     encode_for_schema(1, &message, schema),
                     Err(CodecError::UnsupportedSchema { .. })
@@ -699,7 +841,7 @@ mod tests {
                 + MAX_BATCH_LOAD_BLOCKS as u64 * request.encoded_len().unwrap()
         );
         assert!(matches!(
-            decode_with_max_schema(&encoded, 5),
+            decode_with_max_schema(&encoded, CONTROL_SCHEMA_VERSION - 1),
             Err(CodecError::UnsupportedSchema { .. })
         ));
         let mut huge = request.clone();
@@ -710,7 +852,11 @@ mod tests {
                 encode(1, &message),
                 Err(CodecError::InvalidBatchLoad(_))
             ));
-            let body = bincode::serialize(&Envelope { schema: 6, message }).unwrap();
+            let body = bincode::serialize(&Envelope {
+                schema: CONTROL_SCHEMA_VERSION,
+                message,
+            })
+            .unwrap();
             let mut frame = FrameHeader::new(MsgType::Control, 1, body.len() as u32)
                 .encode()
                 .to_vec();
@@ -882,6 +1028,52 @@ mod tests {
         assert_eq!(decode(&encoded).unwrap().1, message);
         assert_eq!(ControlMessage::MembershipQuery {}.minimum_schema(), 6);
     }
+
+    #[test]
+    fn membership_requires_the_complete_selected_layout() {
+        use talon_core::worker_membership::MemberRegistry;
+
+        let message = ControlMessage::MembershipList {
+            view: WorkerDiscovery::retained(&MemberRegistry::default(), &[]),
+        };
+        for (schema, other) in [(6, 7u16), (7, 6)] {
+            let mut frame = encode_for_schema(1, &message, schema).unwrap();
+            assert_eq!(decode(&frame).unwrap().1, message);
+            frame[HEADER_LEN..HEADER_LEN + 2].copy_from_slice(&other.to_le_bytes());
+            assert!(matches!(decode(&frame), Err(CodecError::Bincode(_))));
+            frame[HEADER_LEN..HEADER_LEN + 2].copy_from_slice(&schema.to_le_bytes());
+            let mut header = FrameHeader::decode(&frame).unwrap();
+            header.length += 1;
+            frame[..HEADER_LEN].copy_from_slice(&header.encode());
+            frame.push(0xff);
+            assert!(matches!(decode(&frame), Err(CodecError::Bincode(_))));
+        }
+    }
+
+    #[test]
+    fn client_zone_length_is_bounded_on_encode_and_decode() {
+        use talon_core::worker_membership::{MemberRegistry, WorkerDiscovery};
+
+        let mut view = WorkerDiscovery::retained(&MemberRegistry::default(), &[]);
+        view.zone_affinity = true;
+        view.client_zone = Some("界".repeat(MAX_CLIENT_ZONE_BYTES / 3 + 1));
+        let message = ControlMessage::MembershipList { view };
+        assert!(matches!(
+            encode(1, &message),
+            Err(CodecError::ClientZoneTooLong)
+        ));
+        let body = bincode::serialize(&Envelope {
+            schema: CONTROL_SCHEMA_VERSION,
+            message,
+        })
+        .unwrap();
+        let mut frame = FrameHeader::new(MsgType::Control, 1, body.len() as u32)
+            .encode()
+            .to_vec();
+        frame.extend(body);
+        assert!(matches!(decode(&frame), Err(CodecError::ClientZoneTooLong)));
+    }
+
     #[tokio::test]
     async fn largest_admitted_discovery_with_maximum_instances_fits_reader_cap() {
         use talon_core::worker_membership::{MemberRegistry, WorkerDiscovery, WorkerMember};
@@ -899,6 +1091,10 @@ mod tests {
                 break;
             }
         }
+        // These additional zone bytes use the remaining admission budget for
+        // the schema-6 registry without changing any logical member IDs.
+        registry.members[0].zone = Some("a".repeat(256));
+        registry.members[1].zone = Some("a".repeat(196));
         registry.validate().unwrap();
         // This population is also below the persistent JSON resource limit;
         // the discovery budget, rather than JSON capacity, bounds it.
@@ -917,9 +1113,19 @@ mod tests {
                 status
             })
             .collect();
-        let view = WorkerDiscovery::retained(&registry, &instances);
+        let mut view = WorkerDiscovery::retained(&registry, &instances);
+        view.zone_affinity = true;
+        view.client_zone = Some("z".repeat(MAX_CLIENT_ZONE_BYTES));
+        let mut without_hint = view.clone();
+        without_hint.client_zone = None;
         let message = ControlMessage::MembershipList { view };
-        let encoded = encode(7, &message).unwrap();
+        let legacy = encode_reply_for_schema(7, message.clone(), 6).unwrap();
+        assert!(legacy.len() - HEADER_LEN <= crate::MAX_CONTROL_PAYLOAD_LEN as usize);
+        assert!(
+            encode(7, &message).unwrap().len() - HEADER_LEN
+                > crate::MAX_CONTROL_PAYLOAD_LEN as usize
+        );
+        let encoded = encode_reply(7, message).unwrap();
         let payload_bytes = encoded.len() - HEADER_LEN;
         assert!(payload_bytes <= crate::MAX_CONTROL_PAYLOAD_LEN as usize);
         assert!(payload_bytes > crate::MAX_CONTROL_PAYLOAD_LEN as usize - 2_000);
@@ -929,6 +1135,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(payload.len(), payload_bytes);
-        assert_eq!(decode(&encoded).unwrap().1, message);
+        assert_eq!(
+            decode(&encoded).unwrap().1,
+            ControlMessage::MembershipList { view: without_hint }
+        );
     }
 }
