@@ -1,0 +1,19 @@
+# OSS-Fuzz project configuration template for Talon.
+#
+# To onboard Talon to https://github.com/google/oss-fuzz, copy this directory
+# to `projects/talon/` in a PR against google/oss-fuzz and replace the
+# placeholder maintainer contact below with active Google-account emails.
+homepage: "https://github.com/milvus-io/talon"
+main_repo: "https://github.com/milvus-io/talon.git"
+language: rust
+primary_contact: "security@zilliz.com"
+auto_ccs: []
+# Example auto_ccs entries (Google-account emails with OSS-Fuzz access):
+# auto_ccs:
+#   - "maintainer-a@example.com"
+#   - "maintainer-b@example.com"
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
+file_github_issue: true

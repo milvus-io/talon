@@ -740,7 +740,8 @@ async fn run_worker(
     let http: Arc<dyn talon_backend::http::HttpClient> = {
         let base: Arc<dyn talon_backend::http::HttpClient> = match origin_uring {
             true => {
-                let mut client = talon_backend::monoio_client::MonoioClient::new()
+                let mut client = talon_backend::monoio_client::MonoioClient::from_env()
+                    .map_err(anyhow::Error::msg)?
                     .with_tls_mode(origin_tls)
                     .with_kernel_tls_capabilities(capabilities)
                     .with_tls_min_version(minimum_tls);
@@ -754,7 +755,7 @@ async fn run_worker(
                 }
                 Arc::new(client)
             }
-            false => Arc::new(ReqwestClient::new()),
+            false => Arc::new(ReqwestClient::from_env().map_err(anyhow::Error::msg)?),
         };
 
         // Seed from the node identity so each worker's jitter is distinct yet
@@ -848,7 +849,8 @@ async fn run_worker(
     // Request-owned Broker URLs are unknown at startup. Always keep acquisition
     // separate from origin-transfer retries and their shorter deadlines.
     // Discovery and refresh run on Tokio, outside the native origin ring.
-    let exchange_http: Arc<dyn talon_backend::HttpClient> = Arc::new(ReqwestClient::new());
+    let exchange_http: Arc<dyn talon_backend::HttpClient> =
+        Arc::new(ReqwestClient::from_env().map_err(anyhow::Error::msg)?);
     let explicitly_configured = cfg.has_legacy_credentials()
         || azure_sas_from_env().is_some()
         || gcs_bearer_from_env().is_some();

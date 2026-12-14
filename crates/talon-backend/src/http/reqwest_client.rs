@@ -62,6 +62,26 @@ impl ReqwestClient {
         Self { inner }
     }
 
+    /// Build a client that also trusts PEM root certificates from `SSL_CERT_FILE`
+    /// when configured, failing fast if the configured bundle cannot be loaded.
+    pub fn from_env() -> Result<Self, String> {
+        let extra_roots = super::load_env_ca_certificates()?;
+        let mut builder = reqwest::Client::builder()
+            .dns_resolver(super::dns::DnsResolver::shared())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_BACKSTOP_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        for cert in extra_roots {
+            let parsed = reqwest::Certificate::from_der(cert.as_ref())
+                .map_err(|err| format!("invalid CA certificate in SSL_CERT_FILE: {err}"))?;
+            builder = builder.add_root_certificate(parsed);
+        }
+        let inner = builder
+            .build()
+            .map_err(|err| format!("reqwest client initialization failed: {err}"))?;
+        Ok(Self { inner })
+    }
+
     /// Build over a pre-configured [`reqwest::Client`] (timeouts, proxies, etc.).
     pub fn with_client(inner: reqwest::Client) -> Self {
         Self { inner }

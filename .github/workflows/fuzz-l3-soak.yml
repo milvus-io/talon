@@ -1,0 +1,106 @@
+name: Fuzz L3 Soak (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Talon runtime mode (native enforces io_uring + kTLS fail-if-fallback; tokio pins Tokio)'
+        required: false
+        default: 'native'
+        type: choice
+        options:
+          - native
+          - tokio
+      duration_seconds:
+        description: 'Open-loop soak duration in seconds'
+        required: false
+        default: '120'
+        type: string
+      target_rps:
+        description: 'Target open-loop arrival rate (requests per second)'
+        required: false
+        default: '40'
+        type: string
+      fault_profile:
+        description: 'Programmable S3 origin fault-injection profile'
+        required: false
+        default: 'chaos'
+        type: choice
+        options:
+          - chaos
+          - mild
+          - truncation
+          - chunked
+          - none
+  schedule:
+    # Opt-in nightly schedule; guarded by vars.ENABLE_L3_SOAK_SCHEDULE == 'true'
+    # so forks and repositories without a provisioned L3 runner never fail.
+    - cron: '30 4 * * *'
+
+concurrency:
+  group: fuzz-l3-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # End-to-end L3 soak & fault-injection harness on a self-hosted Linux runner
+  # with io_uring and kTLS support.
+  #
+  # Storage policy: performs ZERO writes to GitHub's repository cache quota
+  # (no actions/cache or Swatinem/rust-cache), consistent with ci.yml:386-391.
+  l3-soak:
+    name: l3-soak (${{ inputs.mode || 'native' }} / ${{ inputs.fault_profile || 'chaos' }})
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_L3_SOAK_SCHEDULE == 'true'
+    runs-on: ${{ fromJSON(vars.TALON_L3_RUNNER_LABELS || '["self-hosted", "linux", "talon-l3-soak"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare patched Monoio
+        run: python3 scripts/prepare_monoio.py
+
+      - name: Verify L3 soak harness unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_l3_soak_fuzz.py' -v
+
+      - name: Build Talon coordinator, worker, and gateway
+        run: |
+          cargo build --locked --release \
+            -p talon-coordinator --bin talon-coordinator \
+            -p talon-worker --bin talon-worker \
+            -p talon-gateway --bin talon-gateway
+
+      - name: Run L3 soak and fault-injection harness
+        env:
+          L3_MODE: ${{ inputs.mode || 'native' }}
+          L3_DURATION: ${{ inputs.duration_seconds || '120' }}
+          L3_TARGET_RPS: ${{ inputs.target_rps || '40' }}
+          L3_FAULT_PROFILE: ${{ inputs.fault_profile || 'chaos' }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/talon-l3-soak-${GITHUB_RUN_ID}"
+          python3 scripts/l3_soak_fuzz.py \
+            --mode "${L3_MODE}" \
+            --bin-dir target/release \
+            --duration-seconds "${L3_DURATION}" \
+            --target-rps "${L3_TARGET_RPS}" \
+            --fault-profile "${L3_FAULT_PROFILE}" \
+            --output-dir "${OUT_DIR}"
+          if [[ -f "${OUT_DIR}/summary.md" ]]; then
+            cat "${OUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload L3 soak report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-l3-soak-${{ inputs.mode || 'native' }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/report.json
+            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/summary.md
+            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/logs
+          retention-days: 14
+          if-no-files-found: ignore
