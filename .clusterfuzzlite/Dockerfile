@@ -1,14 +1,7 @@
-# ClusterFuzzLite builder image for Talon (Rust L1 + L2 fuzz targets).
-#
-# Base image follows ClusterFuzzLite's Rust builder convention; pin to an
-# immutable digest in production once your registry mirror policy is finalized.
-FROM gcr.io/oss-fuzz-base/base-builder-rust
+FROM gcr.io/oss-fuzz-base/base-builder-rust:ubuntu-24-04
 
-# Pin the Rust nightly toolchain and cargo-fuzz versions for reproducible builds.
-# Nightly is strictly newer than rust-toolchain.toml (1.96.1) so workspace MSRV
-# and crates.io dependencies resolve cleanly, while overriding rust-toolchain.toml
-# via RUSTUP_TOOLCHAIN during cargo-fuzz builds.
-ARG RUST_NIGHTLY=nightly-2026-12-01
+# Match the runner's LLVM 22 coverage format while meeting Talon's Rust 1.96.1 MSRV.
+ARG RUST_NIGHTLY=nightly-2026-06-01
 ARG CARGO_FUZZ_VERSION=0.13.2
 
 ENV RUST_NIGHTLY=${RUST_NIGHTLY}
@@ -26,7 +19,9 @@ RUN apt-get update \
 
 RUN rustup toolchain install "${RUST_NIGHTLY}" --profile minimal --component rust-src \
     && rustup default "${RUST_NIGHTLY}" \
-    && cargo +"${RUST_NIGHTLY}" install cargo-fuzz --version "${CARGO_FUZZ_VERSION}" --locked
+    && if [ "$(cargo fuzz --version)" != "cargo-fuzz ${CARGO_FUZZ_VERSION}" ]; then \
+        cargo install cargo-fuzz --version "=${CARGO_FUZZ_VERSION}" --locked; \
+    fi
 
 COPY . $SRC/talon
 WORKDIR $SRC/talon
@@ -35,8 +30,8 @@ WORKDIR $SRC/talon
 # all crates.io dependencies at image build time (when network is available) so
 # ClusterFuzzLite's network-isolated build.sh phase runs 100% offline.
 RUN python3 scripts/prepare_monoio.py \
-    && cargo +"${RUST_NIGHTLY}" fetch --manifest-path fuzz/core/Cargo.toml --locked \
-    && cargo +"${RUST_NIGHTLY}" fetch --manifest-path fuzz/Cargo.toml
+    && cargo fetch --manifest-path fuzz/core/Cargo.toml --locked \
+    && cargo fetch --manifest-path fuzz/Cargo.toml
 
 COPY .clusterfuzzlite/build.sh $SRC/build.sh
 RUN chmod +x $SRC/build.sh

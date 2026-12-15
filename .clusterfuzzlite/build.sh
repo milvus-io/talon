@@ -6,7 +6,7 @@ set -euo pipefail
 # pre-patched .patched-deps/ trees and pre-fetched Cargo cache from Dockerfile.
 
 export CARGO_NET_OFFLINE=true
-export RUSTUP_TOOLCHAIN="${RUST_NIGHTLY:-nightly-2026-12-01}"
+export RUSTUP_TOOLCHAIN="${RUST_NIGHTLY:-nightly-2026-06-01}"
 
 OUT_DIR="${OUT:-/out}"
 mkdir -p "${OUT_DIR}"
@@ -24,7 +24,17 @@ case "${SANITIZER_NAME}" in
   address)
     FUZZ_SANITIZER="address"
     ;;
-  none | undefined | memory)
+  coverage)
+    FUZZ_SANITIZER="none"
+    ;;
+  undefined)
+    FUZZ_SANITIZER="none"
+    # OSS-Fuzz/ClusterFuzzLite compile exports clang UBSan flags in CFLAGS/CXXFLAGS
+    # (instrumenting C crates such as ring) without linking the UBSan runtime in
+    # RUSTFLAGS. Link with clang + -fsanitize=undefined so UBSan symbols resolve.
+    export RUSTFLAGS="${RUSTFLAGS:-} -C linker=${CC:-clang} -C link-arg=-fsanitize=undefined"
+    ;;
+  none | memory)
     FUZZ_SANITIZER="none"
     ;;
   *)
@@ -44,16 +54,16 @@ TARGETS=(
   index_access_meta_packed
 )
 
-HOST_TRIPLE="$(rustc +"${RUSTUP_TOOLCHAIN}" -vV | awk '/^host:/ { print $2 }')"
-BIN_DIR="fuzz/target/${HOST_TRIPLE}/release"
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+# The OSS-Fuzz coverage wrapper matches "cargo fuzz build", builds all bins
+# in debug mode and copies them to the usual target-triple release directory.
+cargo fuzz build \
+  --fuzz-dir fuzz \
+  --sanitizer="${FUZZ_SANITIZER}" \
+  --target "${HOST_TRIPLE}"
 
+BIN_DIR="${CARGO_TARGET_DIR:-fuzz/target}/${HOST_TRIPLE}/release"
 for target in "${TARGETS[@]}"; do
-  cargo +"${RUSTUP_TOOLCHAIN}" fuzz build \
-    --fuzz-dir fuzz \
-    --sanitizer="${FUZZ_SANITIZER}" \
-    --target "${HOST_TRIPLE}" \
-    "${target}"
-
   bin_path="${BIN_DIR}/${target}"
   if [[ ! -x "${bin_path}" ]]; then
     echo "error: expected built fuzz binary at ${bin_path}" >&2

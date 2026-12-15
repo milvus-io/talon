@@ -5,6 +5,7 @@
 homepage: "https://github.com/milvus-io/talon"
 main_repo: "https://github.com/milvus-io/talon.git"
 language: rust
+base_os_version: ubuntu-24-04
 primary_contact: "jiaqi.zhou@zilliz.com"
 auto_ccs: []
 # Example auto_ccs entries (Google-account emails with OSS-Fuzz access):

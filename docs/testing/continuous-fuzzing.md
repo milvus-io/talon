@@ -69,14 +69,14 @@ cargo test --manifest-path fuzz/core/Cargo.toml --locked
 Install the pinned nightly toolchain and `cargo-fuzz` version matching `.clusterfuzzlite/Dockerfile`:
 
 ```bash
-rustup toolchain install nightly-2026-12-01 --profile minimal --component rust-src
-cargo +nightly-2026-12-01 install cargo-fuzz --version 0.13.2 --locked
+rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src
+cargo +nightly-2026-06-01 install cargo-fuzz --version 0.13.2 --locked
 ```
 
 Run a target against its curated seed corpus (with AddressSanitizer enabled by default):
 
 ```bash
-cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz transport_codec fuzz/corpus/transport_codec -- -max_total_time=60
+cargo +nightly-2026-06-01 fuzz run --fuzz-dir fuzz transport_codec fuzz/corpus/transport_codec -- -max_total_time=60
 ```
 
 ## Corpus Minimization & Crash Minimization
@@ -86,7 +86,7 @@ cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz transport_codec fuzz/corpus/t
 Periodically deduplicate and minimize a local or downloaded corpus directory before checking in new high-value seeds:
 
 ```bash
-cargo +nightly-2026-12-01 fuzz cmin --fuzz-dir fuzz <target> fuzz/corpus/<target>
+cargo +nightly-2026-06-01 fuzz cmin --fuzz-dir fuzz <target> fuzz/corpus/<target>
 ```
 
 ### Minimizing a Crash Artifact (`tmin`)
@@ -94,7 +94,7 @@ cargo +nightly-2026-12-01 fuzz cmin --fuzz-dir fuzz <target> fuzz/corpus/<target
 When ClusterFuzzLite, OSS-Fuzz, or a local `cargo-fuzz` run produces a crash file (for example `fuzz/artifacts/<target>/crash-<hash>`), minimize it before committing:
 
 ```bash
-cargo +nightly-2026-12-01 fuzz tmin --fuzz-dir fuzz <target> fuzz/artifacts/<target>/crash-<hash>
+cargo +nightly-2026-06-01 fuzz tmin --fuzz-dir fuzz <target> fuzz/artifacts/<target>/crash-<hash>
 ```
 
 ## Crash-to-Regression Promotion Workflow
@@ -104,7 +104,7 @@ Every confirmed fuzzer crash or assertion violation must become a permanent regr
 1. **Reproduce locally**:
    - Under nightly `cargo-fuzz`:
      ```bash
-     cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz <target> /path/to/crash-file
+     cargo +nightly-2026-06-01 fuzz run --fuzz-dir fuzz <target> /path/to/crash-file
      ```
    - Or under stable `1.96.1` by temporarily placing the crash file in `fuzz/regressions/<target>/` and running:
      ```bash
@@ -117,17 +117,18 @@ Every confirmed fuzzer crash or assertion violation must become a permanent regr
 
 ## Pinned Nightly Toolchain & `cargo-fuzz` Bump Procedure
 
-The nightly Rust toolchain (`RUST_NIGHTLY=nightly-2026-12-01`) and `cargo-fuzz` (`CARGO_FUZZ_VERSION=0.13.2`) are pinned to keep ClusterFuzzLite and OSS-Fuzz builds reproducible and strictly newer than `rust-toolchain.toml` (`1.96.1`).
+Both builders use `base-builder-rust:ubuntu-24-04` and `RUST_NIGHTLY=nightly-2026-06-01` (rustc 1.98.0-nightly, LLVM 22.1.6). This meets Talon's Rust 1.96.1 minimum and produces raw profile version 10 for the Ubuntu 24.04 runner's LLVM 22 tools. The builders reuse the preinstalled `cargo-fuzz` when it matches `CARGO_FUZZ_VERSION=0.13.2`.
 
 When bumping either version:
 
 1. Update **all three** locations in the same PR so ClusterFuzzLite and OSS-Fuzz never drift:
    - `.clusterfuzzlite/Dockerfile` (`ARG RUST_NIGHTLY`, `ARG CARGO_FUZZ_VERSION`)
-   - `.clusterfuzzlite/build.sh` (default `RUST_NIGHTLY` fallback on line 9)
+   - `.clusterfuzzlite/build.sh` (default `RUST_NIGHTLY` fallback)
    - `fuzz/oss-fuzz/Dockerfile` (`ARG RUST_NIGHTLY`, `ARG CARGO_FUZZ_VERSION`)
 2. Confirm `RUST_NIGHTLY` is newer than the stable version in `rust-toolchain.toml` so `Cargo.lock` and workspace MSRV resolve cleanly.
 3. Smoke-build the ClusterFuzzLite image locally and run the offline build phase (`build.sh`) with `--network=none` to verify all 8 targets compile and package `$OUT/<target>_seed_corpus.zip` without network access.
-4. Update the version examples in this document if the pinned default changed.
+4. Run the OSS-Fuzz coverage build and generate a report with the matching runner. Check that `llvm-profdata merge` accepts the raw profiles and `llvm-cov` reports Talon source lines.
+5. Update the version examples in this document if the pinned default changed.
 
 ## ClusterFuzzLite Corpus Storage & No-Cache Policy
 
@@ -146,13 +147,13 @@ As documented in `.github/workflows/ci.yml` (lines 386–391), the repository's 
 
 ### Nightly Sanitizer Options
 
-`.github/workflows/fuzz-nightly.yml` exposes only ClusterFuzzLite-accepted sanitizer choices (`address` default, or `undefined`, which `.clusterfuzzlite/build.sh` maps to `--sanitizer=none` for Rust `cargo-fuzz` since Rust targets do not use clang UBSan). Invalid choices such as `none` are excluded so ClusterFuzzLite's `config_utils.py` never rejects manual dispatches.
+`.github/workflows/fuzz-nightly.yml` exposes only ClusterFuzzLite-accepted sanitizer choices (`address` default, or `undefined`, which `.clusterfuzzlite/build.sh` maps to `--sanitizer=none` for Rust `cargo-fuzz` while linking clang's UBSan runtime for C dependencies compiled with `CFLAGS`/`CXXFLAGS`). Invalid choices such as `none` are excluded so ClusterFuzzLite's `config_utils.py` never rejects manual dispatches.
 
 ## OSS-Fuzz Onboarding
 
 Packaging templates live under `fuzz/oss-fuzz/`:
 
-- `fuzz/oss-fuzz/project.yaml` — OSS-Fuzz project metadata (`language: rust`, `fuzzing_engines: [libfuzzer]`, `sanitizers: [address]`, `main_repo: https://github.com/milvus-io/talon.git`).
+- `fuzz/oss-fuzz/project.yaml` — OSS-Fuzz project metadata (`base_os_version: ubuntu-24-04`, `language: rust`, `fuzzing_engines: [libfuzzer]`, `sanitizers: [address]`, `main_repo: https://github.com/milvus-io/talon.git`).
 - `fuzz/oss-fuzz/Dockerfile` — Mirrors `.clusterfuzzlite/Dockerfile` (same pinned `RUST_NIGHTLY` and `CARGO_FUZZ_VERSION`, clones Talon, runs `scripts/prepare_monoio.py`, and pre-fetches both `fuzz/core` and `fuzz` Cargo dependencies for offline builds).
 - `fuzz/oss-fuzz/build.sh` — Delegates directly to `.clusterfuzzlite/build.sh` so target lists, sanitizer mapping, offline flags, and `$OUT/<target>_seed_corpus.zip` packaging stay in one place.
 
@@ -165,6 +166,8 @@ To onboard Talon to OSS-Fuzz:
    python3 infra/helper.py build_image talon
    python3 infra/helper.py build_fuzzers --sanitizer address talon
    python3 infra/helper.py check_build --sanitizer address talon
+   python3 infra/helper.py build_fuzzers --sanitizer coverage talon
+   python3 infra/helper.py check_build --sanitizer coverage talon
    ```
 4. Open the PR against `google/oss-fuzz`.
 
