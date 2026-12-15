@@ -1,8 +1,17 @@
-name: Fuzz L3 Soak (Self-Hosted)
+name: Fuzz L3 Soak (Jenkins Dispatch)
 
 on:
   workflow_dispatch:
     inputs:
+      run_profile:
+        description: 'Execution profile (nightly=2h, weekly=72h, adhoc=custom)'
+        required: false
+        default: 'adhoc'
+        type: choice
+        options:
+          - adhoc
+          - nightly
+          - weekly
       mode:
         description: 'Talon runtime mode (native enforces io_uring + kTLS fail-if-fallback; tokio pins Tokio)'
         required: false
@@ -12,9 +21,9 @@ on:
           - native
           - tokio
       duration_seconds:
-        description: 'Open-loop soak duration in seconds'
+        description: 'Optional soak duration override in seconds (leave empty for Jenkins profile default, e.g. 120 / 86400 / 259200)'
         required: false
-        default: '120'
+        default: ''
         type: string
       target_rps:
         description: 'Target open-loop arrival rate (requests per second)'
@@ -22,20 +31,35 @@ on:
         default: '40'
         type: string
       fault_profile:
-        description: 'Programmable S3 origin fault-injection profile'
+        description: 'Programmable S3 origin fault-injection profile (auto uses Jenkins profile default)'
         required: false
-        default: 'chaos'
+        default: 'auto'
         type: choice
         options:
+          - auto
           - chaos
           - mild
           - truncation
           - chunked
           - none
+      seed:
+        description: 'Optional PRNG seed (leave empty for Jenkins BUILD_NUMBER)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Dry-run mode on Jenkins without running full soak'
+        required: false
+        default: false
+        type: boolean
   schedule:
-    # Opt-in nightly schedule; guarded by vars.ENABLE_L3_SOAK_SCHEDULE == 'true'
-    # so forks and repositories without a provisioned L3 runner never fail.
-    - cron: '30 4 * * *'
+    # Mon-Thu 02:15 Asia/Shanghai -> nightly (2h)
+    - cron: '15 18 * * 0-3'
+    # Fri 00:15 Asia/Shanghai -> weekly (72h)
+    - cron: '15 16 * * 4'
+  push:
+    tags:
+      - 'v*'
 
 concurrency:
   group: fuzz-l3-soak-${{ github.ref }}
@@ -44,63 +68,105 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  # End-to-end L3 soak & fault-injection harness on a self-hosted Linux runner
-  # with io_uring and kTLS support.
-  #
-  # Storage policy: performs ZERO writes to GitHub's repository cache quota
-  # (no actions/cache or Swatinem/rust-cache), consistent with ci.yml:386-391.
-  l3-soak:
-    name: l3-soak (${{ inputs.mode || 'native' }} / ${{ inputs.fault_profile || 'chaos' }})
+  dispatch-l3-soak:
+    name: dispatch-l3-soak (${{ github.event_name == 'workflow_dispatch' && inputs.run_profile || (github.event.schedule == '15 16 * * 4' && 'weekly' || 'nightly') }})
     if: github.event_name == 'workflow_dispatch' || vars.ENABLE_L3_SOAK_SCHEDULE == 'true'
-    runs-on: ${{ fromJSON(vars.TALON_L3_RUNNER_LABELS || '["self-hosted", "linux", "talon-l3-soak"]') }}
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Prepare patched Monoio
-        run: python3 scripts/prepare_monoio.py
-
-      - name: Verify L3 soak harness unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_l3_soak_fuzz.py' -v
-
-      - name: Build Talon coordinator, worker, and gateway
-        run: |
-          cargo build --locked --release \
-            -p talon-coordinator --bin talon-coordinator \
-            -p talon-worker --bin talon-worker \
-            -p talon-gateway --bin talon-gateway
-
-      - name: Run L3 soak and fault-injection harness
+      - name: Trigger Jenkins L3 soak executor
         env:
-          L3_MODE: ${{ inputs.mode || 'native' }}
-          L3_DURATION: ${{ inputs.duration_seconds || '120' }}
-          L3_TARGET_RPS: ${{ inputs.target_rps || '40' }}
-          L3_FAULT_PROFILE: ${{ inputs.fault_profile || 'chaos' }}
+          TALON_JENKINS_URL: ${{ secrets.TALON_JENKINS_URL }}
+          TALON_JENKINS_USER: ${{ secrets.TALON_JENKINS_USER }}
+          TALON_JENKINS_API_TOKEN: ${{ secrets.TALON_JENKINS_API_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          INPUT_RUN_PROFILE: ${{ inputs.run_profile }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          INPUT_TARGET_RPS: ${{ inputs.target_rps }}
+          INPUT_FAULT_PROFILE: ${{ inputs.fault_profile }}
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          SOURCE_BRANCH: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          GHA_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          OUT_DIR="${RUNNER_TEMP}/talon-l3-soak-${GITHUB_RUN_ID}"
-          python3 scripts/l3_soak_fuzz.py \
-            --mode "${L3_MODE}" \
-            --bin-dir target/release \
-            --duration-seconds "${L3_DURATION}" \
-            --target-rps "${L3_TARGET_RPS}" \
-            --fault-profile "${L3_FAULT_PROFILE}" \
-            --output-dir "${OUT_DIR}"
-          if [[ -f "${OUT_DIR}/summary.md" ]]; then
-            cat "${OUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          set -euo pipefail
+
+          if [[ -z "${TALON_JENKINS_USER}" || -z "${TALON_JENKINS_API_TOKEN}" ]]; then
+            echo "::error::Missing secrets.TALON_JENKINS_USER or secrets.TALON_JENKINS_API_TOKEN."
+            exit 1
           fi
 
-      - name: Upload L3 soak report and logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-l3-soak-${{ inputs.mode || 'native' }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/report.json
-            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/summary.md
-            ${{ runner.temp }}/talon-l3-soak-${{ github.run_id }}/logs
-          retention-days: 14
-          if-no-files-found: ignore
+          JENKINS_BASE="${TALON_JENKINS_URL:-https://jenkins-milvus-ci.milvus.io}"
+          JENKINS_BASE="${JENKINS_BASE%/}"
+          JOB_URL="${JENKINS_BASE}/job/talon/job/l3-soak-fuzz"
+          TRIGGER_URL="${JOB_URL}/buildWithParameters"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RUN_PROFILE="${INPUT_RUN_PROFILE:-adhoc}"
+            MODE="${INPUT_MODE:-native}"
+            DURATION_SECONDS="${INPUT_DURATION_SECONDS}"
+            TARGET_RPS="${INPUT_TARGET_RPS:-40}"
+            FAULT_PROFILE="${INPUT_FAULT_PROFILE:-auto}"
+            SEED="${INPUT_SEED}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+          else
+            if [[ "${SCHEDULE_CRON}" == "15 16 * * 4" ]]; then
+              RUN_PROFILE="weekly"
+            else
+              RUN_PROFILE="nightly"
+            fi
+            MODE="native"
+            DURATION_SECONDS=""
+            TARGET_RPS="40"
+            FAULT_PROFILE="auto"
+            SEED=""
+            DRY_RUN="false"
+          fi
+
+          HEADERS_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "${HEADERS_FILE}" "${BODY_FILE}"' EXIT
+
+          HTTP_CODE="$(
+            curl -sS --max-time 25 \
+              -D "${HEADERS_FILE}" \
+              -o "${BODY_FILE}" \
+              -w '%{http_code}' \
+              -X POST \
+              -u "${TALON_JENKINS_USER}:${TALON_JENKINS_API_TOKEN}" \
+              --data-urlencode "RUN_PROFILE=${RUN_PROFILE}" \
+              --data-urlencode "SOURCE_BRANCH=${SOURCE_BRANCH}" \
+              --data-urlencode "SOURCE_SHA=${SOURCE_SHA}" \
+              --data-urlencode "MODE=${MODE}" \
+              --data-urlencode "DURATION_SECONDS=${DURATION_SECONDS}" \
+              --data-urlencode "TARGET_RPS=${TARGET_RPS}" \
+              --data-urlencode "FAULT_PROFILE=${FAULT_PROFILE}" \
+              --data-urlencode "SEED=${SEED}" \
+              --data-urlencode "GHA_RUN_URL=${GHA_RUN_URL}" \
+              --data-urlencode "DRY_RUN=${DRY_RUN}" \
+              "${TRIGGER_URL}"
+          )"
+
+          QUEUE_LOCATION="$(awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "${HEADERS_FILE}")"
+
+          if [[ "${HTTP_CODE}" != "201" || -z "${QUEUE_LOCATION}" ]]; then
+            echo "::error::Jenkins dispatch failed (HTTP ${HTTP_CODE}, Location='${QUEUE_LOCATION}')."
+            head -c 512 "${BODY_FILE}" || true
+            echo ""
+            exit 1
+          fi
+
+          cat <<EOF >> "${GITHUB_STEP_SUMMARY}"
+          ## Talon L3 Soak Jenkins Dispatch
+
+          - **Profile / Mode**: \`${RUN_PROFILE}\` / \`${MODE}\`
+          - **Source Ref / SHA**: \`${SOURCE_BRANCH}\` (\`${SOURCE_SHA}\`)
+          - **Fault Profile / Target RPS**: \`${FAULT_PROFILE}\` / \`${TARGET_RPS}\` (duration override: \`${DURATION_SECONDS:-profile-default}\`, seed: \`${SEED:-build-number}\`, dry_run: \`${DRY_RUN}\`)
+          - **Jenkins Job**: ${JOB_URL}
+          - **Jenkins Queue**: ${QUEUE_LOCATION}
+          - **Callback Status**: Jenkins updates Commit Status \`talon/l3-soak-${RUN_PROFILE}\` on start/completion and files/updates a GitHub issue on failure.
+          EOF
