@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import ssl
+import stat
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -529,6 +533,329 @@ class ResourceAndReportTests(unittest.TestCase):
         summary = monitor.summarize(max_rss_growth_mib=256.0, max_fd_count=512)
         self.assertFalse(summary["passed"])
         self.assertEqual(len(summary["failures"]), 3)
+
+
+FAKE_TALON_SHIM = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import argparse, http.client, os, signal, sys, threading, urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+
+    role = Path(sys.argv[0]).name
+    servers = []
+    def _stop(*_a):
+        for s in list(servers):
+            threading.Thread(target=s.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _stop)
+
+    def _serve(addr, handler):
+        h, p = addr.rsplit(":", 1)
+        srv = ThreadingHTTPServer((h, int(p)), handler)
+        srv.daemon_threads = True
+        servers.append(srv)
+        return srv
+
+    def _send(req, code, body=b""):
+        req.send_response(code)
+        req.send_header("Content-Length", str(len(body)))
+        req.end_headers()
+        if body:
+            req.wfile.write(body)
+
+    def _slice(data, rng):
+        if rng and rng.startswith("bytes="):
+            lo_s, hi_s = rng[6:].split("-", 1)
+            lo, hi = int(lo_s), (int(hi_s) if hi_s else len(data) - 1)
+            return 206, data[lo : hi + 1]
+        return 200, data
+
+    class ReadyHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a): pass
+        def do_GET(self): _send(self, 200 if self.path == "/readyz" else 404, b"ok" if self.path == "/readyz" else b"")
+
+    if role == "talon-coordinator":
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--listen", required=True); ap.add_argument("--admin-listen", required=True)
+        srv = _serve(ap.parse_args().admin_listen, ReadyHandler)
+        srv.serve_forever(poll_interval=0.05)
+        sys.exit(0)
+
+    if role == "talon-worker":
+        ap = argparse.ArgumentParser()
+        for f in ("--listen", "--advertise-addr", "--admin-listen", "--coordinator"):
+            ap.add_argument(f, required=True)
+        a = ap.parse_args()
+        cache = Path(os.environ["TALON_WORKER_CACHE_DIRS"])
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / ".worker_port").write_text(a.listen.rsplit(":", 1)[1], encoding="utf-8")
+        orig = urllib.parse.urlparse(os.environ["TALON_WORKER_S3_ENDPOINT"])
+
+        class WorkerData(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *_a): pass
+            def _key(self): return urllib.parse.urlparse(self.path).path.lstrip("/").split("/", 1)[1]
+            def do_DELETE(self):
+                (cache / self._key()).unlink(missing_ok=True)
+                _send(self, 204)
+            def do_GET(self):
+                p = cache / self._key()
+                if p.is_file():
+                    code, body = _slice(p.read_bytes(), self.headers.get("Range"))
+                    return _send(self, code, body)
+                c = http.client.HTTPConnection(orig.hostname, orig.port, timeout=10.0)
+                try:
+                    c.request("GET", self.path)
+                    r = c.getresponse(); body = r.read(); status = r.status
+                except Exception:
+                    return _send(self, 502)
+                finally:
+                    c.close()
+                if status == 200:
+                    tmp = cache / f".tmp.{os.getpid()}.{threading.get_ident()}"
+                    tmp.write_bytes(body); os.replace(tmp, p)
+                    code, out = _slice(body, self.headers.get("Range"))
+                    return _send(self, code, out)
+                _send(self, status, body)
+
+        print('INFO origin download and cache commit engine origin_tls=Rustls origin_io="tokio"', flush=True)
+        print("INFO TALON_WORKER_FORCE_TOKIO_DATA_PLANE is set; serving the data plane on the Tokio path", flush=True)
+        admin = _serve(a.admin_listen, ReadyHandler)
+        data = _serve(a.listen, WorkerData)
+        t = threading.Thread(target=data.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start(); admin.serve_forever(poll_interval=0.05); t.join(timeout=2.0)
+        sys.exit(2 if (cache / ".fail_on_shutdown").exists() else 0)
+
+    cache = Path(os.environ["FAKE_TALON_CACHE_DIR"])
+    orig = urllib.parse.urlparse(os.environ["TALON_GATEWAY_S3_ENDPOINT"])
+    def _req(host, port, method, path, headers=None):
+        c = http.client.HTTPConnection(host, port, timeout=10.0)
+        try:
+            c.request(method, path, headers=headers or {})
+            r = c.getresponse(); return r.status, r.read()
+        finally:
+            c.close()
+
+    class Gateway(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *_a): pass
+        def _wport(self): return int((cache / ".worker_port").read_text(encoding="utf-8").strip())
+        def do_DELETE(self):
+            st, _ = _req(orig.hostname, orig.port, "DELETE", self.path)
+            if st in (200, 204, 404):
+                _req("127.0.0.1", self._wport(), "DELETE", self.path)
+            _send(self, st)
+        def do_GET(self):
+            if self.path == "/readyz":
+                return _send(self, 200, b"ok")
+            key = urllib.parse.urlparse(self.path).path.lstrip("/").split("/", 1)[1]
+            if not ((cache / ".simulate_resurrection").exists() and (cache / key).is_file()):
+                st, _ = _req(orig.hostname, orig.port, "HEAD", self.path)
+                if st != 200:
+                    return _send(self, st)
+            hdrs = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
+            st, body = _req("127.0.0.1", self._wport(), "GET", self.path, hdrs)
+            _send(self, st, body)
+
+    _serve(os.environ["TALON_GATEWAY_BIND"], Gateway).serve_forever(poll_interval=0.05)
+    sys.exit(0)
+    """
+)
+
+
+def _create_fake_talon_binaries(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("talon-coordinator", "talon-worker", "talon-gateway"):
+        p = bin_dir / name
+        p.write_text(FAKE_TALON_SHIM, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class StatefulResumeTests(unittest.TestCase):
+    def _run_fake(
+        self, bin_dir: Path, out_dir: Path, cache_dir: Path, extra: list[str], hook=None
+    ) -> dict[str, object]:
+        args = l3.parse_args(
+            [
+                "--mode", "tokio", "--bin-dir", str(bin_dir),
+                "--duration-seconds", "0.4", "--target-rps", "30",
+                "--arrival-pattern", "fixed", "--fault-profile", "none",
+                "--output-dir", str(out_dir), *extra,
+            ]
+        )
+        with mock.patch.dict(os.environ, {"FAKE_TALON_CACHE_DIR": str(cache_dir)}):
+            return l3.run_soak(args, before_recovery_restart=hook)
+
+    def test_cli_state_options_and_prepare_state_dir(self) -> None:
+        with redirect_stderr(io.StringIO()):
+            for bad in (
+                ["--mode", "tokio", "--resume"],
+                ["--mode", "tokio", "--reset-state"],
+                ["--mode", "tokio", "--state-dir", "/tmp/x", "--resume", "--reset-state"],
+            ):
+                with self.assertRaises(SystemExit):
+                    l3.parse_args(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp) / "state"
+            prep = l3.prepare_state_dir(sd, resume=True, reset_state=False, expected_bucket="soak-bucket")
+            self.assertTrue(prep["ok"] and not prep["resumed"] and prep["generation"] == 1)
+
+            no_flag = l3.prepare_state_dir(sd, resume=False, reset_state=False, expected_bucket="soak-bucket")
+            self.assertFalse(no_flag["ok"])
+            missing_mf = l3.prepare_state_dir(sd, resume=True, reset_state=False, expected_bucket="soak-bucket")
+            self.assertFalse(missing_mf["ok"])
+
+            (sd / "cache" / "stale").write_bytes(b"x")
+            reset = l3.prepare_state_dir(sd, resume=False, reset_state=True, expected_bucket="soak-bucket")
+            self.assertTrue(reset["ok"] and not (sd / "cache" / "stale").exists())
+
+    def test_manifest_validation_sampling_and_origin_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp) / "state"
+            (sd / "cache").mkdir(parents=True)
+            obj = l3.make_object_spec("soak-bucket", "good-small-00.bin", 4096, known_good=True)
+            (sd / "cache" / obj.key).write_bytes(b"ok")
+            base_mf = {
+                "state_id": "id1", "generation": 1, "bucket": "soak-bucket",
+                "cluster_config": {"block_size": l3.WORKER_BLOCK_SIZE_BYTES},
+                "health": {"healthy": True, "status": "healthy", "clean_shutdown": True, "reason": None},
+                "lineage": {"state_id": "id1", "generation": 1, "created_at": "t", "run_history": []},
+                "objects": [{
+                    "bucket": obj.bucket, "key": obj.key, "size": obj.size,
+                    "etag": obj.etag, "sha256": obj.sha256, "known_good": True, "origin_kind": "base",
+                }],
+                "deleted_objects": [],
+            }
+            mf_path = l3.write_state_manifest(sd, base_mf)
+            loaded, errs = l3.load_state_manifest(sd, expected_bucket="soak-bucket")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(errs, [])
+
+            # Tampered checksum, unhealthy status, active/deleted conflict, empty cache.
+            tampered = json.loads(mf_path.read_text(encoding="utf-8"))
+            tampered["generation"] = 99
+            mf_path.write_text(json.dumps(tampered), encoding="utf-8")
+            self.assertTrue(any("checksum" in e for e in l3.load_state_manifest(sd, expected_bucket="soak-bucket")[1]))
+
+            bad_health = json.loads(json.dumps(base_mf))
+            bad_health["health"]["healthy"] = False
+            l3.write_state_manifest(sd, bad_health)
+            self.assertTrue(any("unhealthy" in e for e in l3.load_state_manifest(sd, expected_bucket="soak-bucket")[1]))
+
+            conflict = json.loads(json.dumps(base_mf))
+            conflict["deleted_objects"] = [{"bucket": "soak-bucket", "key": obj.key}]
+            l3.write_state_manifest(sd, conflict)
+            self.assertTrue(any("conflict" in e for e in l3.load_state_manifest(sd, expected_bucket="soak-bucket")[1]))
+
+            l3.write_state_manifest(sd, base_mf)
+            (sd / "cache" / obj.key).unlink()
+            self.assertTrue(any("empty" in e for e in l3.load_state_manifest(sd, expected_bucket="soak-bucket")[1]))
+
+        items = [{"key": f"b{i}", "origin_kind": "base"} for i in range(2)] + [
+            {"key": f"g{i}", "origin_kind": "generation"} for i in range(8)
+        ]
+        s1, sampled = l3.sample_recovery_items(items, 5, seed=7, prioritize_base=True)
+        s2, _ = l3.sample_recovery_items(items, 5, seed=7, prioritize_base=True)
+        self.assertTrue(sampled and len(s1) == 5 and s1 == s2 and [x["key"] for x in s1[:2]] == ["b0", "b1"])
+
+        state = l3.FaultOriginState({obj.key: obj}, seed=1)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), l3.make_origin_handler(state))
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        try:
+            self.assertEqual(l3.execute_gateway_delete(srv.server_port, "soak-bucket", obj.key), (True, "204"))
+            self.assertTrue(l3.verify_deleted_object_absent(srv.server_port, "soak-bucket", obj.key)[0])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_stateless_and_stateful_multi_generation_resume_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, sd = root / "bin", root / "state"
+            _create_fake_talon_binaries(bin_dir)
+
+            # Default stateless run remains backward-compatible.
+            r0 = self._run_fake(bin_dir, root / "r0", root / "r0" / "cache", [])
+            self.assertTrue(r0["passed"], r0["failures"])
+            self.assertFalse(r0["state"]["state_dir_enabled"])
+            self.assertIsNone(r0["state"]["state_lineage"])
+
+            # Run 1: empty --state-dir + --resume initializes generation 1 cleanly.
+            r1 = self._run_fake(bin_dir, root / "r1", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertTrue(r1["passed"], r1["failures"])
+            self.assertEqual((r1["state"]["resumed"], r1["state"]["generation"], r1["state"]["persisted_objects"]), (False, 1, 7))
+            self.assertTrue(r1["state"]["clean_shutdown"] and r1["state"]["manifest_healthy"])
+
+            # Non-empty --state-dir without --resume fails without modifying manifest.
+            orig_mf = (sd / "manifest.json").read_text(encoding="utf-8")
+            r_nf = self._run_fake(bin_dir, root / "rnf", sd / "cache", ["--state-dir", str(sd)])
+            self.assertFalse(r_nf["passed"])
+            self.assertEqual((sd / "manifest.json").read_text(encoding="utf-8"), orig_mf)
+
+            # Run 2: --resume inherits gen 1 (7 active + 1 deleted), verifies zero-refetch, writes lineage.
+            r2 = self._run_fake(bin_dir, root / "r2", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertTrue(r2["passed"], r2["failures"])
+            s2 = r2["state"]
+            self.assertEqual((s2["resumed"], s2["generation"], s2["inherited_objects"], s2["recovery_checked"], s2["recovery_failures"]), (True, 2, 7, 7, 0))
+            self.assertEqual((s2["persisted_objects"], s2["persisted_deleted_objects"]), (9, 2))
+            self.assertEqual(s2["state_lineage"]["parent_run_id"], r1["state"]["run_id"])
+            self.assertEqual(r2["state_recovery"]["known_good_origin_gets"], 0)
+            self.assertTrue((root / "r2" / "logs" / "state-recovery.log").is_file())
+            self.assertIn("Stateful Persistence & Resume", (root / "r2" / "summary.md").read_text(encoding="utf-8"))
+
+            # Run 3: bounded recovery sampling + generation retention cap.
+            r3 = self._run_fake(
+                bin_dir, root / "r3", sd / "cache",
+                ["--state-dir", str(sd), "--resume", "--recovery-max-objects", "6", "--state-max-objects", "2"],
+            )
+            self.assertTrue(r3["passed"], r3["failures"])
+            self.assertTrue(r3["state"]["recovery_sampled"] and r3["state"]["recovery_checked"] == 6)
+            self.assertEqual(r3["state"]["persisted_objects"], 7)
+
+    def test_resume_corruption_resurrection_missing_cache_and_unclean_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, sd = root / "bin", root / "state"
+            _create_fake_talon_binaries(bin_dir)
+
+            # 1) On-disk corruption -> recovery fails, manifest marked unhealthy, next --resume blocked, --reset-state recovers.
+            self.assertTrue(self._run_fake(bin_dir, root / "c1", sd / "cache", ["--state-dir", str(sd)])["passed"])
+            p = sd / "cache" / "state-g0001-small-00.bin"
+            b = bytearray(p.read_bytes()); b[0] ^= 0xFF; p.write_bytes(bytes(b))
+            rc = self._run_fake(bin_dir, root / "c2", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertFalse(rc["passed"])
+            self.assertIsNone(rc["soak"])
+            self.assertTrue(any("SHA-256 mismatch" in f for f in rc["failures"]))
+            self.assertFalse(rc["state"]["manifest_healthy"])
+            self.assertIn("FAIL active", (root / "c2" / "logs" / "state-recovery.log").read_text(encoding="utf-8"))
+            self.assertFalse(self._run_fake(bin_dir, root / "c3", sd / "cache", ["--state-dir", str(sd), "--resume"])["passed"])
+            self.assertTrue(self._run_fake(bin_dir, root / "c4", sd / "cache", ["--state-dir", str(sd), "--reset-state"])["passed"])
+
+            # 2) Deleted object resurrection -> recovery fails.
+            (sd / "cache" / "state-g0001-del-00.bin").write_bytes(b"zombie")
+            (sd / "cache" / ".simulate_resurrection").write_text("1", encoding="utf-8")
+            rr = self._run_fake(bin_dir, root / "res", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertFalse(rr["passed"])
+            self.assertTrue(any("resurrected" in f for f in rr["failures"]))
+            self.assertFalse(rr["state"]["manifest_healthy"])
+
+            # 3) Missing cached file -> zero-refetch violation during state resume.
+            self.assertTrue(self._run_fake(bin_dir, root / "m1", sd / "cache", ["--state-dir", str(sd), "--reset-state"])["passed"])
+            (sd / "cache" / "state-g0001-paged-00.bin").unlink()
+            rm = self._run_fake(bin_dir, root / "m2", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertFalse(rm["passed"])
+            self.assertGreater(rm["state_recovery"]["known_good_origin_gets"], 0)
+            self.assertTrue(any("zero-refetch violated" in f for f in rm["failures"]))
+
+            # 4) Unclean final shutdown -> clean_shutdown=False and manifest_healthy=False.
+            ru = self._run_fake(
+                bin_dir, root / "u1", sd / "cache", ["--state-dir", str(sd), "--reset-state"],
+                hook=lambda c: (c / ".fail_on_shutdown").write_text("1", encoding="utf-8"),
+            )
+            self.assertFalse(ru["passed"])
+            self.assertFalse(ru["state"]["clean_shutdown"])
+            self.assertFalse(ru["state"]["manifest_healthy"])
 
 
 if __name__ == "__main__":

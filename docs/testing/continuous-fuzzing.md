@@ -178,6 +178,7 @@ To onboard Talon to OSS-Fuzz:
 - **Open-loop arrival-rate load generator & traffic gates**: schedules arrivals on a monotonic clock independently of response completion (Poisson or fixed inter-arrival) across a bounded worker pool so latency stalls cannot mask queueing (no coordinated omission). Reports scheduled vs achieved RPS, p50/p95/p99 latency, peak in-flight depth, known-good success rate, and status/error breakdown. Fails on silent corruption, zero successful known-good responses, unexpected errors in `none`, or zero injected faults under fault profiles.
 - **Programmable fault profiles** (`none`, `mild`, `chaos`, `truncation`, `chunked`): injects origin latency spikes, HTTP 500/503/429/404 bursts, mid-body TCP resets, truncated `Content-Length` EOFs, fragmented and malformed chunked-transfer streams, and HTTP 412 ETag/version mismatches (verifying truncated or malformed responses are never served as valid cached data).
 - **Resource bounds & zero-refetch restart recovery**: periodically samples `/proc/<pid>/status` (`VmRSS`, `Threads`), `/proc/<pid>/fd` count, and cgroup v2 (`memory.current`, `memory.events` `oom`/`oom_kill`), asserting bounded RSS growth, bounded FDs, and zero OOM/unexpected exits. After the fault phase ends, cleanly stops `talon-worker`, switches the origin into zero-refetch recovery mode (allowing metadata `HEAD` requests while counting and rejecting any origin `GET` for known-good objects with HTTP `503`), restarts `talon-worker` against the same on-disk cache root, and verifies `recovery_known_good_origin_gets == 0` while every committed known-good object (full + ranged) reads back from cache with exact SHA-256 byte integrity.
+- **Cross-run stateful persistence & resume (`--state-dir`, `--resume`, `--reset-state`)**: optionally persists `talon-worker` cache data (`cache/`) and an atomic checksummed `manifest.json` (active object keys/sizes/SHA-256 checksums, deleted object tombstones, run lineage, and shutdown health) inside `--state-dir` for multi-day/multi-week Jenkins or PVC/S3 snapshot continuity. On `--resume`, empty directories initialize cleanly while corrupt, incomplete, or unhealthy states fail fast without silent reset; healthy inherited states undergo zero-refetch pre-soak active object checksum/size verification and deleted-object non-resurrection checks (bounded by `--recovery-max-objects`, with generation retention capped by `--state-max-objects`) before starting the next soak generation. On completion, processes shut down in `gateway -> worker -> coordinator` order before writing the final `manifest.json` health gate (`health.healthy` / `health.clean_shutdown`) and `state` / `state_recovery` fields in `report.json` and `summary.md`.
 
 ### Running Locally
 
@@ -191,6 +192,20 @@ python3 scripts/l3_soak_fuzz.py \
   --target-rps 20 \
   --fault-profile chaos \
   --output-dir /tmp/talon-l3-soak
+```
+
+For stateful cross-run soak and recovery continuity:
+
+```bash
+python3 scripts/l3_soak_fuzz.py \
+  --bin-dir target/debug \
+  --mode tokio \
+  --duration-seconds 30 \
+  --target-rps 20 \
+  --fault-profile chaos \
+  --state-dir /data/talon-l3-state \
+  --resume \
+  --output-dir /tmp/talon-l3-soak-run2
 ```
 
 Run `--mode native` on a host with `io_uring` and kTLS enabled.
