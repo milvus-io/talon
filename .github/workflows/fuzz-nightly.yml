@@ -2,13 +2,13 @@ name: Fuzz Nightly (ClusterFuzzLite)
 
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '0 19 * * *' # 03:00 Asia/Shanghai (UTC+8)
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: 'Seconds to fuzz per target batch'
+        description: 'Total seconds to fuzz across all targets in batch mode (default: 4h)'
         required: false
-        default: '300'
+        default: '14400'
         type: string
       sanitizer:
         description: 'ClusterFuzzLite sanitizer to build and run with'
@@ -51,6 +51,7 @@ jobs:
   fuzz:
     name: clusterfuzzlite (${{ inputs.sanitizer || 'address' }})
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -65,7 +66,7 @@ jobs:
           VAR_REPO_BRANCH: ${{ vars.FUZZ_STORAGE_REPO_BRANCH }}
           HAS_STORAGE_TOKEN: ${{ secrets.FUZZ_STORAGE_TOKEN != '' }}
         run: |
-          FUZZ_SECONDS="${INPUT_SECONDS:-300}"
+          FUZZ_SECONDS="${INPUT_SECONDS:-14400}"
           if ! [[ "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
             echo "error: fuzz_seconds must be a positive integer (got '${FUZZ_SECONDS}')" >&2
             exit 1
