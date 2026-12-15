@@ -420,7 +420,38 @@
 +}
 --- a/src/driver/uring/mod.rs
 +++ b/src/driver/uring/mod.rs
-@@ -92,6 +92,16 @@
+@@ -10,7 +10,7 @@
+     time::Duration,
+ };
+ 
+-use io_uring::{cqueue, opcode, types::Timespec, IoUring};
++use io_uring::{cqueue, opcode, IoUring};
+ use lifecycle::Lifecycle;
+ 
+ use super::{
+@@ -32,7 +32,6 @@
+ 
+ #[allow(unused)]
+ pub(crate) const CANCEL_USERDATA: u64 = u64::MAX;
+-pub(crate) const TIMEOUT_USERDATA: u64 = u64::MAX - 1;
+ #[allow(unused)]
+ pub(crate) const EVENTFD_USERDATA: u64 = u64::MAX - 2;
+ #[cfg(feature = "poll-io")]
+@@ -44,13 +43,6 @@
+ pub struct IoUringDriver {
+     inner: Rc<UnsafeCell<UringInner>>,
+ 
+-    // Used as timeout buffer
+-    timespec: *mut Timespec,
+-
+-    // Used as read eventfd buffer
+-    #[cfg(feature = "sync")]
+-    eventfd_read_dst: *mut u8,
+-
+     // Used for drop
+     #[cfg(feature = "sync")]
+     thread_id: usize,
+@@ -92,6 +84,16 @@
  
  impl IoUringDriver {
      const DEFAULT_ENTRIES: u32 = 1024;
@@ -437,6 +468,176 @@
  
      pub(crate) fn new(b: &io_uring::Builder) -> io::Result<IoUringDriver> {
          Self::new_with_entries(b, Self::DEFAULT_ENTRIES)
+@@ -114,10 +116,7 @@
+             uring,
+         }));
+ 
+-        Ok(IoUringDriver {
+-            inner,
+-            timespec: Box::leak(Box::new(Timespec::new())) as *mut Timespec,
+-        })
++        Ok(IoUringDriver { inner })
+     }
+ 
+     #[cfg(feature = "sync")]
+@@ -129,7 +128,7 @@
+ 
+         // Create eventfd and register it to the ring.
+         let waker = {
+-            let fd = crate::syscall!(eventfd(0, libc::EFD_CLOEXEC))?;
++            let fd = crate::syscall!(eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?;
+             unsafe {
+                 use std::os::unix::io::FromRawFd;
+                 std::fs::File::from_raw_fd(fd)
+@@ -152,12 +151,7 @@
+         }));
+ 
+         let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
+-        let driver = IoUringDriver {
+-            inner,
+-            timespec: Box::leak(Box::new(Timespec::new())) as *mut Timespec,
+-            eventfd_read_dst: Box::leak(Box::new([0_u8; 8])) as *mut u8,
+-            thread_id,
+-        };
++        let driver = IoUringDriver { inner, thread_id };
+ 
+         // Register unpark handle
+         super::thread::register_unpark_handle(thread_id, driver.unpark().into());
+@@ -184,7 +178,9 @@
+ 
+     #[cfg(feature = "sync")]
+     fn install_eventfd(&self, inner: &mut UringInner, fd: RawFd) {
+-        let entry = opcode::Read::new(io_uring::types::Fd(fd), self.eventfd_read_dst, 8)
++        // Ring teardown is asynchronous. Poll without lending a read buffer
++        // to the kernel, then drain the eventfd when the CQE arrives.
++        let entry = opcode::PollAdd::new(io_uring::types::Fd(fd), libc::POLLIN as _)
+             .build()
+             .user_data(EVENTFD_USERDATA);
+ 
+@@ -202,19 +198,6 @@
+         let mut sq = inner.uring.submission();
+         let _ = unsafe { sq.push(&entry) };
+         inner.poller_installed = true;
+-    }
+-
+-    fn install_timeout(&self, inner: &mut UringInner, duration: Duration) {
+-        let timespec = timespec(duration);
+-        unsafe {
+-            std::ptr::replace(self.timespec, timespec);
+-        }
+-        let entry = opcode::Timeout::new(self.timespec as *const Timespec)
+-            .build()
+-            .user_data(TIMEOUT_USERDATA);
+-
+-        let mut sq = inner.uring.submission();
+-        let _ = unsafe { sq.push(&entry) };
+     }
+ 
+     fn inner_park(&self, timeout: Option<Duration>) -> io::Result<()> {
+@@ -247,9 +230,7 @@
+         }
+ 
+         if need_wait {
+-            // Install timeout and eventfd for unpark if sync is enabled
+-
+-            // 1. alloc spaces
++            #[allow(unused_mut)]
+             let mut space = 0;
+             #[cfg(feature = "sync")]
+             if !inner.eventfd_installed {
+@@ -259,33 +240,40 @@
+             if !inner.poller_installed {
+                 space += 1;
+             }
+-            if timeout.is_some() {
+-                space += 1;
+-            }
+             if space != 0 {
+                 Self::flush_space(inner, space)?;
+             }
+ 
+-            // 2.1 install poller
+             #[cfg(feature = "poll-io")]
+             if !inner.poller_installed {
+                 self.install_poller(inner, inner.poll.as_raw_fd());
+             }
+ 
+-            // 2.2 install eventfd and timeout
+             #[cfg(feature = "sync")]
+             if !inner.eventfd_installed {
+                 self.install_eventfd(inner, inner.shared_waker.as_raw_fd());
+             }
+ 
+-            // 2.3 install timeout and submit_and_wait with timeout
+             if let Some(duration) = timeout {
+                 match inner.ext_arg {
+-                    // Submit and Wait with timeout in an TimeoutOp way.
+-                    // Better compatibility(5.4+).
++                    // Older kernels lack EXT_ARG. Keep the timeout local to
++                    // ppoll so no queued SQE can outlive its timespec.
+                     false => {
+-                        self.install_timeout(inner, duration);
+-                        inner.uring.submit_and_wait(1)?;
++                        inner.uring.submit()?;
++                        let mut ring = libc::pollfd {
++                            fd: inner.uring.as_raw_fd(),
++                            events: libc::POLLIN,
++                            revents: 0,
++                        };
++                        let timeout = libc::timespec {
++                            tv_sec: duration.as_secs().try_into().unwrap_or(libc::time_t::MAX),
++                            tv_nsec: duration.subsec_nanos().into(),
++                        };
++                        match crate::syscall!(ppoll(&mut ring, 1, &timeout, std::ptr::null())) {
++                            Ok(_) => {}
++                            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
++                            Err(e) => return Err(e),
++                        }
+                     }
+                     // Submit and Wait with enter args.
+                     // Better performance(5.11+).
+@@ -384,7 +372,25 @@
+             let index = cqe.user_data();
+             match index {
+                 #[cfg(feature = "sync")]
+-                EVENTFD_USERDATA => self.eventfd_installed = false,
++                EVENTFD_USERDATA => {
++                    self.eventfd_installed = false;
++                    if let Err(e) = resultify(&cqe) {
++                        if e.raw_os_error() == Some(libc::ECANCELED) {
++                            continue;
++                        }
++                        return Err(e);
++                    }
++                    loop {
++                        let mut count = 0;
++                        match crate::syscall!(eventfd_read(self.shared_waker.as_raw_fd(), &mut count))
++                        {
++                            Ok(_) => break,
++                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
++                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                            Err(e) => return Err(e),
++                        }
++                    }
++                }
+                 #[cfg(feature = "poll-io")]
+                 POLLER_USERDATA => {
+                     self.poller_installed = false;
+@@ -563,14 +569,6 @@
+     fn drop(&mut self) {
+         trace!("MONOIO DEBUG[IoUringDriver]: drop");
+ 
+-        // Dealloc leaked memory
+-        unsafe { std::ptr::drop_in_place(self.timespec) };
+-
+-        #[cfg(feature = "sync")]
+-        unsafe {
+-            std::ptr::drop_in_place(self.eventfd_read_dst)
+-        };
+-
+         // Deregister thread id
+         #[cfg(feature = "sync")]
+         {
 --- a/src/io/splice.rs
 +++ b/src/io/splice.rs
 @@ -50,3 +50,19 @@
