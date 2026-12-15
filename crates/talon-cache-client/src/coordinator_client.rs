@@ -350,9 +350,6 @@ impl CoordinatorClient {
                         })
                         .await?;
                     self.pool.release(&self.addr, stream);
-                    if matches!(&reply, ControlMessage::Ack { ok: false, .. }) {
-                        talon_telemetry::outcome("error");
-                    }
                     Ok(reply)
                 })
                 .await
@@ -391,9 +388,6 @@ impl CoordinatorClient {
             match result {
                 Ok(reply) => {
                     self.pool.release(&self.addr, stream);
-                    if matches!(&reply, ControlMessage::Ack { ok: false, .. }) {
-                        talon_telemetry::outcome("error");
-                    }
                     Ok(reply)
                 }
                 Err(err) => Err((reused, err)),
@@ -452,11 +446,12 @@ async fn read_control_frame(
     stream.read_exact(&mut payload).await?;
     // `expected` retained for future richer diagnostics.
     let _ = expected;
-    Ok(codec::decode_reply_parts(
-        &header,
-        &payload,
-        CONTROL_SCHEMA_VERSION,
-    )?)
+    let reply = codec::decode_reply_parts(&header, &payload, CONTROL_SCHEMA_VERSION)?;
+    // Both attempts return decoded replies for the caller to interpret after the RPC span ends.
+    if reply.is_error_reply() {
+        talon_telemetry::outcome("error");
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
