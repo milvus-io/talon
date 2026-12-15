@@ -15,6 +15,9 @@ fault-injection origin with:
     malformed chunked streams, and ETag/version mismatch faults.
   - Periodic `/proc/<pid>` and cgroup v2 resource monitoring (RSS, FDs,
     threads, OOM counters) and post-fault worker restart SHA-256 recovery.
+  - Optional cross-run stateful persistence and resume (`--state-dir` /
+    `--resume` / `--reset-state`) with checksummed `manifest.json`, pre-soak
+    recovery verification, and clean shutdown health gating.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -47,6 +51,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable
 
 
@@ -67,6 +72,18 @@ IO_URING_SETUP_SYSCALL = {
     "arm64": 425,
 }
 IO_URING_PARAMS_SIZE = 120
+
+STATE_MANIFEST_FILENAME = "manifest.json"
+STATE_MANIFEST_SCHEMA_VERSION = 1
+STATE_MAX_HISTORY = 100
+STATE_MAX_DELETED = 256
+WORKER_BLOCK_SIZE_BYTES = 65536
+WORKER_CAPACITY_BYTES = 32 << 20
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _AbortSoak(Exception):
+    """Internal control-flow signal to exit `run_soak` cleanly through `finally`."""
 
 
 @dataclass(frozen=True)
@@ -537,7 +554,7 @@ class FaultOriginState:
     """Thread-safe shared state for the programmable S3 fault-injection origin."""
 
     def __init__(self, objects: dict[str, ObjectSpec], seed: int = 1337) -> None:
-        self.objects = objects
+        self.objects = dict(objects)
         self._lock = threading.Lock()
         self._rng = random.Random(seed)
         self._profile = FAULT_PROFILES["none"]
@@ -546,6 +563,7 @@ class FaultOriginState:
         self.stats: dict[str, int] = {
             "head_requests": 0,
             "get_requests": 0,
+            "delete_requests": 0,
             "clean_responses": 0,
             "latency_spikes": 0,
             "http_errors": 0,
@@ -557,6 +575,18 @@ class FaultOriginState:
             "recovery_known_good_origin_heads": 0,
             "recovery_known_good_origin_gets": 0,
         }
+
+    def get_object(self, key: str) -> ObjectSpec | None:
+        with self._lock:
+            return self.objects.get(key)
+
+    def add_object(self, obj: ObjectSpec) -> None:
+        with self._lock:
+            self.objects[obj.key] = obj
+
+    def delete_object(self, key: str) -> ObjectSpec | None:
+        with self._lock:
+            return self.objects.pop(key, None)
 
     def set_profile(self, profile_name: str, enabled: bool) -> None:
         if profile_name not in FAULT_PROFILES:
@@ -729,7 +759,7 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
         def do_HEAD(self) -> None:
             state.inc("head_requests")
             _bucket, key = self._parse_key()
-            obj = state.objects.get(key)
+            obj = state.get_object(key)
             if obj is None:
                 self._send_s3_error(404, "NoSuchKey", "Object not found")
                 return
@@ -756,10 +786,19 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
             self._common_headers(obj.etag)
             self.end_headers()
 
+        def do_DELETE(self) -> None:
+            state.inc("delete_requests")
+            _bucket, key = self._parse_key()
+            state.delete_object(key)
+            state.inc("clean_responses")
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
             state.inc("get_requests")
             _bucket, key = self._parse_key()
-            obj = state.objects.get(key)
+            obj = state.get_object(key)
             if obj is None:
                 self._send_s3_error(404, "NoSuchKey", "Object not found")
                 return
@@ -1098,10 +1137,19 @@ def execute_gateway_read(
                     f"{obj.key}: expected {expected_len} bytes, got {len(body)}"
                 )
             else:
-                expected_bytes = deterministic_bytes(obj.key, start, expected_len)
-                if hashlib.sha256(body).digest() != hashlib.sha256(expected_bytes).digest():
-                    integrity_ok = False
-                    integrity_error = f"{obj.key}: SHA-256 mismatch on HTTP {resp.status}"
+                if byte_range is None:
+                    actual_sha = hashlib.sha256(body).hexdigest()
+                    if actual_sha != obj.sha256:
+                        integrity_ok = False
+                        integrity_error = (
+                            f"{obj.key}: SHA-256 mismatch on HTTP {resp.status} "
+                            f"(expected {obj.sha256[:16]}..., got {actual_sha[:16]}...)"
+                        )
+                else:
+                    expected_bytes = deterministic_bytes(obj.key, start, expected_len)
+                    if hashlib.sha256(body).digest() != hashlib.sha256(expected_bytes).digest():
+                        integrity_ok = False
+                        integrity_error = f"{obj.key}: SHA-256 mismatch on HTTP {resp.status}"
         return RequestOutcome(
             key=obj.key,
             status=status_label,
@@ -1428,6 +1476,7 @@ def verify_known_good_objects(
     known_good: list[ObjectSpec],
     retries: int = 10,
     timeout_s: float = 15.0,
+    log_lines: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read back every known-good object (full + ranged) and assert exact SHA-256."""
     verified = 0
@@ -1446,21 +1495,354 @@ def verify_known_good_objects(
                 )
                 last_status = outcome.status
                 if not outcome.integrity_ok:
-                    failures.append(outcome.integrity_error or f"{obj.key}: integrity error")
+                    detail = outcome.integrity_error or f"{obj.key}: integrity error"
+                    failures.append(detail)
+                    if log_lines is not None:
+                        log_lines.append(
+                            f"FAIL active key={obj.key} range={byte_range} size={obj.size} "
+                            f"expected_sha256={obj.sha256} status={outcome.status} detail={detail}"
+                        )
                     break
                 if outcome.status in ("200", "206"):
                     verified += 1
                     ok = True
+                    if log_lines is not None:
+                        log_lines.append(
+                            f"OK active key={obj.key} range={byte_range} size={obj.size} "
+                            f"sha256={obj.sha256[:16]}... status={outcome.status}"
+                        )
                     break
                 if attempt + 1 < retries:
                     time.sleep(0.25)
             if not ok and not any(obj.key in f for f in failures):
-                failures.append(
+                detail = (
                     f"{obj.key} range={byte_range}: failed after {retries} attempts (last={last_status})"
                 )
+                failures.append(detail)
+                if log_lines is not None:
+                    log_lines.append(
+                        f"FAIL active key={obj.key} range={byte_range} size={obj.size} detail={detail}"
+                    )
     return {
         "objects_checked": len(known_good),
         "reads_verified": verified,
+        "passed": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def execute_gateway_delete(
+    port: int, bucket: str, key: str, timeout_s: float = 15.0
+) -> tuple[bool, str]:
+    """Issue one S3 DELETE through `talon-gateway` to remove and invalidate an object."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+    try:
+        conn.request("DELETE", f"/{bucket}/{key}")
+        resp = conn.getresponse()
+        resp.read()
+        return (resp.status in (200, 204, 404), str(resp.status))
+    except (OSError, http.client.HTTPException) as exc:
+        return (False, f"transport_error:{type(exc).__name__}")
+    finally:
+        conn.close()
+
+
+def verify_deleted_object_absent(
+    port: int, bucket: str, key: str, timeout_s: float = 15.0
+) -> tuple[bool, str]:
+    """Verify a deleted object returns HTTP 404 and does not resurrect from cache."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+    try:
+        conn.request("GET", f"/{bucket}/{key}")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status == 404:
+            return (True, "404")
+        if resp.status in (200, 206):
+            return (
+                False,
+                f"deleted object '{key}' resurrected (HTTP {resp.status}, body_bytes={len(body)})",
+            )
+        return (False, f"deleted object '{key}' check expected HTTP 404, got HTTP {resp.status}")
+    except (OSError, http.client.HTTPException) as exc:
+        return (False, f"deleted object '{key}' check failed: {type(exc).__name__}: {exc}")
+    finally:
+        conn.close()
+
+
+def compute_manifest_checksum(manifest: dict[str, Any]) -> str:
+    """Compute SHA-256 over canonical manifest JSON excluding `manifest_checksum`."""
+    payload = {k: v for k, v in manifest.items() if k != "manifest_checksum"}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def write_state_manifest(state_dir: Path, manifest: dict[str, Any]) -> Path:
+    """Atomically persist `<state_dir>/manifest.json` with checksum and fsync."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    doc = {**manifest, "schema_version": STATE_MANIFEST_SCHEMA_VERSION}
+    doc["manifest_checksum"] = compute_manifest_checksum(doc)
+    path = state_dir / STATE_MANIFEST_FILENAME
+    tmp = state_dir / f".{STATE_MANIFEST_FILENAME}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def validate_state_options(
+    state_dir: str | None,
+    resume: bool,
+    reset_state: bool,
+    recovery_max_objects: int = 128,
+    state_max_objects: int = 64,
+) -> list[str]:
+    """Validate CLI option combinations for `--state-dir` / `--resume` / `--reset-state`."""
+    errors: list[str] = []
+    if resume and not state_dir:
+        errors.append("--resume requires --state-dir")
+    if reset_state and not state_dir:
+        errors.append("--reset-state requires --state-dir")
+    if resume and reset_state:
+        errors.append("--resume and --reset-state cannot be used together")
+    if recovery_max_objects < 0:
+        errors.append("--recovery-max-objects must be >= 0")
+    if state_max_objects < 0:
+        errors.append("--state-max-objects must be >= 0")
+    return errors
+
+
+def load_state_manifest(
+    state_dir: Path,
+    *,
+    expected_bucket: str,
+    expected_block_size: int = WORKER_BLOCK_SIZE_BYTES,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Load and validate `<state_dir>/manifest.json` and persisted cache directory."""
+    manifest_path = state_dir / STATE_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return (None, [f"state_dir '{state_dir}' is not empty but missing '{STATE_MANIFEST_FILENAME}'"])
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return (None, [f"corrupt state manifest '{manifest_path}': {exc}"])
+    if not isinstance(raw, dict):
+        return (None, [f"corrupt state manifest '{manifest_path}': root must be an object"])
+
+    errors: list[str] = []
+    if raw.get("schema_version") != STATE_MANIFEST_SCHEMA_VERSION:
+        errors.append(f"unsupported state manifest schema_version={raw.get('schema_version')!r}")
+    checksum = raw.get("manifest_checksum")
+    if not isinstance(checksum, str) or checksum != compute_manifest_checksum(raw):
+        errors.append("state manifest checksum mismatch")
+    if not isinstance(raw.get("state_id"), str) or not raw["state_id"]:
+        errors.append("state manifest missing state_id")
+    gen = raw.get("generation")
+    if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
+        errors.append(f"state manifest invalid generation={gen!r}")
+    if raw.get("bucket") != expected_bucket:
+        errors.append(f"state manifest bucket mismatch: {raw.get('bucket')!r} != {expected_bucket!r}")
+    if (raw.get("cluster_config") or {}).get("block_size") != expected_block_size:
+        errors.append("state manifest cluster_config.block_size mismatch")
+
+    health = raw.get("health")
+    if not isinstance(health, dict) or health.get("healthy") is not True or health.get("status") != "healthy":
+        reason = health.get("reason") if isinstance(health, dict) else "missing health"
+        errors.append(f"state manifest is marked unhealthy ({reason}); inspect or pass --reset-state")
+    elif health.get("clean_shutdown") is not True:
+        errors.append("state manifest indicates previous run did not shut down cleanly")
+
+    if not isinstance(raw.get("lineage"), dict) or not isinstance(raw["lineage"].get("run_history"), list):
+        errors.append("state manifest missing valid lineage")
+
+    active_keys: set[str] = set()
+    objects = raw.get("objects")
+    if not isinstance(objects, list):
+        errors.append("state manifest 'objects' must be a list")
+    else:
+        for item in objects:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("key"), str)
+                or item.get("bucket") != expected_bucket
+                or not isinstance(item.get("size"), int)
+                or isinstance(item.get("size"), bool)
+                or item["size"] < 0
+                or not isinstance(item.get("etag"), str)
+                or not isinstance(item.get("sha256"), str)
+                or not SHA256_HEX_RE.match(item["sha256"])
+            ):
+                errors.append(f"state manifest has invalid active object entry: {item!r}")
+                continue
+            if item["key"] in active_keys:
+                errors.append(f"state manifest duplicate active key '{item['key']}'")
+            active_keys.add(item["key"])
+
+    deleted = raw.get("deleted_objects")
+    if not isinstance(deleted, list):
+        errors.append("state manifest 'deleted_objects' must be a list")
+    else:
+        seen_del: set[str] = set()
+        for item in deleted:
+            if not isinstance(item, dict) or not isinstance(item.get("key"), str) or item.get("bucket") != expected_bucket:
+                errors.append(f"state manifest has invalid deleted object entry: {item!r}")
+                continue
+            k = item["key"]
+            if k in seen_del or k in active_keys:
+                errors.append(f"state manifest key conflict for '{k}' in deleted_objects")
+            seen_del.add(k)
+
+    cache_dir = state_dir / "cache"
+    if not cache_dir.is_dir():
+        errors.append(f"state_dir '{state_dir}' missing persisted 'cache/' directory")
+    elif isinstance(objects, list) and objects and next(cache_dir.iterdir(), None) is None:
+        errors.append(f"state_dir '{state_dir}' has {len(objects)} manifest objects but 'cache/' is empty")
+
+    return (None, errors) if errors else (raw, [])
+
+
+def prepare_state_dir(
+    state_dir: Path, *, resume: bool, reset_state: bool, expected_bucket: str
+) -> dict[str, Any]:
+    """Validate or initialize `--state-dir` according to `--resume` and `--reset-state`."""
+    if state_dir.exists() and not state_dir.is_dir():
+        return {"ok": False, "resumed": False, "errors": [f"state_dir '{state_dir}' is not a directory"]}
+
+    if reset_state and state_dir.exists():
+        for entry in state_dir.iterdir():
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+
+    if not state_dir.exists() or next(state_dir.iterdir(), None) is None:
+        (state_dir / "cache").mkdir(parents=True, exist_ok=True)
+        return {
+            "ok": True,
+            "resumed": False,
+            "state_id": uuid.uuid4().hex[:16],
+            "generation": 1,
+            "created_at": _utc_now(),
+            "parent_run_id": None,
+            "run_history": [],
+            "inherited_objects": [],
+            "inherited_deleted_objects": [],
+            "errors": [],
+        }
+
+    if not resume:
+        return {
+            "ok": False,
+            "resumed": False,
+            "errors": [
+                f"state_dir '{state_dir}' is not empty; pass --resume to continue or --reset-state to reinitialize"
+            ],
+        }
+
+    manifest, errors = load_state_manifest(state_dir, expected_bucket=expected_bucket)
+    if errors or manifest is None:
+        return {"ok": False, "resumed": False, "errors": errors}
+    lineage = manifest["lineage"]
+    return {
+        "ok": True,
+        "resumed": True,
+        "state_id": manifest["state_id"],
+        "generation": int(manifest["generation"]) + 1,
+        "created_at": str(lineage.get("created_at", _utc_now())),
+        "parent_run_id": lineage.get("last_run_id"),
+        "run_history": list(lineage.get("run_history", [])),
+        "inherited_objects": list(manifest["objects"]),
+        "inherited_deleted_objects": list(manifest["deleted_objects"]),
+        "errors": [],
+    }
+
+
+def sample_recovery_items(
+    items: list[dict[str, Any]], max_objects: int, seed: int, *, prioritize_base: bool = False
+) -> tuple[list[dict[str, Any]], bool]:
+    """Deterministically bound recovery verification to `max_objects` (`0` = all)."""
+    if max_objects <= 0 or len(items) <= max_objects:
+        return (list(items), False)
+    rng = random.Random(seed)
+    if prioritize_base:
+        base = [e for e in items if e.get("origin_kind") == "base"]
+        gen = [e for e in items if e.get("origin_kind") != "base"]
+        if len(base) < max_objects:
+            pick = sorted(rng.sample(range(len(gen)), max_objects - len(base)))
+            return (base + [gen[i] for i in pick], True)
+        items = base
+    pick = sorted(rng.sample(range(len(items)), max_objects))
+    return ([items[i] for i in pick], True)
+
+
+def build_generation_objects(bucket: str, generation: int) -> tuple[list[ObjectSpec], ObjectSpec]:
+    """Return generation-scoped active objects (small + paged) plus one deletable object."""
+    p = f"state-g{generation:04d}"
+    return (
+        [
+            make_object_spec(bucket, f"{p}-small-00.bin", 8192, known_good=True),
+            make_object_spec(bucket, f"{p}-paged-00.bin", 131072, known_good=True),
+        ],
+        make_object_spec(bucket, f"{p}-del-00.bin", 12288, known_good=True),
+    )
+
+
+def verify_persisted_state_recovery(
+    gateway_port: int,
+    active_entries: list[dict[str, Any]],
+    deleted_entries: list[dict[str, Any]],
+    *,
+    log_path: Path | None = None,
+    retries: int = 10,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Verify inherited active objects (size + SHA-256) and confirm deleted objects stay 404."""
+    log_lines = [
+        f"started_at={_utc_now()} active={len(active_entries)} deleted={len(deleted_entries)}"
+    ]
+    specs = [
+        ObjectSpec(
+            bucket=e["bucket"],
+            key=e["key"],
+            size=int(e["size"]),
+            etag=e["etag"],
+            sha256=e["sha256"],
+            known_good=bool(e.get("known_good", True)),
+        )
+        for e in active_entries
+    ]
+    res = verify_known_good_objects(
+        gateway_port, specs, retries=retries, timeout_s=timeout_s, log_lines=log_lines
+    )
+    failures = list(res["failures"])
+    for item in deleted_entries:
+        ok, detail = verify_deleted_object_absent(
+            gateway_port, str(item["bucket"]), str(item["key"]), timeout_s=timeout_s
+        )
+        log_lines.append(
+            f"{'OK' if ok else 'FAIL'} deleted key={item['key']} "
+            f"{'status=' if ok else 'detail='}{detail}"
+        )
+        if not ok:
+            failures.append(detail)
+    log_lines.append(
+        f"finished_at={_utc_now()} passed={not failures} reads_verified={res['reads_verified']}"
+    )
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    return {
+        "objects_checked": len(active_entries),
+        "deleted_checked": len(deleted_entries),
+        "reads_verified": res["reads_verified"],
+        "log_path": str(log_path) if log_path is not None else None,
         "passed": len(failures) == 0,
         "failures": failures,
     }
@@ -1491,6 +1873,35 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"ktls_success_body_bytes=`{kt['ktls_success_body_bytes']}` "
                 f"ktls_error_exchanges=`{kt['ktls_error_exchanges']}` "
                 f"plain=`{kt['plain_exchanges']}` rustls=`{kt['rustls_exchanges']}`",
+            ]
+        )
+    if report.get("state"):
+        st = report["state"]
+        lines.extend(
+            [
+                "",
+                "## Stateful Persistence & Resume",
+                "",
+                f"- `state_dir_enabled`: `{st['state_dir_enabled']}` (state_dir: `{st.get('state_dir')}`, resumed: `{st['resumed']}`, generation: `{st.get('generation', 0)}`)",
+                f"- Inherited / Recovery checked / Recovery failures: `{st.get('inherited_objects', 0)}` (deleted: `{st.get('inherited_deleted_objects', 0)}`) / `{st.get('recovery_checked', 0)}` (deleted: `{st.get('recovery_deleted_checked', 0)}`, sampled: `{st.get('recovery_sampled', False)}`) / `{st.get('recovery_failures', 0)}`",
+                f"- Persisted objects / Clean shutdown / Manifest healthy: `{st.get('persisted_objects', 0)}` (deleted: `{st.get('persisted_deleted_objects', 0)}`) / `{st.get('clean_shutdown')}` / `{st.get('manifest_healthy')}`",
+            ]
+        )
+        if isinstance(st.get("state_lineage"), dict):
+            lin = st["state_lineage"]
+            lines.append(
+                f"- State lineage: state_id=`{lin.get('state_id')}` run_id=`{lin.get('last_run_id')}` "
+                f"parent=`{lin.get('parent_run_id')}` runs=`{lin.get('run_count')}`"
+            )
+    if report.get("state_recovery"):
+        sr = report["state_recovery"]
+        lines.extend(
+            [
+                "",
+                "## Pre-Soak Inherited State Recovery (Zero-Refetch)",
+                "",
+                f"- Passed: `{sr['passed']}` (objects: `{sr['objects_checked']}`, deleted: `{sr.get('deleted_checked', 0)}`, "
+                f"reads: `{sr['reads_verified']}`, origin_gets: `{sr.get('known_good_origin_gets', 0)}`)",
             ]
         )
     if report.get("soak"):
@@ -1570,6 +1981,17 @@ def run_soak(
 
     requested_scheme = getattr(args, "origin_scheme", "auto")
     origin_scheme, scheme_errors = resolve_origin_scheme(args.mode, requested_scheme)
+    state_dir_raw = getattr(args, "state_dir", None)
+    resume = bool(getattr(args, "resume", False))
+    reset_state = bool(getattr(args, "reset_state", False))
+    recovery_max_objects = int(getattr(args, "recovery_max_objects", 128))
+    state_max_objects = int(getattr(args, "state_max_objects", 64))
+    state_opt_errors = validate_state_options(
+        state_dir_raw, resume, reset_state, recovery_max_objects, state_max_objects
+    )
+    state_dir_path = Path(state_dir_raw).resolve() if state_dir_raw else None
+    state_dir_enabled = state_dir_path is not None
+
     preflight = preflight_runtime(args.mode)
     report: dict[str, Any] = {
         "mode": args.mode,
@@ -1586,8 +2008,30 @@ def run_soak(
         "soak": None,
         "resources": None,
         "recovery": None,
+        "state_recovery": None,
+        "state": {
+            "state_dir_enabled": state_dir_enabled,
+            "state_dir": str(state_dir_path) if state_dir_path else None,
+            "manifest_path": str(state_dir_path / STATE_MANIFEST_FILENAME) if state_dir_path else None,
+            "resumed": False,
+            "reset_state": reset_state,
+            "generation": 0,
+            "run_id": None,
+            "inherited_objects": 0,
+            "inherited_deleted_objects": 0,
+            "recovery_checked": 0,
+            "recovery_deleted_checked": 0,
+            "recovery_sampled": False,
+            "recovery_failures": 0,
+            "recovery_failure_details": [],
+            "persisted_objects": 0,
+            "persisted_deleted_objects": 0,
+            "clean_shutdown": False,
+            "manifest_healthy": None,
+            "state_lineage": None,
+        },
         "passed": False,
-        "failures": list(scheme_errors) + list(preflight["failures"]),
+        "failures": list(scheme_errors) + list(state_opt_errors) + list(preflight["failures"]),
     }
 
     if report["failures"]:
@@ -1607,7 +2051,53 @@ def run_soak(
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
     bucket = "soak-bucket"
     known_good, fault_targets = build_object_catalog(bucket)
+
+    logs_dir = output_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    run_started_at = _utc_now()
+    state_ctx: dict[str, Any] | None = None
+    active_entries: dict[str, dict[str, Any]] = {}
+    deleted_entries: list[dict[str, Any]] = []
+    gen_active_specs: list[ObjectSpec] = []
+    this_run_deleted: list[ObjectSpec] = []
+
+    if state_dir_enabled and state_dir_path is not None:
+        prep = prepare_state_dir(
+            state_dir_path, resume=resume, reset_state=reset_state, expected_bucket=bucket
+        )
+        if not prep["ok"]:
+            report["failures"].extend(f"state dir: {err}" for err in prep["errors"])
+            report["state"]["recovery_failures"] = len(prep["errors"])
+            report["state"]["recovery_failure_details"] = list(prep["errors"])
+            write_reports(output_dir, report)
+            return report
+        run_id = (
+            f"gen-{prep['generation']:04d}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+            f"-{uuid.uuid4().hex[:6]}"
+        )
+        state_ctx = {**prep, "run_id": run_id}
+        active_entries = {str(e["key"]): dict(e) for e in prep["inherited_objects"]}
+        deleted_entries = [dict(e) for e in prep["inherited_deleted_objects"]]
+        cache_dir = state_dir_path / "cache"
+        report["state"].update(
+            resumed=bool(prep["resumed"]),
+            generation=int(prep["generation"]),
+            run_id=run_id,
+            inherited_objects=len(prep["inherited_objects"]),
+            inherited_deleted_objects=len(prep["inherited_deleted_objects"]),
+        )
+    else:
+        cache_dir = output_dir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
     all_objects = {obj.key: obj for obj in known_good + fault_targets}
+    if state_ctx and state_ctx["resumed"]:
+        for e in state_ctx["inherited_objects"]:
+            all_objects[e["key"]] = ObjectSpec(
+                e["bucket"], e["key"], int(e["size"]), e["etag"], e["sha256"], bool(e.get("known_good", True))
+            )
+        for e in state_ctx["inherited_deleted_objects"]:
+            all_objects.pop(e["key"], None)
     origin_state = FaultOriginState(all_objects, seed=args.seed)
 
     ca_pem: Path | None = None
@@ -1626,16 +2116,54 @@ def run_soak(
     origin_thread = threading.Thread(target=origin_server.serve_forever, daemon=True)
     origin_thread.start()
 
-    logs_dir = output_dir / "logs"
-    cache_dir = output_dir / "cache"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    def build_manifest(*, healthy: bool, status: str, clean_stop: bool, reason: str | None, updated_at: str, history: list[dict[str, Any]]) -> dict[str, Any]:
+        assert state_ctx is not None
+        return {
+            "state_id": state_ctx["state_id"],
+            "generation": state_ctx["generation"],
+            "bucket": bucket,
+            "cluster_config": {"block_size": WORKER_BLOCK_SIZE_BYTES, "capacity_bytes": WORKER_CAPACITY_BYTES},
+            "health": {
+                "healthy": healthy,
+                "status": status,
+                "clean_shutdown": clean_stop,
+                "reason": reason,
+                "updated_at": updated_at,
+                "last_run_id": state_ctx["run_id"],
+            },
+            "lineage": {
+                "state_id": state_ctx["state_id"],
+                "generation": state_ctx["generation"],
+                "created_at": state_ctx["created_at"],
+                "updated_at": updated_at,
+                "last_run_id": state_ctx["run_id"],
+                "parent_run_id": state_ctx["parent_run_id"],
+                "run_history": history[-STATE_MAX_HISTORY:],
+            },
+            "objects": [active_entries[k] for k in sorted(active_entries)],
+            "deleted_objects": deleted_entries[-STATE_MAX_DELETED:],
+        }
+
+    if state_ctx and state_dir_path is not None:
+        write_state_manifest(
+            state_dir_path,
+            build_manifest(
+                healthy=False,
+                status="in_progress",
+                clean_stop=False,
+                reason="run in progress",
+                updated_at=run_started_at,
+                history=state_ctx["run_history"],
+            ),
+        )
 
     open_logs: list[Any] = []
-    processes: list[subprocess.Popen[Any]] = []
+    processes: list[tuple[str, subprocess.Popen[Any]]] = []
     coord_proc: subprocess.Popen[Any] | None = None
     worker_proc: subprocess.Popen[Any] | None = None
     gateway_proc: subprocess.Popen[Any] | None = None
+    phase1_worker_clean_exit = True
+    clean_shutdown = True
 
     def start_proc(
         name: str, binary: Path, argv: list[str], extra_env: dict[str, str]
@@ -1651,7 +2179,7 @@ def run_soak(
             stderr=log_file,
             env=env,
         )
-        processes.append(proc)
+        processes.append((name, proc))
         return proc, log_path
 
     def start_worker(run_label: str) -> tuple[subprocess.Popen[Any], Path]:
@@ -1720,8 +2248,7 @@ def run_soak(
         report["runtime_checks"]["phase1"] = {"passed": rt_ok_1, "errors": rt_errs_1}
         if not rt_ok_1:
             report["failures"].extend(f"phase1 runtime check: {err}" for err in rt_errs_1)
-            write_reports(output_dir, report)
-            return report
+            raise _AbortSoak()
 
         gateway_env = {
             "TALON_GATEWAY_PROTOCOL": "s3",
@@ -1746,14 +2273,121 @@ def run_soak(
         )
         wait_http_ready(ports["gateway"], "/readyz", timeout_s=25.0)
 
+        # Phase 0 (Stateful Resume): Verify inherited objects (zero-refetch) and deleted absence.
+        if state_ctx and state_ctx["resumed"]:
+            active_check, act_sampled = sample_recovery_items(
+                state_ctx["inherited_objects"], recovery_max_objects, args.seed, prioritize_base=True
+            )
+            del_check, del_sampled = sample_recovery_items(
+                state_ctx["inherited_deleted_objects"], recovery_max_objects, args.seed + 1
+            )
+            state_rec_log = logs_dir / "state-recovery.log"
+            before_srec = origin_state.snapshot_stats()
+            origin_state.set_recovery_mode(True)
+            srec = verify_persisted_state_recovery(
+                ports["gateway"],
+                active_check,
+                del_check,
+                log_path=state_rec_log,
+                retries=15,
+                timeout_s=args.request_timeout_seconds,
+            )
+            origin_state.set_recovery_mode(False)
+            srec_delta = diff_origin_stats(before_srec, origin_state.snapshot_stats())
+            srec_gets = srec_delta.get("recovery_known_good_origin_gets", 0)
+            srec["sampled"] = act_sampled or del_sampled
+            srec["known_good_origin_gets"] = srec_gets
+            srec["known_good_origin_heads"] = srec_delta.get("recovery_known_good_origin_heads", 0)
+            if srec_gets > 0:
+                msg = f"zero-refetch violated during state resume: {srec_gets} known-good origin GETs"
+                srec["passed"] = False
+                srec["failures"].append(msg)
+                with state_rec_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"FAIL zero_refetch detail={msg}\n")
+            report["state_recovery"] = srec
+            report["state"].update(
+                recovery_checked=srec["objects_checked"],
+                recovery_deleted_checked=srec["deleted_checked"],
+                recovery_sampled=srec["sampled"],
+                recovery_failures=len(srec["failures"]),
+                recovery_failure_details=list(srec["failures"]),
+            )
+            if not srec["passed"]:
+                report["failures"].extend(f"state recovery: {err}" for err in srec["failures"])
+                raise _AbortSoak()
+            for item in active_check:
+                if item["key"] in active_entries:
+                    active_entries[item["key"]]["last_verified_generation"] = state_ctx["generation"]
+
         # Phase 1: Warm and commit known-good objects cleanly to on-disk cache.
         origin_state.set_profile("none", enabled=False)
-        warm = verify_known_good_objects(ports["gateway"], known_good, retries=10)
+        warmup_targets = list(known_good)
+        gen_deletable_spec: ObjectSpec | None = None
+        if state_ctx is not None:
+            gen_active_specs, gen_deletable_spec = build_generation_objects(
+                bucket, state_ctx["generation"]
+            )
+            for spec in gen_active_specs + [gen_deletable_spec]:
+                origin_state.add_object(spec)
+            warmup_targets = list(known_good) + list(gen_active_specs) + [gen_deletable_spec]
+
+        warm = verify_known_good_objects(ports["gateway"], warmup_targets, retries=10)
         report["warmup"] = warm
         if not warm["passed"]:
             report["failures"].extend(f"warmup: {err}" for err in warm["failures"])
-            write_reports(output_dir, report)
-            return report
+            raise _AbortSoak()
+
+        if state_ctx is not None:
+            gen = state_ctx["generation"]
+            for kind, specs in (("base", known_good), ("generation", gen_active_specs)):
+                for obj in specs:
+                    prev = active_entries.get(obj.key)
+                    active_entries[obj.key] = {
+                        "bucket": obj.bucket,
+                        "key": obj.key,
+                        "size": obj.size,
+                        "etag": obj.etag,
+                        "sha256": obj.sha256,
+                        "known_good": obj.known_good,
+                        "origin_kind": kind,
+                        "created_generation": int(prev["created_generation"]) if prev else gen,
+                        "last_verified_generation": gen,
+                    }
+            to_delete = [gen_deletable_spec] if gen_deletable_spec else []
+            gen_sorted = sorted(
+                (e for e in active_entries.values() if e.get("origin_kind") == "generation"),
+                key=lambda x: (int(x.get("created_generation", 0)), str(x["key"])),
+            )
+            for old in gen_sorted[: max(0, len(gen_sorted) - state_max_objects)]:
+                to_delete.append(
+                    ObjectSpec(old["bucket"], old["key"], int(old["size"]), old["etag"], old["sha256"], True)
+                )
+            for del_spec in to_delete:
+                ok, detail = execute_gateway_delete(
+                    ports["gateway"], del_spec.bucket, del_spec.key, args.request_timeout_seconds
+                )
+                if not ok:
+                    report["failures"].append(f"state delete failed for '{del_spec.key}': {detail}")
+                    raise _AbortSoak()
+                absent_ok, absent_detail = verify_deleted_object_absent(
+                    ports["gateway"], del_spec.bucket, del_spec.key, args.request_timeout_seconds
+                )
+                if not absent_ok:
+                    report["failures"].append(f"state delete verify: {absent_detail}")
+                    raise _AbortSoak()
+                active_entries.pop(del_spec.key, None)
+                deleted_entries.append(
+                    {
+                        "bucket": del_spec.bucket,
+                        "key": del_spec.key,
+                        "size": del_spec.size,
+                        "etag": del_spec.etag,
+                        "sha256": del_spec.sha256,
+                        "deleted_generation": gen,
+                        "deleted_at": _utc_now(),
+                    }
+                )
+                this_run_deleted.append(del_spec)
 
         # Phase 2: Open-loop soak under programmable origin faults + resource sampling.
         origin_stats_before_soak = origin_state.snapshot_stats()
@@ -1761,7 +2395,7 @@ def run_soak(
         monitor = ResourceMonitor(worker_proc, interval_s=0.5)
         monitor.start()
 
-        request_pool = known_good + fault_targets
+        request_pool = known_good + gen_active_specs + fault_targets
 
         def dispatch_one(seq: int, scheduled_at: float) -> RequestOutcome:
             obj = request_pool[seq % len(request_pool)]
@@ -1811,6 +2445,7 @@ def run_soak(
         origin_state.set_profile("none", enabled=False)
         exit_code = stop_process(worker_proc, timeout_s=20.0)
         if exit_code != 0:
+            phase1_worker_clean_exit = False
             report["failures"].append(
                 f"worker did not shut down cleanly before restart recovery (exit {exit_code})"
             )
@@ -1821,6 +2456,7 @@ def run_soak(
         if not ktls_check["passed"]:
             report["failures"].extend(f"ktls transfer check: {err}" for err in ktls_check["errors"])
 
+        origin_stats_before_recovery = origin_state.snapshot_stats()
         origin_state.set_recovery_mode(True)
         if before_recovery_restart is not None:
             before_recovery_restart(cache_dir)
@@ -1833,11 +2469,20 @@ def run_soak(
         if not rt_ok_2:
             report["failures"].extend(f"phase2 runtime check: {err}" for err in rt_errs_2)
 
-        recovery = verify_known_good_objects(ports["gateway"], known_good, retries=20)
+        recovery_targets = known_good + gen_active_specs
+        recovery = verify_known_good_objects(ports["gateway"], recovery_targets, retries=20)
+        for del_spec in this_run_deleted:
+            absent_ok, absent_detail = verify_deleted_object_absent(
+                ports["gateway"], del_spec.bucket, del_spec.key, args.request_timeout_seconds
+            )
+            if not absent_ok:
+                recovery["passed"] = False
+                recovery["failures"].append(absent_detail)
         final_origin_stats = origin_state.snapshot_stats()
         report["origin_stats"] = final_origin_stats
-        rec_gets = final_origin_stats.get("recovery_known_good_origin_gets", 0)
-        rec_heads = final_origin_stats.get("recovery_known_good_origin_heads", 0)
+        rec_delta = diff_origin_stats(origin_stats_before_recovery, final_origin_stats)
+        rec_gets = rec_delta.get("recovery_known_good_origin_gets", 0)
+        rec_heads = rec_delta.get("recovery_known_good_origin_heads", 0)
         recovery["known_good_origin_gets"] = rec_gets
         recovery["known_good_origin_heads"] = rec_heads
         if rec_gets > 0:
@@ -1849,11 +2494,27 @@ def run_soak(
         if not recovery["passed"]:
             report["failures"].extend(f"recovery: {err}" for err in recovery["failures"])
 
+    except _AbortSoak:
+        pass
     except Exception as exc:  # noqa: BLE001 - capture top-level harness error in report
         report["failures"].append(f"harness error: {type(exc).__name__}: {exc}")
     finally:
-        for proc in reversed(processes):
-            stop_process(proc, timeout_s=10.0)
+        clean_shutdown = phase1_worker_clean_exit
+        shutdown_errors: list[str] = []
+        stopped: set[int] = set()
+        for label, proc, timeout_s in (
+            ("gateway", gateway_proc, 15.0),
+            ("worker", worker_proc, 20.0),
+            ("coordinator", coord_proc, 15.0),
+            *((n, p, 10.0) for n, p in reversed(processes)),
+        ):
+            if proc is None or id(proc) in stopped:
+                continue
+            stopped.add(id(proc))
+            rc = stop_process(proc, timeout_s=timeout_s)
+            if rc != 0:
+                clean_shutdown = False
+                shutdown_errors.append(f"{label} did not shut down cleanly (exit {rc})")
         origin_server.shutdown()
         origin_server.server_close()
         for log_file in open_logs:
@@ -1861,8 +2522,58 @@ def run_soak(
                 log_file.close()
             except OSError:
                 pass
+        if state_dir_enabled:
+            for err in shutdown_errors:
+                if err not in report["failures"]:
+                    report["failures"].append(err)
 
     report["passed"] = len(report["failures"]) == 0
+    report["state"]["clean_shutdown"] = clean_shutdown
+    if state_ctx is not None and state_dir_path is not None:
+        finished_at = _utc_now()
+        healthy = report["passed"] and clean_shutdown
+        history = (
+            state_ctx["run_history"]
+            + [
+                {
+                    "run_id": state_ctx["run_id"],
+                    "generation": state_ctx["generation"],
+                    "mode": args.mode,
+                    "fault_profile": args.fault_profile,
+                    "started_at": run_started_at,
+                    "finished_at": finished_at,
+                    "resumed": state_ctx["resumed"],
+                    "passed": report["passed"],
+                    "clean_shutdown": clean_shutdown,
+                    "active_objects": len(active_entries),
+                    "deleted_objects": len(deleted_entries),
+                }
+            ]
+        )[-STATE_MAX_HISTORY:]
+        manifest = build_manifest(
+            healthy=healthy,
+            status="healthy" if healthy else "unhealthy",
+            clean_stop=clean_shutdown,
+            reason=None if healthy else "; ".join(report["failures"][:3]),
+            updated_at=finished_at,
+            history=history,
+        )
+        write_state_manifest(state_dir_path, manifest)
+        report["state"].update(
+            persisted_objects=len(manifest["objects"]),
+            persisted_deleted_objects=len(manifest["deleted_objects"]),
+            manifest_healthy=healthy,
+            state_lineage={
+                "state_id": state_ctx["state_id"],
+                "generation": state_ctx["generation"],
+                "created_at": state_ctx["created_at"],
+                "updated_at": finished_at,
+                "last_run_id": state_ctx["run_id"],
+                "parent_run_id": state_ctx["parent_run_id"],
+                "run_count": len(history),
+                "recent_runs": history[-10:],
+            },
+        )
     write_reports(output_dir, report)
     return report
 
@@ -1945,7 +2656,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Directory for report.json, summary.md, logs, and temporary cache",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="Persistent directory for Talon cache and manifest.json across runs",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from --state-dir (initializes if empty; fails if corrupt/unhealthy)",
+    )
+    parser.add_argument(
+        "--reset-state",
+        action="store_true",
+        help="Clear and reinitialize --state-dir from scratch (mutually exclusive with --resume)",
+    )
+    parser.add_argument(
+        "--recovery-max-objects",
+        type=int,
+        default=128,
+        help="Maximum inherited active/deleted objects verified on --resume (0 verifies all)",
+    )
+    parser.add_argument(
+        "--state-max-objects",
+        type=int,
+        default=64,
+        help="Maximum generation-scoped active objects retained in --state-dir",
+    )
+    args = parser.parse_args(argv)
+    state_errors = validate_state_options(
+        args.state_dir, args.resume, args.reset_state, args.recovery_max_objects, args.state_max_objects
+    )
+    if state_errors:
+        parser.error("; ".join(state_errors))
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -8,7 +8,7 @@ Talon runs a three-tier continuous fuzzing and fault-injection architecture desi
 | --- | --- | --- | --- |
 | **L1** | Input, wire, HTTP/kTLS, auth, and on-disk format parsers (5 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
 | **L2** | Structure-aware stateful reference-model fuzzers for storage, catalog, index, and packed metadata (3 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
-| **L3** | End-to-end native (`io_uring` + kTLS) vs Tokio soak & fault-injection harness | Self-hosted Linux runner (`scripts/l3_soak_fuzz.py`) | `workflow_dispatch` + opt-in schedule (`fuzz-l3-soak.yml`) |
+| **L3** | End-to-end native (`io_uring` + kTLS) vs Tokio soak & fault-injection harness | Jenkins executor (`jenkins-milvus-ci.milvus.io`, `scripts/l3_soak_fuzz.py`) | `workflow_dispatch` + opt-in schedule / `v*` tags (`fuzz-l3-soak.yml`) |
 
 ### Target Inventory
 
@@ -178,6 +178,7 @@ To onboard Talon to OSS-Fuzz:
 - **Open-loop arrival-rate load generator & traffic gates**: schedules arrivals on a monotonic clock independently of response completion (Poisson or fixed inter-arrival) across a bounded worker pool so latency stalls cannot mask queueing (no coordinated omission). Reports scheduled vs achieved RPS, p50/p95/p99 latency, peak in-flight depth, known-good success rate, and status/error breakdown. Fails on silent corruption, zero successful known-good responses, unexpected errors in `none`, or zero injected faults under fault profiles.
 - **Programmable fault profiles** (`none`, `mild`, `chaos`, `truncation`, `chunked`): injects origin latency spikes, HTTP 500/503/429/404 bursts, mid-body TCP resets, truncated `Content-Length` EOFs, fragmented and malformed chunked-transfer streams, and HTTP 412 ETag/version mismatches (verifying truncated or malformed responses are never served as valid cached data).
 - **Resource bounds & zero-refetch restart recovery**: periodically samples `/proc/<pid>/status` (`VmRSS`, `Threads`), `/proc/<pid>/fd` count, and cgroup v2 (`memory.current`, `memory.events` `oom`/`oom_kill`), asserting bounded RSS growth, bounded FDs, and zero OOM/unexpected exits. After the fault phase ends, cleanly stops `talon-worker`, switches the origin into zero-refetch recovery mode (allowing metadata `HEAD` requests while counting and rejecting any origin `GET` for known-good objects with HTTP `503`), restarts `talon-worker` against the same on-disk cache root, and verifies `recovery_known_good_origin_gets == 0` while every committed known-good object (full + ranged) reads back from cache with exact SHA-256 byte integrity.
+- **Cross-run stateful persistence & resume (`--state-dir`, `--resume`, `--reset-state`)**: optionally persists `talon-worker` cache data (`cache/`) and an atomic checksummed `manifest.json` (active object keys/sizes/SHA-256 checksums, deleted object tombstones, run lineage, and shutdown health) inside `--state-dir` for multi-day/multi-week Jenkins or PVC/S3 snapshot continuity. On `--resume`, empty directories initialize cleanly while corrupt, incomplete, or unhealthy states fail fast without silent reset; healthy inherited states undergo zero-refetch pre-soak active object checksum/size verification and deleted-object non-resurrection checks (bounded by `--recovery-max-objects`, with generation retention capped by `--state-max-objects`) before starting the next soak generation. On completion, processes shut down in `gateway -> worker -> coordinator` order before writing the final `manifest.json` health gate (`health.healthy` / `health.clean_shutdown`) and `state` / `state_recovery` fields in `report.json` and `summary.md`.
 
 ### Running Locally
 
@@ -193,17 +194,34 @@ python3 scripts/l3_soak_fuzz.py \
   --output-dir /tmp/talon-l3-soak
 ```
 
+For stateful cross-run soak and recovery continuity:
+
+```bash
+python3 scripts/l3_soak_fuzz.py \
+  --bin-dir target/debug \
+  --mode tokio \
+  --duration-seconds 30 \
+  --target-rps 20 \
+  --fault-profile chaos \
+  --state-dir /data/talon-l3-state \
+  --resume \
+  --output-dir /tmp/talon-l3-soak-run2
+```
+
 Run `--mode native` on a host with `io_uring` and kTLS enabled.
 
-### Self-Hosted Runner Provisioning (`.github/workflows/fuzz-l3-soak.yml`)
+### Scheduled & Manual Jenkins Dispatch (`.github/workflows/fuzz-l3-soak.yml`)
 
-GitHub-hosted runners may block `io_uring` via seccomp or omit the Linux `tls` kernel module. Provision a dedicated Linux runner for native L3 soak runs:
+`.github/workflows/fuzz-l3-soak.yml` runs as a lightweight asynchronous dispatcher on `ubuntu-latest` and triggers the dedicated `jenkins-milvus-ci.milvus.io` L3 executor (`talon/l3-soak-fuzz`) without blocking on multi-hour soak durations:
 
-1. **Kernel requirements**:
-   - Linux 5.15+ (6.1+ recommended for TLS 1.3 kTLS rekey support) with `io_uring` enabled (`/proc/sys/kernel/io_uring_disabled` set to `0` and container/runtime seccomp allowing `io_uring_setup`, `io_uring_enter`, `io_uring_register`).
-   - Kernel TLS module loaded (`modprobe tls`; verify `/sys/module/tls` exists and `SOL_TLS` TX/RX probe succeeds).
-   - `protobuf-compiler`, `python3`, and the pinned Rust toolchain (`1.96.1`) installed on the runner.
-2. **Repository variables**:
-   - `vars.TALON_L3_RUNNER_LABELS`: JSON array of runner labels (default `["self-hosted", "linux", "talon-l3-soak"]`).
-   - `vars.ENABLE_L3_SOAK_SCHEDULE`: set to `'true'` to enable the scheduled nightly run; leave unset on forks or unprovisioned repos so scheduled jobs are skipped cleanly.
-3. **Reports**: each run uploads `report.json` and `summary.md` via `actions/upload-artifact@v4` (14-day retention) with zero Actions cache writes.
+1. **Schedules & triggers** (scheduled and `v*` tag triggers are guarded by `vars.ENABLE_L3_SOAK_SCHEDULE == 'true'` so forks skip cleanly):
+   - Mon–Thu `02:15 Asia/Shanghai` (`15 18 * * 0-3` UTC): `RUN_PROFILE=nightly` (2h)
+   - Fri `00:15 Asia/Shanghai` (`15 16 * * 4` UTC): `RUN_PROFILE=weekly` (72h)
+   - `workflow_dispatch`: supports `run_profile`, `mode`, `duration_seconds`, `target_rps`, `fault_profile`, `seed`, and `dry_run`.
+2. **Repository secrets & variables**:
+   - `secrets.TALON_JENKINS_URL`: optional Jenkins base URL (defaults to `https://jenkins-milvus-ci.milvus.io`).
+   - `secrets.TALON_JENKINS_USER` and `secrets.TALON_JENKINS_API_TOKEN`: Jenkins API credentials for `POST /job/talon/job/l3-soak-fuzz/buildWithParameters`.
+   - `vars.ENABLE_L3_SOAK_SCHEDULE`: set to `'true'` to enable scheduled and release-tag dispatches.
+3. **Executor kernel requirements & callbacks**:
+   - The Jenkins executor host provides Linux 5.15+ (6.1+ recommended for TLS 1.3 kTLS rekey) with `io_uring` enabled (`/proc/sys/kernel/io_uring_disabled=0`) and the kernel `tls` module loaded (`SOL_TLS` TX/RX).
+   - Jenkins reports Commit Status `talon/l3-soak-<profile>` on start/completion and opens/updates a GitHub issue on failure, with zero GitHub Actions cache writes.
