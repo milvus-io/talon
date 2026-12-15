@@ -511,7 +511,7 @@ impl Coordinator {
         ) {
             anyhow::bail!("unexpected metadata worker response: {reply:?}");
         }
-        if matches!(&reply, ControlMessage::Ack { ok: false, .. }) {
+        if reply.is_error_reply() {
             talon_telemetry::outcome("error");
         }
         Ok((stream, reply))

@@ -1463,13 +1463,32 @@ async fn retained_metadata_preserves_corrupt_protocol_and_discovery_outage() {
 async fn empty_metadata_returns_unavailable() {
     let coord = proxy_test_coordinator();
     coord.observability.check_ready().await.unwrap();
+    let (mut client, stream) = tokio::io::duplex(4096);
+    let connection = tokio::spawn(handle_conn(
+        stream,
+        coord.clone(),
+        ControlAccess::Legacy,
+        Ipv4Addr::LOCALHOST.into(),
+    ));
+    client
+        .write_all(&codec::encode(1, &stat_request()).unwrap())
+        .await
+        .unwrap();
+    let (_, _, reply, _) = read_control(&mut client).await.unwrap().unwrap();
     assert!(matches!(
-        coord.dispatch(stat_request()).await,
+        reply,
         ControlMessage::ControlFailure {
             code: talon_transport::DataErrorCode::Unavailable,
             ..
         }
     ));
+    drop(client);
+    connection.await.unwrap().unwrap();
+    assert!(coord
+        .observability
+        .metrics()
+        .render()
+        .contains("talon_coordinator_control_errors_total{operation=\"other\"} 1"));
 }
 
 #[tokio::test]

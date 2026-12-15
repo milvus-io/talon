@@ -208,14 +208,7 @@ where
                 if let ControlMessage::MembershipList { view } = &mut reply {
                     state.zone_affinity.advertise(view, peer_ip);
                 }
-                let error = matches!(
-                    &reply,
-                    ControlMessage::Ack { ok: false, .. }
-                        | ControlMessage::NodeStatusAck {
-                            accepted: false,
-                            ..
-                        }
-                );
+                let error = reply.is_error_reply();
                 if error {
                     talon_telemetry::outcome("error");
                 }

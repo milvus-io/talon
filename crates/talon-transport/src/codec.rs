@@ -269,6 +269,33 @@ pub struct ZonedNodeInfo {
 }
 
 impl ControlMessage {
+    /// Whether the reply reports a failure, independent of request/reply matching.
+    pub fn is_error_reply(&self) -> bool {
+        match self {
+            Self::ControlFailure { .. } | Self::StaleMapping { .. } => true,
+            Self::Ack { ok, .. } => !ok,
+            Self::NodeStatusAck { accepted, .. } => !accepted,
+            Self::BatchLoadResult { failures } => !failures.is_empty(),
+            Self::PlacementLookup { .. }
+            | Self::PlacementResponse { .. }
+            | Self::Load { .. }
+            | Self::EpochBump { .. }
+            | Self::MembershipQuery {}
+            | Self::MembershipList { .. }
+            | Self::NodeStatusHeartbeat { .. }
+            | Self::StatObject { .. }
+            | Self::ObjectStat { .. }
+            | Self::ListObjects { .. }
+            | Self::ObjectList { .. }
+            | Self::MappingRevisionQuery { .. }
+            | Self::MappingRevisionValue { .. }
+            | Self::MappingRevisionUpdate { .. }
+            | Self::MappingRevisionAck { .. }
+            | Self::LoadBlock { .. }
+            | Self::BatchLoad { .. } => false,
+        }
+    }
+
     /// Oldest supported schema with a wire representation of this message.
     ///
     /// A schema 6 membership reply omits client zone hints.
@@ -758,6 +785,49 @@ mod tests {
                 worker_incarnation: "worker-inc-1".into(),
             },
         ]
+    }
+
+    #[test]
+    fn control_error_replies_include_rejections_and_partial_failures() {
+        for reply in [
+            ControlMessage::ControlFailure {
+                code: crate::DataErrorCode::Timeout,
+                message: "deadline exceeded".into(),
+            },
+            ControlMessage::Ack {
+                ok: false,
+                detail: None,
+            },
+            ControlMessage::NodeStatusAck {
+                accepted: false,
+                serving: false,
+                detail: None,
+            },
+            ControlMessage::StaleMapping {
+                namespace: "ns".into(),
+                current: 1,
+            },
+            ControlMessage::BatchLoadResult {
+                failures: vec![LoadBlockFailure::new(1, "failed".into())],
+            },
+        ] {
+            assert!(reply.is_error_reply(), "{reply:?}");
+        }
+        for reply in [
+            ControlMessage::Ack {
+                ok: true,
+                detail: None,
+            },
+            ControlMessage::NodeStatusAck {
+                accepted: true,
+                serving: false,
+                detail: None,
+            },
+            ControlMessage::BatchLoadResult { failures: vec![] },
+            ControlMessage::ObjectList { entries: vec![] },
+        ] {
+            assert!(!reply.is_error_reply(), "{reply:?}");
+        }
     }
 
     #[test]
