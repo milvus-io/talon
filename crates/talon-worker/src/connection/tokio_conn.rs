@@ -125,7 +125,6 @@ pub async fn handle_conn(
     tokio::pin!(stopped);
     let _active_connection = observability.metrics().track_connection();
     loop {
-        let request_started = Instant::now();
         // Read one frame with a per-type size cap enforced BEFORE allocation and
         // a read timeout, so a peer cannot pin a 320 MiB buffer by advertising a
         // huge length and stalling (issue #111).
@@ -148,6 +147,7 @@ pub async fn handle_conn(
         if observability.shutdown().is_stopped() {
             return Ok(());
         }
+        let request_started = Instant::now();
         let (metadata, _) =
             talon_transport::envelope::decode(&header, &payload).inspect_err(|_| {
                 log_request_failure(
