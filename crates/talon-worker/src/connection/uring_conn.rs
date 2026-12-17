@@ -70,7 +70,6 @@ pub async fn handle_conn(
     let mut reader = BufferedFrameReader::new();
     let mut send_pipe = None;
     loop {
-        let request_started = Instant::now();
         let (header, payload) = match tokio::select! {
             biased;
             _ = &mut stopped => return Ok(()),
@@ -90,6 +89,7 @@ pub async fn handle_conn(
         if observability.shutdown().is_stopped() {
             return Ok(());
         }
+        let request_started = Instant::now();
         let (metadata, _) =
             talon_transport::envelope::decode(&header, &payload).inspect_err(|_| {
                 log_request_failure(
@@ -1419,6 +1419,100 @@ mod tests {
             Vec::new()
         };
         (header, body)
+    }
+
+    async fn assert_idle_wait_excluded(
+        addr: std::net::SocketAddr,
+        obs: &WorkerObservability,
+        served: impl std::future::Future<Output = ()>,
+    ) {
+        use std::time::Duration;
+
+        let duration_sum = |count| {
+            let metrics = obs.metrics().render();
+            let expected = format!("talon_worker_request_duration_seconds_count {count}");
+            assert!(metrics.lines().any(|line| line == expected));
+            metrics
+                .lines()
+                .find_map(|line| line.strip_prefix("talon_worker_request_duration_seconds_sum "))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let request = RangeRequest {
+            object: ObjectId::new(talon_core::Backend::Azure, "c", "obj"),
+            offset: 0,
+            len: 4,
+        };
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut round_trip = async |id| {
+            let frame = encode_request(id, &request).unwrap();
+            client.write_all(frame).await.0.unwrap();
+            let (header, _) = read_response(&mut client).await;
+            assert_eq!(header.request_id, id);
+            assert!(!header.flags.contains(Flags::ERROR));
+        };
+        round_trip(1).await;
+        // Tokio can still be finishing the write when the client reads it.
+        monoio::time::timeout(Duration::from_secs(2), async {
+            while !obs
+                .metrics()
+                .render()
+                .contains("talon_worker_request_duration_seconds_count 1")
+            {
+                monoio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        monoio::time::sleep(Duration::from_millis(50)).await;
+        let first = duration_sum(1);
+
+        // Bound server time by the entire second round trip, including EOF and
+        // handler completion so the response write has been accounted for.
+        let start = Instant::now();
+        round_trip(2).await;
+        drop(client);
+        served.await;
+        let elapsed = start.elapsed().as_secs_f64();
+        let second = duration_sum(2) - first;
+        assert!(second > 0.0 && second <= elapsed, "{second}s vs {elapsed}s");
+    }
+
+    #[test]
+    fn tokio_conn_excludes_idle_wait() {
+        let root = tempfile::tempdir().unwrap();
+        run(async {
+            let (runtime, obs) = build(root.path(), Arc::new(RampBackend), 16);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_obs = obs.clone();
+            let task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                crate::tokio_conn::handle_conn(stream, Worker::standalone(runtime), server_obs)
+                    .await
+                    .unwrap();
+            });
+            assert_idle_wait_excluded(addr, &obs, async { task.await.unwrap() }).await;
+        });
+    }
+
+    #[test]
+    fn uring_conn_excludes_idle_wait() {
+        let root = tempfile::tempdir().unwrap();
+        run(async {
+            let (runtime, obs) = build(root.path(), Arc::new(RampBackend), 16);
+            let listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_obs = obs.clone();
+            let task = monoio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_conn(stream, Worker::standalone(runtime), server_obs)
+                    .await
+                    .unwrap();
+            });
+            assert_idle_wait_excluded(addr, &obs, task).await;
+        });
     }
 
     #[test]
