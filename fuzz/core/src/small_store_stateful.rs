@@ -5,7 +5,6 @@
 //! policy pinning & eviction budgets, segment rollover/compaction (`maintain`), and full-byte
 //! audit + restart (clean sealed shutdown and unsealed crash reopen).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -15,6 +14,7 @@ use bytes::Bytes;
 use talon_core::{Backend, BlockId, ObjectId, Version};
 use talon_worker::small_store::SmallObjectStore;
 use talon_worker::{BlockIndex, CacheUnit};
+use tokio::runtime::{Builder, Runtime};
 
 const MAX_FUZZ_BYTES: usize = 64 * 1024;
 const MAX_OPS: usize = 28;
@@ -26,13 +26,11 @@ const THRESHOLD: u64 = 8 * 1024;
 const SEGMENT_SIZE: u64 = 76 * 1024;
 const CAPACITY: u64 = 384 * 1024;
 
-thread_local! {
-    static TOKIO_RT: RefCell<tokio::runtime::Runtime> = RefCell::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("current-thread tokio runtime for small_store_stateful fuzz target")
-    );
+fn new_runtime() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread tokio runtime for small_store_stateful fuzz target")
 }
 
 #[derive(Arbitrary, Debug)]
@@ -192,14 +190,13 @@ pub fn fuzz(data: &[u8]) {
         return;
     }
 
-    TOKIO_RT.with(|rt| {
-        rt.borrow().block_on(run_scenario(track_clock, ops));
-    });
+    run_scenario(track_clock, ops);
 }
 
-async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
+fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
     let dir = tempfile::tempdir().expect("create tempdir for small_store_stateful");
-    let open_bound = || {
+    let open_bound = |rt: &Runtime| {
+        let _guard = rt.enter();
         let store = Arc::new(
             SmallObjectStore::open(
                 dir.path().to_owned(),
@@ -215,7 +212,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
         (store, index, lru)
     };
 
-    let (mut store, mut _index, mut lru) = open_bound();
+    let mut rt = new_runtime();
+    let (mut store, mut _index, mut lru) = open_bound(&rt);
     let mut model: HashMap<CacheUnit, ModelEntry> = HashMap::new();
 
     for op in ops.into_iter().take(MAX_OPS) {
@@ -232,28 +230,23 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                 if let Some(existing) = model.get(&unit) {
                     if existing.bytes == payload {
                         // Identical bytes for same immutable identity must succeed idempotently.
-                        store
-                            .put(&unit, Bytes::from(payload))
-                            .await
+                        rt.block_on(store.put(&unit, Bytes::from(payload)))
                             .expect("idempotent put of identical bytes must succeed");
                     } else {
                         // Conflicting bytes for existing immutable identity MUST be rejected
                         // without corrupting the stored payload.
                         assert!(
-                            store.put(&unit, Bytes::from(payload)).await.is_err(),
+                            rt.block_on(store.put(&unit, Bytes::from(payload))).is_err(),
                             "conflicting overwrite of immutable small-object key must fail"
                         );
                     }
-                    let verify = store
-                        .read(&unit)
-                        .await
+                    let verify = rt
+                        .block_on(store.read(&unit))
                         .expect("read after duplicate/conflicting put")
                         .expect("existing key must remain readable");
                     assert_eq!(verify.as_ref(), existing.bytes.as_slice());
                 } else {
-                    store
-                        .put(&unit, Bytes::from(payload.clone()))
-                        .await
+                    rt.block_on(store.put(&unit, Bytes::from(payload.clone())))
                         .expect("fresh small_store put must succeed");
                     model.insert(
                         unit.clone(),
@@ -264,9 +257,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         },
                     );
                     assert!(store.contains(&unit));
-                    let got = store
-                        .read(&unit)
-                        .await
+                    let got = rt
+                        .block_on(store.read(&unit))
                         .expect("read-your-writes")
                         .expect("newly put key must be present");
                     assert_eq!(got.as_ref(), payload.as_slice());
@@ -281,9 +273,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                 let unit = key_unit(usize::from(key_idx));
                 match model.get(&unit) {
                     Some(entry) => {
-                        let actual = store
-                            .read(&unit)
-                            .await
+                        let actual = rt
+                            .block_on(store.read(&unit))
                             .expect("read resident key")
                             .expect("resident key must exist");
                         assert_eq!(actual.as_ref(), entry.bytes.as_slice());
@@ -292,9 +283,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         let start = usize::from(range_start) % total;
                         let max_len = total - start;
                         let len = (usize::from(range_len) % max_len).max(1);
-                        let handle = store
-                            .fuzz_get_range(&unit, start as u64, len as u64)
-                            .await
+                        let handle = rt
+                            .block_on(store.fuzz_get_range(&unit, start as u64, len as u64))
                             .expect("valid range must succeed")
                             .expect("resident key range handle");
                         let mut slice = vec![0u8; len];
@@ -305,11 +295,16 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         assert_eq!(slice.as_slice(), &entry.bytes[start..start + len]);
 
                         // Out-of-bounds range must return an error, never panic or over-read.
-                        assert!(store.fuzz_get_range(&unit, total as u64, 1).await.is_err());
+                        assert!(rt
+                            .block_on(store.fuzz_get_range(&unit, total as u64, 1))
+                            .is_err());
                     }
                     None => {
                         assert!(!store.contains(&unit));
-                        assert!(store.read(&unit).await.expect("read absent").is_none());
+                        assert!(rt
+                            .block_on(store.read(&unit))
+                            .expect("read absent")
+                            .is_none());
                     }
                 }
             }
@@ -321,10 +316,14 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         lru.unpin(&unit);
                     }
                 }
-                store.delete(&unit).await.expect("delete is idempotent");
+                rt.block_on(store.delete(&unit))
+                    .expect("delete is idempotent");
                 lru.remove(&unit);
                 assert!(!store.contains(&unit));
-                assert!(store.read(&unit).await.expect("read deleted").is_none());
+                assert!(rt
+                    .block_on(store.read(&unit))
+                    .expect("read deleted")
+                    .is_none());
             }
 
             SmallOp::DeleteAndReadmit {
@@ -338,14 +337,13 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         lru.unpin(&unit);
                     }
                 }
-                store.delete(&unit).await.expect("delete before readmit");
+                rt.block_on(store.delete(&unit))
+                    .expect("delete before readmit");
                 lru.remove(&unit);
                 assert!(!store.contains(&unit));
 
                 let payload = synth_payload(&unit, payload_len, payload_seed);
-                store
-                    .put(&unit, Bytes::from(payload.clone()))
-                    .await
+                rt.block_on(store.put(&unit, Bytes::from(payload.clone())))
                     .expect("readmit after delete must succeed with new bytes");
                 model.insert(
                     unit.clone(),
@@ -355,9 +353,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         pins: 0,
                     },
                 );
-                let got = store
-                    .read(&unit)
-                    .await
+                let got = rt
+                    .block_on(store.read(&unit))
                     .expect("read readmitted")
                     .expect("readmitted key must exist");
                 assert_eq!(got.as_ref(), payload.as_slice());
@@ -390,9 +387,7 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                         entry.pins, 0,
                         "pinned small-store unit must never be evicted"
                     );
-                    store
-                        .delete(&victim)
-                        .await
+                    rt.block_on(store.delete(&victim))
                         .expect("delete evicted victim from store");
                 }
                 let bytes_after = lru.total_bytes();
@@ -409,25 +404,22 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
             }
 
             SmallOp::Maintain { checkpoint } => {
-                let _ = store
-                    .maintain(checkpoint)
-                    .await
+                let _ = rt
+                    .block_on(store.maintain(checkpoint))
                     .expect("maintain must succeed");
                 if checkpoint {
                     for entry in model.values_mut() {
                         entry.durable = true;
                     }
                 }
-                audit_all(&store, &model, "post-maintain").await;
+                rt.block_on(audit_all(&store, &model, "post-maintain"));
             }
 
             SmallOp::AuditAndRestart { clean_shutdown } => {
                 // Full-byte audit before restart.
-                audit_all(&store, &model, "pre-restart-audit").await;
+                rt.block_on(audit_all(&store, &model, "pre-restart-audit"));
                 if clean_shutdown {
-                    store
-                        .fuzz_seal_for_shutdown()
-                        .await
+                    rt.block_on(store.fuzz_seal_for_shutdown())
                         .expect("clean seal_for_shutdown must succeed");
                     for entry in model.values_mut() {
                         entry.durable = true;
@@ -444,10 +436,11 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                 drop(_index);
                 drop(store);
 
-                let (new_store, new_index, new_lru) = open_bound();
-                store = new_store;
-                _index = new_index;
-                lru = new_lru;
+                // Detached segment pipelines can still own the journal. Cancel them
+                // and wait for blocking I/O before reopening the same directory.
+                drop(rt);
+                rt = new_runtime();
+                (store, _index, lru) = open_bound(&rt);
 
                 // Verify post-restart invariants:
                 // 1. Every durable live entry MUST survive with exact matching bytes.
@@ -458,9 +451,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                     let unit = key_unit(idx);
                     match model.get(&unit) {
                         Some(entry) => {
-                            let actual = store
-                                .read(&unit)
-                                .await
+                            let actual = rt
+                                .block_on(store.read(&unit))
                                 .expect("post-restart read must not fail");
                             if entry.durable {
                                 let bytes = actual.unwrap_or_else(|| {
@@ -503,9 +495,8 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
                                 !store.contains(&unit),
                                 "deleted key {idx} resurrected after restart"
                             );
-                            assert!(store
-                                .read(&unit)
-                                .await
+                            assert!(rt
+                                .block_on(store.read(&unit))
                                 .expect("read absent after restart")
                                 .is_none());
                         }
@@ -517,8 +508,15 @@ async fn run_scenario(track_clock: bool, ops: Vec<SmallOp>) {
         }
     }
 
-    audit_all(&store, &model, "final").await;
-    let _ = store.fuzz_seal_for_shutdown().await;
+    rt.block_on(audit_all(&store, &model, "final"));
+    let _ = rt.block_on(store.fuzz_seal_for_shutdown());
+    drop(lru);
+    drop(_index);
+    drop(store);
+    drop(rt);
+    // Reopen waits for the journal's own I/O thread. TempDir removal does not.
+    talon_journal::JournalService::wait_for_retiring(dir.path())
+        .expect("retire journal before removing the small store directory");
 }
 
 /// Decoded milestone summary for validating curated L2 seeds in tests.
