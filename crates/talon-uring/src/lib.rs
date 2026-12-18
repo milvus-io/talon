@@ -21,25 +21,22 @@ pub use local::{
 /// Publish an immutable cache file. Must run on a native io_uring runtime.
 /// Both payload and metadata use native open/write/fsync/rename operations.
 pub async fn atomic_write(path: &Path, bytes: bytes::Bytes) -> io::Result<()> {
-    atomic_write_inner(path, bytes, false, false)
-        .await
-        .map(|_| ())
+    atomic_write_inner(path, bytes, false).await.map(|_| ())
 }
 
 /// Write the original download allocation, including its initialized tail.
 /// Logical length is unchanged; files keep padding without a truncate. External
 /// admissions without a safe aligned view use buffered I/O without copying.
-/// Returns the published data file's allocated bytes (`st_blocks * 512`).
+/// Returns the published data file's length, including any Direct I/O padding.
 pub async fn atomic_write_payload(
     path: &Path,
     payload: Payload,
     alignment: DirectIoAlignment,
 ) -> io::Result<u64> {
-    let allocated = match payload.direct_bytes(alignment) {
-        Some(bytes) => atomic_write_inner(path, bytes, true, true).await,
-        None => atomic_write_inner(path, payload.into_bytes(), false, true).await,
-    }?;
-    Ok(allocated.expect("payload writes always measure allocation"))
+    match payload.direct_bytes(alignment) {
+        Some(bytes) => atomic_write_inner(path, bytes, true).await,
+        None => atomic_write_inner(path, payload.into_bytes(), false).await,
+    }
 }
 
 /// Journaled page publication: the durable intent owns the staging name, so
@@ -76,7 +73,7 @@ pub async fn atomic_write_payload_staged_in_dir(
     payload: Payload,
     alignment: DirectIoAlignment,
 ) -> io::Result<u64> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing page parent"))?;
@@ -90,35 +87,29 @@ pub async fn atomic_write_payload_staged_in_dir(
         .custom_flags(if direct { libc::O_DIRECT } else { 0 })
         .open(staged)
         .await?;
+    let file_len = bytes.len() as u64;
     file.write_all_at(bytes, 0).await.0?;
     file.sync_all().await?;
-    let allocated = file.metadata().await?.blocks() * 512;
     file.close().await?;
     monoio::fs::rename(staged, path).await?;
     let directory = monoio::fs::File::open(parent).await?;
     directory.sync_all().await?;
     directory.close().await?;
-    Ok(allocated)
+    Ok(file_len)
 }
 
-async fn atomic_write_inner(
-    path: &Path,
-    bytes: bytes::Bytes,
-    direct: bool,
-    measure_allocation: bool,
-) -> io::Result<Option<u64>> {
+async fn atomic_write_inner(path: &Path, bytes: bytes::Bytes, direct: bool) -> io::Result<u64> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    atomic_write_with_sequence(path, bytes, direct, measure_allocation, &SEQUENCE).await
+    atomic_write_with_sequence(path, bytes, direct, &SEQUENCE).await
 }
 
 async fn atomic_write_with_sequence(
     path: &Path,
     bytes: bytes::Bytes,
     direct: bool,
-    measure_allocation: bool,
     sequence: &AtomicU64,
-) -> io::Result<Option<u64>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+) -> io::Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("cache file has no parent"))?;
@@ -145,17 +136,12 @@ async fn atomic_write_with_sequence(
     };
     // Cleanup is allowed only after create_new proves that we own this file.
     let result = async {
+        let file_len = bytes.len() as u64;
         file.write_all_at(bytes, 0).await.0?;
         file.sync_all().await?;
-        let allocated = if measure_allocation {
-            // st_blocks uses fixed 512-byte units, independent of Direct I/O alignment.
-            Some(file.metadata().await?.blocks() * 512)
-        } else {
-            None
-        };
         file.close().await?;
         monoio::fs::rename(&staged, path).await?;
-        Ok(allocated)
+        Ok(file_len)
     }
     .await;
     if result.is_err() {
@@ -230,7 +216,6 @@ mod tests {
                     atomic_write_with_sequence(
                         &path,
                         bytes::Bytes::from_static(b"complete"),
-                        false,
                         false,
                         &sequence,
                     ),

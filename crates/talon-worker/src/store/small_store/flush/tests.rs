@@ -76,8 +76,7 @@ async fn idle_maintenance_flushes_without_sealing_and_recovery_discards_only_tai
                 state.segments[&segment].allocated,
                 std::fs::metadata(store.path(segment, "data"))
                     .unwrap()
-                    .blocks()
-                    * 512
+                    .len()
             );
         }
         let store = open(dir.path());

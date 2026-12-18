@@ -24,8 +24,8 @@ format also rejects Disk ID catalogs on rollback. Standalone paged stores
 continue to use the sidecar layout.
 
 Whole blocks live at `<scope>/whole/<shard>/disk-<id>.blk`. Their catalog store
-has `page_size = 0`; each block records its logical length and one allocation
-count (`st_blocks * 512`, measured when written). `PutWhole` and `DeleteBlock`
+has `page_size = 0`. Each block records its logical length and the length
+written to disk, including Direct I/O padding. `PutWhole` and `DeleteBlock`
 use durable Begin/Complete records. A pending write or delete discards the block
 on restart; cleanup also removes `disk-<id>.blk.catalog.<transaction>` by exact
 path before recording Resolve. Refill can then safely reuse the identity.
@@ -96,9 +96,9 @@ Page put:
 
 1. Persist Begin with block identity, logical length and page index.
 2. Create the shard/block directories durably. Write the named staging file,
-   fsync it, and measure its actual allocation (`st_blocks * 512`).
+   retain the written length including padding, and fsync it.
 3. Rename to the final page path and fsync its directory.
-4. Persist Complete with transaction ID and allocated bytes.
+4. Persist Complete with transaction ID and written file length.
 5. Publish the in-memory bitmap, capacity, eviction and lifecycle entries.
 
 Page deletion persists Begin, unlinks and synchronizes the directory, then
@@ -110,7 +110,7 @@ an error rather than recursive removal.
 Prepare/Commit names here correspond to the encoded `Begin`/`Complete` records.
 Store registration records page geometry. The first completed put creates the
 block record; removal of the last page retires that record. Snapshot block
-records contain block identity, Disk ID, logical length and page allocations.
+records contain block identity, Disk ID, logical length and page file lengths.
 A binary header records store geometry and counts logical rows and pending
 intents. Recovery uses the row count to reserve the lookup table, with the
 initial reservation capped at 1,048,576 rows before the counts are verified.
@@ -223,8 +223,10 @@ Ordinary read hits do not write residency log records. See
 Catalog deletion and recovery clean up the `disk-*.pages` directories.
 Background file cleanup still handles legacy empty directories and old temporary
 files. External edits or corruption may require a fresh read from the origin.
-Data-file allocation is tracked, while catalog/filesystem overhead requires
-operational disk headroom. ENOSPC does not turn a failed mutation into success.
+Recovery reuses the catalog's existing byte counts without statting data files.
+Entries written by older Workers retain their filesystem allocation counts until
+replaced or evicted. New writes store file lengths in the same field. Reserve
+headroom for catalog and filesystem overhead. ENOSPC does not turn a failed mutation into success.
 
 ## Validation
 

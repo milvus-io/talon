@@ -361,26 +361,47 @@ async fn compact_access_relocation_keeps_durable_ages_through_log_repair_or_fail
     }
 }
 
-#[test]
-fn access_temporary_files_count_toward_allocation_and_are_reclaimed_on_open() {
+#[tokio::test]
+async fn access_file_lengths_survive_checkpoint_and_reopen() {
     for compact in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let mut blocks = 0;
+        let mut bytes = 0;
         for name in [SNAPSHOT_TEMP, LOG_TEMP] {
             let path = root.join(name);
-            std::fs::write(&path, vec![1; 65536]).unwrap();
-            blocks += std::fs::metadata(&path).unwrap().blocks();
+            std::fs::write(&path, vec![1; 65537]).unwrap();
+            bytes += std::fs::metadata(&path).unwrap().len();
         }
-        assert_eq!(allocated(root).unwrap(), blocks * 512);
-        let store = if compact {
-            open_compact(root).0
-        } else {
-            open(root)
+        assert_eq!(allocated(root).unwrap(), bytes);
+        let reopen = || {
+            if compact {
+                open_compact(root).0
+            } else {
+                open(root)
+            }
         };
+        let store = reopen();
         assert!(!root.join(SNAPSHOT_TEMP).exists());
         assert!(!root.join(LOG_TEMP).exists());
         assert_eq!(store.journal.access_allocated_bytes(), 0);
+        put(&store, &id(1)).await;
+        store.maintain(true).await.unwrap();
+        flush(&store).await;
+        let lengths = || {
+            std::fs::read_dir(root)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"access."))
+                .map(|entry| entry.metadata().unwrap())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum::<u64>()
+        };
+        assert_ne!(lengths() % 512, 0);
+        assert_eq!(store.journal.access_allocated_bytes(), lengths());
+        drop(store);
+        let store = reopen();
+        assert_eq!(store.journal.access_allocated_bytes(), lengths());
     }
 }
 

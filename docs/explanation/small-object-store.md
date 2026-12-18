@@ -82,8 +82,8 @@ keeps the validated ages and requires a full rewrite before another append.
 A base validation failure or a read I/O error starts fresh idle windows.
 The next full publication chooses a generation distinct from the existing log
 before replacing it. Startup and failed writes reclaim temporary access files.
-Allocation accounting includes those files and samples every synced delta group.
-A later flush retries a failed allocation sample even if it has no dirty rows.
+Accounting includes those file lengths and refreshes after every synced delta group.
+A later flush retries a failed measurement even if it has no dirty rows.
 
 Shutdown interrupts periodic byte and I/O waits and preserves the previous
 snapshot if a rewrite has yet to publish. After sealing payloads, shutdown
@@ -391,18 +391,20 @@ interruption afterwards leaves an orphan old file. Recovery applies the atomic
 replacement record and removes unreferenced engine files; it never merges both
 copies.
 The collector enumerates only the selected segment's live records, not the
-entire object directory. It charges staged allocation during copying. The old
-allocation stays charged through unlink and while any reader retains its fd.
+entire object directory. It charges the staged file length during copying. The old
+file stays charged through unlink and while any reader retains its fd.
 
 No published payload extent is overwritten, truncated, punched, or reused.
 An in-flight response retains its old inode across replacement/unlink. This is
 necessary because sendfile completion does not imply peer consumption. Keeping
 an fd alone would not protect against an in-place truncate or overwrite.
 
-Worker capacity accounting adds measured small payload, log, snapshot, CURRENT
-and access-checkpoint allocations to ordinary `BlockIndex` allocations, including
-dead bytes and retired payload files retained by open handles. Directory blocks
-are excluded, matching existing file-allocation accounting. Small policy charges
+Worker capacity accounting adds packed payload, log, snapshot, CURRENT and
+access-checkpoint file lengths to ordinary `BlockIndex` residency. Each append
+advances the segment charge to the highest completed write end. A failed write
+checks the file length for a partial prefix. Sealing and tombstones leave this
+charge unchanged. Dead bytes remain charged until reclamation. Directory blocks,
+filesystem rounding and post-EOF preallocation are excluded. Small policy charges
 are not added a second time. Like the whole-file store, admission writes and publishes the object
 before best-effort capacity eviction. Capacity is a soft target: concurrent
 admissions, relocation copies, and retired files retained by readers can
@@ -418,8 +420,8 @@ Capacity reclamation has two phases:
 
 1. Select victims in bounded batches. Whole blocks/pages release their files;
    small objects append tombstones. Carry the small-store reclaim estimate across
-   batches instead of repeatedly charging the same physical excess. The estimate
-   uses live record extents rounded to filesystem allocation units, plus retired
+   batches. The estimate credits the difference between each eligible segment
+   length and its live record bytes, plus pending unlinks and retired
    payload files awaiting their last reader. Global metadata remains charged and
    is reclaimed independently by checkpointing. Only segments
    exceeding the shared 50% garbage threshold (by logical payload plus metadata
@@ -432,14 +434,14 @@ Capacity reclamation has two phases:
    pressure relocation prefers more garbage but never bypasses the routine
    50% garbage threshold. Seal eligible active segments before relocation. Each
    maintenance step processes at most one segment per stream, retaining this
-   phase across scheduler turns. Actual allocated bytes, not the estimate,
+   phase across scheduler turns. Tracked file lengths, not the estimate,
    determine when the low target is reached. If remaining items are pinned, keep
    the threshold and retry later rather than forcing a mostly-live rewrite.
    Reads that renew second chances between every scan batch cannot indefinitely
    defer existing eligible garbage or idle-segment maintenance. Successful
    victim batches reset the no-progress budget, preserving batched relocation.
 
-This can evict more logical item bytes than the immediate physical deficit,
+This can evict more logical item bytes than the immediate capacity deficit,
 especially when cold items are scattered across segments. That tradeoff prevents
 rewriting a nearly-full 64 MiB segment just to reclaim one 1 KiB item.
 
@@ -447,15 +449,15 @@ Routine small-store GC defers relocation during a capacity cycle, so it cannot
 copy survivors halfway through victim selection. Foreground capacity enforcement
 also finishes selection before relocation, using the same per-namespace gate.
 With stable admissions and readers, one round batches same-segment victims into
-one rewrite; concurrent admissions, failed deletions, or filesystem allocation
-estimation differences can require another round. Relocation pays for live
+one rewrite. Concurrent admissions, failed deletions or metadata growth can
+require another round. Relocation pays for live
 payload read/write and relocation log records, rather than dead payload bytes.
 
 Already-unlinked reader-held files remain charged; when they cover the remaining
 excess, eviction waits for those descriptors instead of deleting more objects.
 Compaction still needs temporary free space for the live-data copy: reaching the
 cache watermark must happen before filesystem ENOSPC. Namespace queues remain
-independent; the worker evaluates watermarks against their combined allocations
+independent; the worker evaluates watermarks against their combined resident bytes
 and credits pending reclamation in other namespaces before selecting more victims.
 
 ## Validation
@@ -470,8 +472,8 @@ TTI recovery, and threshold-preserving batched capacity reclamation.
 
 `small-store-probe` remains the reproducible object-layout/recovery fixture. The
 ignored `small_layout_probe` compares 10,000 complete 3 KiB objects with ordinary
-whole-file storage in a temporary cache. Its allocated-size measure includes
-directory blocks, unlike runtime file accounting. These local fixtures do not
+whole-file storage in a temporary cache. It sums regular file lengths
+under each store root. These local fixtures do not
 establish cold-start, production throughput, or p99.9 latency results for v2.
 The separate full-object startup experiment, including its configuration and
 TTI coverage limits, is recorded in

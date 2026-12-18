@@ -87,11 +87,9 @@ Optional Collector/Tempo assets live in `otel/`. See the [tracing runbook](../..
 
 ## Worker storage capacity
 
-`talon_worker_resident_bytes` measures allocated disk bytes (`st_blocks * 512`)
-of indexed cache data files across namespaces. It includes tail padding and
-filesystem block rounding. Worker status and foreground/background eviction use
-the same accounting. Logical block lengths and L1 payload accounting are separate.
-Sidecars, checkpoints, directories, temporary/orphan files and unlinked files
-held by readers are excluded; this metric is not filesystem-wide disk usage.
-Reserve additional disk headroom when setting `capacity_bytes`, especially for
-small pages. The existing capacity saturation rule uses this allocated-byte cost.
+`talon_worker_resident_bytes` sums cache file lengths across namespaces.
+It includes Direct I/O padding, packed segment data, small-store metadata and
+reader-retained packed segments. Worker status, capacity saturation alerts and
+foreground/background eviction use the same accounting. L1 uses payload bytes.
+Reserve disk headroom for filesystem block rounding, post-EOF preallocation,
+directories, file catalog overhead and temporary files outside this budget.

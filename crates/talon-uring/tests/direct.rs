@@ -61,8 +61,7 @@ fn probed_direct_writes_pad_in_place_without_populating_page_cache() {
                 talon_uring::atomic_write_payload(&target, bytes, alignment).await
             })
             .unwrap();
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(allocated, std::fs::metadata(&path).unwrap().blocks() * 512);
+        assert_eq!(allocated, std::fs::metadata(&path).unwrap().len());
         let stored_len = alignment.round_len(len).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), stored_len as u64);
         let expected_resident = 0;
@@ -79,13 +78,15 @@ fn probed_direct_writes_pad_in_place_without_populating_page_cache() {
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 10);
     // An external buffer has no retained padding owner; keep its exact length.
     let path = root.path().join("external");
-    ring.block_on(talon_uring::atomic_write_payload(
-        &path,
-        bytes::Bytes::from_static(b"external").into(),
-        alignment,
-    ))
-    .unwrap();
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8);
+    let written = ring
+        .block_on(talon_uring::atomic_write_payload(
+            &path,
+            bytes::Bytes::from_static(b"external").into(),
+            alignment,
+        ))
+        .unwrap();
+    assert_eq!(written, 8);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), written);
     assert!(resident_pages(&path, 8).iter().all(|&p| p == 1));
     assert_eq!(std::fs::read(path).unwrap(), b"external");
 }

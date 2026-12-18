@@ -497,7 +497,7 @@ async fn cross_block_read_is_filled_then_served_entirely_from_l1() {
         Arc::new(InFlightLoads::new()),
         backend,
         8,
-        2 * disk_unit(),
+        2 * 8,
         16,
         4,
         metrics.clone(),
@@ -578,8 +578,6 @@ async fn serve_uses_sendfile_on_a_resident_hit() {
 
 #[tokio::test]
 async fn standalone_paged_store_retains_and_reclaims_a_fill() {
-    use std::os::unix::fs::MetadataExt;
-
     let root = tempfile::tempdir().unwrap();
     let block_size = talon_core::WorkerConfig::default().block_size;
     let origin = Arc::new(MockBackend {
@@ -630,7 +628,7 @@ async fn standalone_paged_store_retains_and_reclaims_a_fill() {
         runtime.serve_range(&request).await.unwrap(),
         &b"abcdefgh"[..]
     );
-    let allocated = std::fs::metadata(dir.join("0.page")).unwrap().blocks() * 512;
+    let allocated = std::fs::metadata(dir.join("0.page")).unwrap().len();
     assert!(allocated > 0);
     assert_eq!(
         runtime.serve_cached(&probe).await.unwrap(),
@@ -1051,7 +1049,7 @@ async fn backend_error_is_counted_and_clears_inflight_state() {
 }
 #[tokio::test]
 async fn capacity_enforcement_evicts_coldest_blocks() {
-    // Each distinct object is one 8-byte block. With room for two allocated files, reading
+    // Each distinct object is one 8-byte block. With room for two files, reading
     // three distinct objects must leave only two resident: committing the
     // third evicts the coldest block back under capacity (issue #159).
     let root = tmp_root();
@@ -1063,7 +1061,7 @@ async fn capacity_enforcement_evicts_coldest_blocks() {
         Arc::new(InFlightLoads::new()),
         Arc::clone(&backend) as Arc<dyn BackendStore>,
         8,
-        2 * disk_unit(), // capacity: two allocated data files
+        2 * 8, // capacity: two data files
         metrics.clone(),
     );
 
@@ -1072,13 +1070,13 @@ async fn capacity_enforcement_evicts_coldest_blocks() {
         offset: 0,
         len: 8,
     };
-    // Read three distinct objects; their disk allocations exceed the cap.
+    // Read three distinct objects; their file lengths exceed the cap.
     for name in ["a", "b", "c"] {
         let _ = runtime.serve_range(&read(name)).await.unwrap();
     }
-    // Only two allocated files fit under the cap.
+    // Only two files fit under the cap.
     assert_eq!(runtime.block_count(), 2, "cache must stay under capacity");
-    assert_eq!(runtime.resident_bytes(), 2 * disk_unit());
+    assert_eq!(runtime.resident_bytes(), 2 * 8);
     // At least one eviction was recorded.
     assert!(metrics.render().contains("talon_worker_evictions_total 1"));
     std::fs::remove_dir_all(root).ok();

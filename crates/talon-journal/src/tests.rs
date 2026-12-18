@@ -15,6 +15,7 @@ pub(crate) struct Control {
     pub writes: AtomicUsize,
     pub syncs: AtomicUsize,
     pub fail_sync: AtomicBool,
+    pub fail_current_dir_sync: AtomicBool,
     pub fail_discard: AtomicBool,
     pub checkpoint_registered: tokio::sync::Notify,
 }
@@ -108,6 +109,73 @@ fn service(root: &Path) -> Arc<JournalService> {
 fn stream(s: &Arc<JournalService>, name: &str) -> Handle<State> {
     s.open_stream(name.into(), State::default(), StreamOptions::default())
         .unwrap()
+}
+
+#[tokio::test]
+async fn renamed_current_is_counted_even_if_directory_sync_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    let current = dir.path().join("a/CURRENT");
+    let before = current.metadata().unwrap().len();
+    a.inner
+        .control
+        .fail_current_dir_sync
+        .store(true, Ordering::Relaxed);
+    let error = a.checkpoint().await.unwrap_err();
+    assert_eq!(error.kind(), stopped().kind());
+    let after = current.metadata().unwrap().len();
+    assert!(after > before);
+    // Both WALs are empty.
+    assert_eq!(a.allocated_bytes(), after);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn journal_counts_file_lengths_across_checkpoint_and_reopen() {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a");
+    let lengths = || {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    {
+        let s = service(dir.path());
+        let a = stream(&s, "a");
+        a.append((1, 1), Ack::Durable).await.unwrap();
+        assert_eq!(a.allocated_bytes(), lengths());
+        a.checkpoint().await.unwrap();
+        assert_eq!(a.allocated_bytes(), lengths());
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.unwrap().path())
+                .unwrap();
+            // SAFETY: the descriptor remains open for the call.
+            assert_eq!(
+                unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        libc::FALLOC_FL_KEEP_SIZE,
+                        1 << 20,
+                        1 << 20,
+                    )
+                },
+                0
+            );
+            let meta = file.metadata().unwrap();
+            assert!(meta.blocks() * 512 > meta.len());
+        }
+        a.append((2, 2), Ack::Durable).await.unwrap();
+        assert_eq!(a.allocated_bytes(), lengths());
+    }
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert_eq!(a.allocated_bytes(), lengths());
 }
 
 #[test]
@@ -463,6 +531,54 @@ fn frames_reject_corrupt_headers_and_order_parallel_decode() {
     );
     assert!(replay::read(&p, false, 4, State::decode, |_, _| Ok(())).is_err());
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_append_counts_written_prefix_until_repair() {
+    // Isolate the process-wide file size limit and SIGXFSZ disposition.
+    const CHILD: &str = "TALON_JOURNAL_SHORT_WRITE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::failed_append_counts_written_prefix_until_repair",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("a/journal.00000000000000000001");
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    // Leave enough room for recovery to republish CURRENT.
+    for key in 1..=4 {
+        a.append((key, 1), Ack::Durable).await.unwrap();
+    }
+    let valid = std::fs::metadata(&wal).unwrap().len();
+    let initial = a.allocated_bytes();
+    let limit = libc::rlimit {
+        rlim_cur: valid + 7,
+        rlim_max: valid + 7,
+    };
+    // SAFETY: the limit is initialized and SIG_IGN is a valid disposition.
+    unsafe {
+        assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+    assert!(a.append((1, 1), Ack::Durable).await.is_err());
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), valid + 7);
+    assert_eq!(a.allocated_bytes(), initial + 7);
+    drop(a);
+    drop(s);
+    JournalService::wait_for_retiring(dir.path()).unwrap();
+    let s = service(dir.path());
+    let a = stream(&s, "a");
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), valid);
+    assert_eq!(a.allocated_bytes(), initial);
+}
+
 #[tokio::test]
 async fn partial_tail_repaired_but_checksum_corruption_fails_closed() {
     use std::io::Write;
@@ -951,10 +1067,9 @@ async fn saturated_checkpoint_stop_keeps_appends_live_on_both_sides_of_handoff()
     assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), current);
     assert_eq!(std::fs::read(&mirror).unwrap(), mirrored);
     assert!(root.join("snapshot.tmp").is_file());
-    use std::os::unix::fs::MetadataExt;
     let allocated: u64 = std::fs::read_dir(&root)
         .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
         .sum();
     assert_eq!(a.allocated_bytes(), allocated);
     drop(a);

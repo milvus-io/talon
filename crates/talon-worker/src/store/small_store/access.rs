@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufReader};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -405,7 +404,7 @@ fn allocated(root: &std::path::Path) -> io::Result<u64> {
     [FILE, LOG, SNAPSHOT_TEMP, LOG_TEMP].into_iter().try_fold(
         0,
         |sum, name| match std::fs::metadata(root.join(name)) {
-            Ok(m) => Ok(sum + m.blocks() * 512),
+            Ok(m) => Ok(sum + m.len()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(sum),
             Err(e) => Err(e),
         },

@@ -37,7 +37,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -134,7 +133,7 @@ impl SegmentFile {
 }
 
 struct Segment {
-    writer: Option<Arc<disk_io::SegmentWriter>>,
+    writer: Option<Arc<OwnedFd>>,
     file: Arc<SegmentFile>,
     // Reservation ends, including writes whose completions are still pending.
     bytes: u64,
@@ -143,6 +142,7 @@ struct Segment {
     in_flight: BTreeSet<u64>,
     live: u64,
     live_data_bytes: u64,
+    // Highest completed write end, which can lag reservations.
     allocated: u64,
     records: usize,
     sealed: bool,
@@ -150,13 +150,9 @@ struct Segment {
 impl Segment {
     async fn data(&self) -> io::Result<Arc<OwnedFd>> {
         match &self.writer {
-            Some(writer) => Ok(writer.fd.clone()),
+            Some(writer) => Ok(writer.clone()),
             None => self.file.open().await,
         }
-    }
-
-    async fn allocated(&self) -> io::Result<u64> {
-        disk_io::allocated(self.data().await?).await
     }
 
     fn close_writers(&mut self) {
@@ -267,8 +263,8 @@ impl StagedSegment {
 #[derive(Default)]
 struct PhysicalStats {
     published: SmallStoreStats,
-    staging_allocated: u64,
-    // Already included in published or staging allocation.
+    unpublished_bytes: u64,
+    // Portion of unpublished_bytes expected to be released by unlink.
     pending_unlink: u64,
     retired: Vec<(Weak<OwnedFd>, u64)>,
 }
@@ -278,7 +274,7 @@ impl PhysicalStats {
         let mut stats = self.published;
         self.retired.retain(|(fd, _)| fd.strong_count() > 0);
         stats.retired_bytes = self.retired.iter().map(|(_, bytes)| bytes).sum();
-        stats.allocated_bytes += self.staging_allocated + stats.retired_bytes;
+        stats.allocated_bytes += self.unpublished_bytes + stats.retired_bytes;
         stats
     }
 }
@@ -327,6 +323,7 @@ struct SegmentStore {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SmallStoreStats {
     pub live_bytes: u64,
+    /// Sum of tracked segment, staged, retired, and small-store metadata file lengths.
     pub allocated_bytes: u64,
     pub retired_bytes: u64,
     pub dead_bytes: u64,
@@ -603,33 +600,30 @@ impl SegmentStore {
         // so descriptors/buffers and the cache-root lease outlive kernel I/O.
         #[cfg(test)]
         self.pause_append().await;
-        let (payload, record) = tokio::join!(writer.append(value, checksum, loc.offset), async {
-            self.journal
-                .append(
-                    journal::Event::Insert {
-                        slot: self.slot,
-                        segment: loc.segment,
-                        offset: loc.offset,
-                        record: journal::Record {
-                            key: key.clone(),
-                            len,
-                            checksum: None,
+        let (payload, record) = tokio::join!(
+            disk_io::append(writer.clone(), value, checksum, loc.offset),
+            async {
+                self.journal
+                    .append(
+                        journal::Event::Insert {
+                            slot: self.slot,
+                            segment: loc.segment,
+                            offset: loc.offset,
+                            record: journal::Record {
+                                key: key.clone(),
+                                len,
+                                checksum: None,
+                            },
                         },
-                    },
-                    false,
-                )
-                .await?;
-            #[cfg(test)]
-            tests::crash("append_index");
-            Ok::<_, io::Error>(())
-        });
-        let (allocated, result) = match payload {
-            Ok((payload, allocation)) => (
-                allocation.as_ref().ok().copied(),
-                payload.and(record).and(allocation),
-            ),
-            Err(error) => (None, Err(error)),
-        };
+                        false,
+                    )
+                    .await?;
+                #[cfg(test)]
+                tests::crash("append_index");
+                Ok::<_, io::Error>(())
+            }
+        );
+        let end = disk_io::written_end(&writer, loc.offset + stored_len, &payload);
         let mut state = self.state.lock().await;
         let segment = state
             .segments
@@ -639,12 +633,10 @@ impl SegmentStore {
         self.appends_drained.notify_waiters();
         // Account for completed I/O even when a payload was partial, the
         // journal failed, or another append has already poisoned the stream.
-        if let Some(bytes) = allocated {
-            let added = bytes.saturating_sub(segment.allocated);
-            segment.allocated += added;
-            state.allocated += added;
-        }
-        if let Err(error) = result {
+        let added = end.saturating_sub(segment.allocated);
+        segment.allocated += added;
+        state.allocated += added;
+        if let Err(error) = payload.and(record) {
             // A reserved extent/frame may be missing or torn. Do not publish
             // this segment or accept subsequent writes after the gap.
             state.poisoned = true;
@@ -754,10 +746,6 @@ impl SegmentStore {
             segment.live -= removed;
             segment.live_data_bytes -= loc.stored_len();
             segment.records -= 1;
-            let allocated = segment.allocated().await?;
-            let added = allocated.saturating_sub(segment.allocated);
-            segment.allocated = allocated;
-            state.allocated += added;
             state.live -= removed;
             state.written += 21;
             self.refresh_stats(&state);
@@ -959,7 +947,7 @@ impl SegmentStore {
                     drop(io);
                     drop(access_relocation);
                     self.unlink_compacted_segment(copy.id, budget).await?;
-                    self.cached_stats.lock().unwrap().staging_allocated = 0;
+                    self.cached_stats.lock().unwrap().unpublished_bytes = 0;
                     return Ok(false);
                 }
             }
@@ -1020,18 +1008,16 @@ impl SegmentStore {
         let readers = source.file.fd.lock().await.clone();
         self.unlink_compacted_segment(old, budget).await?;
         {
-            let mut state = self.state.lock().await;
-            state.allocated -= source.allocated;
             let mut cached = self.cached_stats.lock().unwrap();
+            cached.unpublished_bytes -= source.allocated;
             cached.pending_unlink -= source.allocated;
             cached.retired.push((readers, source.allocated));
-            cached.published = Self::snapshot_stats(&state);
         }
         if let Some(discarded) = staged {
             self.unlink_compacted_segment(discarded.id, budget).await?;
             let mut cached = self.cached_stats.lock().unwrap();
             cached.pending_unlink = 0;
-            cached.staging_allocated = 0;
+            cached.unpublished_bytes = 0;
         }
         Ok(true)
     }
@@ -1039,7 +1025,6 @@ impl SegmentStore {
     async fn copy_segment(&self, entries: Vec<(SmallKey, Location)>) -> io::Result<StagedSegment> {
         let id = self.journal.allocate()?;
         let mut segment = self.create_segment(id).await?;
-        self.cached_stats.lock().unwrap().staging_allocated = segment.allocated;
         let mut records = HashMap::with_capacity(entries.len());
         // Retain one source descriptor through the copy, including across
         // concurrent deletes. The compaction mutex keeps its pathname alive.
@@ -1059,8 +1044,8 @@ impl SegmentStore {
             .read_stored()
             .await?;
             let write = disk_io::write(data.clone(), bytes, new_offset).await;
-            segment.allocated = disk_io::allocated(data.clone()).await?;
-            self.cached_stats.lock().unwrap().staging_allocated = segment.allocated;
+            segment.allocated = disk_io::written_end(&data, new_offset + stored_len, &write);
+            self.cached_stats.lock().unwrap().unpublished_bytes = segment.allocated;
             write?;
             #[cfg(test)]
             tests::crash("append_payload");
@@ -1093,10 +1078,8 @@ impl SegmentStore {
                 },
             );
         }
-        disk_io::sync(data.clone()).await?;
+        disk_io::sync(data).await?;
         self.sync_data_directory(id).await?;
-        segment.allocated = disk_io::allocated(data).await?;
-        self.cached_stats.lock().unwrap().staging_allocated = segment.allocated;
         segment.sealed = true;
         segment.durable_end = segment.bytes;
         segment.close_writers();
@@ -1187,7 +1170,9 @@ impl SegmentStore {
                 access_persisted,
             );
         }
-        // The source's physical allocation stays charged until unlink.
+        // Move the source out of the segment sum, but keep its length
+        // charged until unlink (and until retained readers release it).
+        state.allocated -= source.allocated;
         let mut cached = self.cached_stats.lock().unwrap();
         if replacement.is_some() {
             let new = staged.take().unwrap();
@@ -1196,9 +1181,10 @@ impl SegmentStore {
             state.written += new.segment.bytes + new.segment.metadata;
             state.allocated += new.segment.allocated;
             state.segments.insert(new.id, new.segment);
-            cached.staging_allocated = 0;
+            cached.unpublished_bytes = 0;
         }
-        cached.pending_unlink = source.allocated + cached.staging_allocated;
+        cached.unpublished_bytes += source.allocated;
+        cached.pending_unlink = cached.unpublished_bytes;
         cached.published = Self::snapshot_stats(state);
         Ok(source)
     }
@@ -1244,7 +1230,6 @@ impl SegmentStore {
     async fn create(&self, state: &mut State) -> io::Result<u64> {
         let id = self.journal.allocate()?;
         let segment = self.create_segment(id).await?;
-        state.allocated += segment.allocated;
         state.segments.insert(id, segment);
         state.written += 8;
         Ok(id)
@@ -1253,20 +1238,19 @@ impl SegmentStore {
     async fn create_segment(&self, id: u64) -> io::Result<Segment> {
         disk_io::create_dir(self.path(id, "data").parent().unwrap().to_owned()).await?;
         let data = disk_io::open(self.path(id, "data"), disk_io::Open::Create).await?;
-        let allocated = disk_io::allocated(data.clone()).await?;
         Ok(Segment {
             file: Arc::new(SegmentFile {
                 path: self.path(id, "data"),
                 fd: tokio::sync::Mutex::new(Arc::downgrade(&data)),
             }),
-            writer: Some(Arc::new(disk_io::SegmentWriter::new(data))),
+            writer: Some(data),
             bytes: 0,
             durable_end: 0,
             metadata: 8,
             in_flight: BTreeSet::new(),
             live: 0,
             live_data_bytes: 0,
-            allocated,
+            allocated: 0,
             records: 0,
             sealed: false,
         })
@@ -1314,7 +1298,6 @@ impl SegmentStore {
         if let Some(id) = next {
             let segment = self.create_segment(id).await?;
             let mut state = self.state.lock().await;
-            state.allocated += segment.allocated;
             state.written += 8;
             state.segments.insert(id, segment);
             state.standby = Some(id);
@@ -1338,7 +1321,7 @@ impl SegmentStore {
         if let Some((id, data, empty)) = snapshot {
             #[cfg(test)]
             self.pause_seal().await;
-            disk_io::sync(data.clone()).await?;
+            disk_io::sync(data).await?;
             #[cfg(test)]
             tests::crash("seal_data");
             self.sync_data_directory(id).await?;
@@ -1351,13 +1334,10 @@ impl SegmentStore {
                     .append(journal::Event::Seal { segment: id }, true)
                     .await?;
             }
-            let allocated = disk_io::allocated(data).await?;
             {
                 let mut state = self.state.lock().await;
                 self.healthy(&state)?;
                 let s = state.segments.get_mut(&id).unwrap();
-                let previous = s.allocated;
-                s.allocated = allocated;
                 // Publication lock excludes delete/GC until the seal record is durable.
                 s.sealed = true;
                 s.durable_end = s.bytes;
@@ -1365,10 +1345,6 @@ impl SegmentStore {
                     self.journal.mark_access_durable(id, s.bytes);
                 }
                 s.close_writers();
-                state.allocated = state
-                    .allocated
-                    .saturating_sub(previous)
-                    .saturating_add(allocated);
                 self.refresh_stats(&state);
             }
             #[cfg(test)]
@@ -1432,7 +1408,9 @@ impl SegmentStore {
             path: self.path(id, "data"),
             fd: tokio::sync::Mutex::new(Weak::new()),
         });
-        let allocated = metadata.blocks() * 512;
+        // finish_recovery truncates any unsealed tail to this validated
+        // length before the recovered streams become visible.
+        let allocated = meta.durable_end;
         let (live, live_data_bytes, records) =
             catalog.restore_segment(id, meta, file.clone(), compact)?;
         let state = self.state.get_mut();

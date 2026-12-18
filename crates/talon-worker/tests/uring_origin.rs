@@ -1,6 +1,5 @@
 //! Native ring acceptance tests. Run explicitly on an io_uring-capable host.
-fn allocated_data_bytes(root: &std::path::Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
+fn data_file_lengths(root: &std::path::Path) -> u64 {
     std::fs::read_dir(root)
         .unwrap()
         .map(|entry| {
@@ -8,12 +7,12 @@ fn allocated_data_bytes(root: &std::path::Path) -> u64 {
             let path = entry.path();
             let meta = entry.metadata().unwrap();
             if meta.is_dir() {
-                allocated_data_bytes(&path)
+                data_file_lengths(&path)
             } else if matches!(
                 path.extension().and_then(|s| s.to_str()),
                 Some("blk" | "page")
             ) {
-                meta.blocks() * 512
+                meta.len()
             } else {
                 0
             }
@@ -1119,7 +1118,7 @@ fn wire_load_and_read_run_without_tokio_scheduler_or_blocking_pool() {
         }
         assert_eq!(
             worker.default_runtime().resident_bytes(),
-            allocated_data_bytes(root.path())
+            data_file_lengths(root.path())
         );
         assert_eq!(
             origin.requests.load(Ordering::SeqCst),
@@ -1284,7 +1283,7 @@ fn aligned_http_bodies_and_paged_commits_preserve_payload() {
                         let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
                         assert_eq!(runtime.serve_cached(&request).await.unwrap(), expected);
                     }
-                    assert_eq!(runtime.resident_bytes(), allocated_data_bytes(root.path()));
+                    assert_eq!(runtime.resident_bytes(), data_file_lengths(root.path()));
                     fn check_files(dir: &std::path::Path, alignment: usize) -> usize {
                         let mut count = 0;
                         for entry in std::fs::read_dir(dir).unwrap() {
@@ -1295,12 +1294,29 @@ fn aligned_http_bodies_and_paged_commits_preserve_payload() {
                                 path.extension().and_then(|s| s.to_str()),
                                 Some("blk" | "page")
                             ) {
-                                assert_eq!(
-                                    std::fs::metadata(&path).unwrap().len() % alignment as u64,
-                                    0,
-                                    "{}",
-                                    path.display()
-                                );
+                                let len = std::fs::metadata(&path).unwrap().len();
+                                assert_eq!(len % alignment as u64, 0, "{}", path.display());
+                                #[cfg(target_os = "linux")]
+                                {
+                                    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+                                    let file = std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .open(&path)
+                                        .unwrap();
+                                    // SAFETY: the descriptor stays open for the call.
+                                    let result = unsafe {
+                                        libc::fallocate(
+                                            file.as_raw_fd(),
+                                            libc::FALLOC_FL_KEEP_SIZE,
+                                            1 << 20,
+                                            1 << 20,
+                                        )
+                                    };
+                                    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+                                    let metadata = file.metadata().unwrap();
+                                    assert_eq!(metadata.len(), len);
+                                    assert!(metadata.blocks() * 512 > len);
+                                }
                                 count += 1;
                             }
                         }
@@ -1313,10 +1329,7 @@ fn aligned_http_bodies_and_paged_commits_preserve_payload() {
                     drop(worker);
                     let recovered_worker = open();
                     let recovered = recovered_worker.default_runtime();
-                    assert_eq!(
-                        recovered.resident_bytes(),
-                        allocated_data_bytes(root.path())
-                    );
+                    assert_eq!(recovered.resident_bytes(), data_file_lengths(root.path()));
                     let count = origin.requests.load(Ordering::SeqCst);
                     let request = CachedRangeRequest {
                         object: ObjectId::new(Backend::S3, kind, "large-12289"),

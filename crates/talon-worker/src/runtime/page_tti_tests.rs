@@ -67,7 +67,6 @@ fn runtime(root: &Path, l1: bool, capacity: u64, tti: u64) -> WorkerRuntime {
 }
 
 fn runtime_with_paged_store(root: &Path, l1: bool, capacity: u64) -> WorkerRuntime {
-    let capacity = capacity.div_ceil(16) * disk_unit();
     let paged = PagedBlockStore::open(root.join("paged"), 16).unwrap();
     let index = Arc::new(BlockIndex::new());
     for entry in paged.scan_allocated().unwrap() {
@@ -502,7 +501,7 @@ async fn tti_strict_boundary_and_l1_l2_access_refresh_only_touched_page() {
         assert_eq!(collect_all(&r).await, 16);
         assert!(!r.paged.as_ref().unwrap().has_page(&id(), PageIndex(0)));
         assert!(r.paged.as_ref().unwrap().has_page(&id(), PageIndex(1)));
-        assert_eq!(r.lru.total_bytes(), disk_unit());
+        assert_eq!(r.lru.total_bytes(), 16);
         assert_eq!(r.logical_resident_bytes(), 16);
         assert!(!r.l1.contains_page(&id(), PageIndex(0)));
     }
@@ -621,7 +620,7 @@ async fn unlink_failure_keeps_accounting_and_later_touch_cancels_retry() {
     r.page_clock.set(10101);
     assert_eq!(collect_all(&r).await, 0);
     assert_eq!(r.logical_resident_bytes(), 16);
-    assert_eq!(r.lru.total_bytes(), disk_unit());
+    assert_eq!(r.lru.total_bytes(), 16);
     r.serve_range(&request(0, 1)).await.unwrap(); // L1 renews after failed unlink.
     assert_eq!(collect_all(&r).await, 0);
     std::fs::remove_dir(&path).unwrap();
@@ -712,7 +711,7 @@ async fn cancelling_request_cannot_split_commit_transaction() {
     r.drain_page_mutations().await;
     assert!(r.paged.as_ref().unwrap().has_page(&id(), PageIndex(0)));
     assert_eq!(r.logical_resident_bytes(), 16);
-    assert_eq!(r.lru.total_bytes(), disk_unit());
+    assert_eq!(r.lru.total_bytes(), 16);
 }
 
 #[tokio::test]
@@ -730,7 +729,7 @@ async fn full_admission_over_partial_pages_preserves_form_and_covers_body() {
     };
     assert_eq!(r.serve_cached(&cached).await.unwrap(), body);
     assert_eq!(r.logical_resident_bytes(), 256);
-    assert_eq!(r.lru.total_bytes(), 16 * disk_unit());
+    assert_eq!(r.lru.total_bytes(), 16 * 16);
 }
 
 #[tokio::test]
@@ -934,10 +933,10 @@ async fn capacity_should_skip_protected_page_and_choose_another() {
     r.serve_range(&request(0, 48)).await.unwrap();
     let state = r.page_lifecycle.get(&id()).unwrap();
     let _read = state.acquire(PageIndex(0)).unwrap();
-    r.capacity_bytes = 2 * disk_unit();
+    r.capacity_bytes = 2 * 16;
     r.enforce_capacity().await;
     assert!(
-        r.resident_bytes() <= 2 * disk_unit(),
+        r.resident_bytes() <= 2 * 16,
         "capacity enforcement stopped at an ineligible oldest page despite other victims"
     );
 }
@@ -964,7 +963,7 @@ async fn cancelled_admission_must_finish_capacity_enforcement() {
     drop(gate);
     r.drain_page_mutations().await;
     assert!(
-        r.resident_bytes() <= disk_unit(),
+        r.resident_bytes() <= 16,
         "detached admission exceeds capacity after requester cancellation"
     );
 }
@@ -982,8 +981,8 @@ async fn stale_whole_capacity_candidate_must_recheck_pressure() {
     r.commit_cached_block(&b, Bytes::from_static(&[2; 16]))
         .await
         .unwrap();
-    r.capacity_bytes = disk_unit();
-    let pending = r.lru.candidates_to_fit(disk_unit(), &HashSet::new());
+    r.capacity_bytes = 16;
+    let pending = r.lru.candidates_to_fit(16, &HashSet::new());
     assert_eq!(pending.len(), 1);
     // Another request has already relieved pressure by evicting B.
     r.unlink_units(r.lru.block_candidates(&b), 1).await;
@@ -1010,8 +1009,8 @@ async fn whole_candidates_recheck_pins_and_recommits_under_pressure() {
     r.commit_cached_block(&b, Bytes::from_static(&[2; 16]))
         .await
         .unwrap();
-    r.capacity_bytes = disk_unit();
-    let stale = r.lru.candidates_to_fit(disk_unit(), &HashSet::new());
+    r.capacity_bytes = 16;
+    let stale = r.lru.candidates_to_fit(16, &HashSet::new());
     let pin = r.lru.pin_guard(CacheUnit::Whole(a.clone())).unwrap();
     r.unlink_units(stale.clone(), 1).await;
     assert_eq!(r.logical_resident_bytes(), 32);
@@ -1022,7 +1021,7 @@ async fn whole_candidates_recheck_pins_and_recommits_under_pressure() {
     r.commit_cached_block(&a, Bytes::from_static(&[1; 16]))
         .await
         .unwrap();
-    r.capacity_bytes = disk_unit();
+    r.capacity_bytes = 16;
     r.unlink_units(stale, 1).await;
     assert_eq!(r.logical_resident_bytes(), 32);
     assert!(r.cached_block_range(&a, 0, 16).await.unwrap().is_some());
@@ -1060,7 +1059,7 @@ async fn cancelled_whole_admission_finishes_capacity_and_paged_fallback() {
         drop(gate);
         r.drain_page_mutations().await;
         assert_eq!(r.logical_resident_bytes(), 16);
-        assert_eq!(r.lru.total_bytes(), disk_unit());
+        assert_eq!(r.lru.total_bytes(), 16);
         if paged {
             assert!(r.paged.as_ref().unwrap().has_page(&target, PageIndex(1)));
         } else {
@@ -1081,10 +1080,10 @@ async fn capacity_retries_other_victims_after_unlink_failure() {
     let path = r.paged.as_ref().unwrap().dir_for(&id()).join("0.page");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    r.capacity_bytes = 2 * disk_unit();
+    r.capacity_bytes = 2 * 16;
     r.enforce_capacity().await;
     assert_eq!(r.logical_resident_bytes(), 32);
-    assert_eq!(r.lru.total_bytes(), 2 * disk_unit());
+    assert_eq!(r.lru.total_bytes(), 2 * 16);
     // If no candidate can be unlinked, the pass must still terminate.
     r.capacity_bytes = 1;
     tokio::time::timeout(Duration::from_secs(2), r.enforce_capacity())

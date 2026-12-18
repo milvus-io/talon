@@ -917,7 +917,7 @@ mod tests {
             ownership_gc_enabled: false,
             async_eviction_enabled: false,
             block_size: 16,
-            capacity_bytes: 1024 * disk_unit(),
+            capacity_bytes: 4 << 20,
             l1_capacity_bytes: 0,
             l2_page_size_bytes: 4,
             backend: Some("s3".into()),
@@ -2958,14 +2958,13 @@ page_tti_hours = 2
                     .iter()
                     .map(|worker| worker.resident_bytes())
                     .sum::<u64>(),
-                disk_unit()
+                4
             );
         }
     }
 
     #[tokio::test]
     async fn allocated_residency_survives_replacement_recovery_and_namespace_aggregation() {
-        use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let cfg = config();
         let body = Bytes::from_static(b"short-tail-13");
@@ -2987,8 +2986,7 @@ page_tti_hours = 2
             expected_whole = std::fs::File::from(handle.fd.try_clone().unwrap())
                 .metadata()
                 .unwrap()
-                .blocks()
-                * 512;
+                .len();
             expected_paged = 0;
             for (page, chunk) in body.chunks(4).enumerate() {
                 paged
@@ -3007,7 +3005,9 @@ page_tti_hours = 2
                     .catalog_dir_for(&id)
                     .unwrap()
                     .join(format!("{page}.page"));
-                expected_paged += std::fs::metadata(path).unwrap().blocks() * 512;
+                #[cfg(target_os = "linux")]
+                crate::store::preallocate_past_eof(&path);
+                expected_paged += std::fs::metadata(path).unwrap().len();
             }
             assert_eq!(whole.resident_bytes(), expected_whole);
             assert_eq!(paged.resident_bytes(), expected_paged);
@@ -3057,13 +3057,10 @@ page_tti_hours = 2
             .catalog_dir_for(&id)
             .unwrap()
             .join("3.page");
-        let tail_bytes = std::fs::metadata(tail).unwrap().blocks() * 512;
+        let tail_bytes = std::fs::metadata(tail).unwrap().len();
         whole.unlink_units(whole.lru.block_candidates(&id), 2).await;
         paged.unlink_units(paged.lru.block_candidates(&id), 2).await;
-        assert!(
-            tail_bytes > 1,
-            "short tail still allocates a filesystem block"
-        );
+        assert_eq!(tail_bytes, 1);
         assert_eq!(whole.resident_bytes(), 0);
         assert_eq!(paged.resident_bytes(), 0);
         assert_eq!(whole.lru.total_bytes(), 0);
@@ -3392,7 +3389,7 @@ page_tti_hours = 2
         for paged in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = config();
-            cfg.capacity_bytes = 4 * disk_unit();
+            cfg.capacity_bytes = 4 * if paged { 4 } else { 16 };
             if !paged {
                 cfg.l2_page_size_bytes = 0;
             }
@@ -3787,7 +3784,7 @@ page_tti_hours = 2
         );
         assert_eq!((expected.0, expected.1, expected.4), (2, 2, 3));
         assert_eq!(expected.2, expected.3);
-        assert_eq!(expected.2, 3 * disk_unit());
+        assert_eq!(expected.2, file.len() as u64 + 2 * 4);
         drop(root);
 
         let root = open(dir.path(), &cfg, Arc::default());

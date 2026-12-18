@@ -111,7 +111,7 @@ fn paged_runtime<B: BackendStore + 'static>(
         Arc::new(InFlightLoads::new()),
         backend,
         block_size,
-        capacity_bytes.div_ceil(u64::from(page_size)) * disk_unit(),
+        capacity_bytes,
         0,
         0,
         metrics,
@@ -356,7 +356,7 @@ async fn the_last_page_of_a_short_object_is_truncated_not_padded() {
 
     assert_eq!(got, expected(90, 10));
     assert_eq!(backend.ranges(), vec![(64, 36)]);
-    // Logical residency excludes padding; capacity charges the allocated file.
+    // Logical residency excludes padding; capacity includes any padding.
     assert_eq!(runtime.logical_resident_bytes(), 36);
     std::fs::remove_dir_all(root).ok();
 }
@@ -427,11 +427,7 @@ async fn evicting_a_cold_page_leaves_the_blocks_other_pages_intact() {
     // Admitting page 2 must evict page 1, the coldest.
     runtime.serve_range(&req(&object, 128, 8)).await.unwrap();
 
-    assert_eq!(
-        runtime.resident_bytes(),
-        2 * disk_unit(),
-        "back under capacity"
-    );
+    assert_eq!(runtime.resident_bytes(), 2 * 64, "back under capacity");
     // The block entry survives: page 0 is still a cache hit.
     let before = backend.ranges().len();
     assert_eq!(
@@ -500,7 +496,7 @@ async fn a_restart_rebuilds_paged_residency_from_the_page_files_on_disk() {
     assert_eq!(index.len(), 1, "one paged block on disk");
     assert_eq!(index.page_count(), 2, "pages 0 and 2 rebuilt");
     assert_eq!(index.logical_resident_bytes(), 128);
-    assert_eq!(index.resident_bytes(), 2 * disk_unit());
+    assert_eq!(index.resident_bytes(), 2 * 64);
 
     let runtime = WorkerRuntime::new_with_l1(
         WholeBlockStore::open(root.join("whole")).unwrap(),

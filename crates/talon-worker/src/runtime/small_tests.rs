@@ -699,10 +699,7 @@ async fn small_cache_pressure_counts_dead_and_retired_bytes() {
     let payload_allocated: u64 = crate::small_store::tests::files(&dir.path().join("small"))
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "data"))
-        .map(|p| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(p).unwrap().blocks() * 512
-        })
+        .map(|p| std::fs::metadata(p).unwrap().len())
         .sum();
     assert_eq!(
         payload_allocated, 0,
@@ -1212,7 +1209,6 @@ async fn background_capacity_evicts_before_compact_access_repair() {
 
 async fn capacity_with_torn_access_log(background: bool) {
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
 
     let dir = tempfile::tempdir().unwrap();
     let config = WorkerConfig {
@@ -1274,7 +1270,7 @@ async fn capacity_with_torn_access_log(background: bool) {
     let excess = before - target;
     let journal_bytes: u64 = crate::small_store::tests::files(&root.join("metadata"))
         .iter()
-        .map(|p| std::fs::metadata(p).unwrap().blocks() * 512)
+        .map(|p| std::fs::metadata(p).unwrap().len())
         .sum();
     assert!(journal_bytes < excess && excess <= healthy_credit);
     if background {
@@ -1323,7 +1319,7 @@ async fn small_background_capacity_keeps_evicting_until_segment_threshold() {
                         .into_iter()
                         .map(|p| {
                             let m = std::fs::metadata(&p).unwrap();
-                            (p, m.ino(), m.blocks())
+                            (p, m.ino(), m.len())
                         })
                         .collect();
                 files.sort();
@@ -1373,7 +1369,7 @@ async fn small_background_capacity_keeps_evicting_until_segment_threshold() {
             }
             assert!(
                 w.resident_bytes() <= target,
-                "capacity tick must release physical space"
+                "capacity tick must reduce resident bytes"
             );
             assert_eq!(
                 w.block_count(),
@@ -1382,15 +1378,12 @@ async fn small_background_capacity_keeps_evicting_until_segment_threshold() {
             );
             let allocated = crate::small_store::tests::files(&dir.path().join("small"))
                 .into_iter()
-                .map(|p| {
-                    use std::os::unix::fs::MetadataExt;
-                    std::fs::metadata(p).unwrap().blocks() * 512
-                })
+                .map(|p| std::fs::metadata(p).unwrap().len())
                 .sum::<u64>();
             assert_eq!(
                 allocated,
                 w.resident_bytes(),
-                "verify filesystem blocks, not just logical accounting"
+                "residency must match the sum of file lengths"
             );
         }
     }
@@ -1656,8 +1649,6 @@ async fn delete_small_capacity_sources(first: &WorkerRuntime) {
 
 #[tokio::test]
 async fn small_capacity_credits_published_compaction_before_unlink() {
-    use std::os::unix::fs::MetadataExt;
-
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
         let config = WorkerConfig {
@@ -1681,8 +1672,7 @@ async fn small_capacity_credits_published_compaction_before_unlink() {
         let source_bytes = std::fs::File::from(held.fd.try_clone().unwrap())
             .metadata()
             .unwrap()
-            .blocks()
-            * 512;
+            .len();
         let pause = small.pause_compaction_unlink(&survivor);
         let gc = tokio::spawn({
             let small = small.clone();
@@ -1855,7 +1845,7 @@ async fn small_pressure_does_not_rewrite_64mb_segment_for_one_kib_tombstone() {
     let payload_allocation = || {
         files()
             .iter()
-            .map(|p| std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(p).unwrap()) * 512)
+            .map(|p| std::fs::metadata(p).unwrap().len())
             .sum::<u64>()
     };
     let before = payload_allocation();

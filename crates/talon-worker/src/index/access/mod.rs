@@ -158,7 +158,7 @@ impl Entry {
     }
 }
 
-/// Data-file allocation discovered during startup; never persisted in sidecars.
+/// Data-file byte counts restored from the catalog or measured from file lengths.
 pub(crate) struct StoredBlock {
     pub meta: StoredMeta,
     pub allocated: Vec<(Option<PageIndex>, u64)>,
@@ -1075,7 +1075,7 @@ impl BlockIndex {
         self.len() == 0
     }
 
-    /// Allocated disk bytes of indexed data files, also charged to eviction.
+    /// Sum of indexed data-file lengths, including Direct I/O padding.
     pub fn resident_bytes(&self) -> u64 {
         if self.catalog {
             return self.entries.read().unwrap().totals().2;
@@ -1305,7 +1305,7 @@ impl BlockIndex {
         })
     }
 
-    /// Commit metadata with measured allocated bytes for each resident data file.
+    /// Commit metadata with the written length of each resident data file.
     ///
     /// Called by PUT and by loader completion. Replaces any existing entry;
     /// byte accounting is adjusted by the delta between the old and new entry's
@@ -1456,7 +1456,7 @@ impl BlockIndex {
         true
     }
 
-    /// Publish a page and its measured allocation, replacing any prior cost.
+    /// Publish a page and its file length, replacing any prior cost.
     ///
     /// Returns `true` if the block exists, is paged, and the page went from
     /// absent to present; `false` otherwise (whole blocks, unknown blocks, and

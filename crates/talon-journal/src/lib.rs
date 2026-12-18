@@ -392,6 +392,7 @@ impl<M: Machine> Handle<M> {
     pub fn poison(&self) {
         self.inner.life.fail();
     }
+    /// Sum of tracked journal, manifest and snapshot file lengths.
     pub fn allocated_bytes(&self) -> u64 {
         self.inner.allocated.load(Ordering::Relaxed)
     }
