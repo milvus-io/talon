@@ -2,7 +2,6 @@ use super::*;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
     rc::Rc,
 };
 use xxhash_rust::xxh3::xxh3_64;
@@ -113,9 +112,6 @@ fn path(root: &Path, snapshot: bool, generation: u64) -> PathBuf {
         if snapshot { "snapshot" } else { "journal" }
     ))
 }
-fn stat(path: &Path) -> io::Result<u64> {
-    Ok(std::fs::metadata(path)?.blocks() * 512)
-}
 fn write_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .create(true)
@@ -146,6 +142,24 @@ impl Accounting {
         let mut files = self.files.lock().unwrap();
         files.insert(path, n);
         self.total.store(files.values().sum(), Ordering::Relaxed);
+    }
+    async fn write(
+        &self,
+        file: &monoio::fs::File,
+        path: PathBuf,
+        bytes: Bytes,
+        offset: u64,
+    ) -> io::Result<u64> {
+        let end = offset + bytes.len() as u64;
+        if let Err(error) = file.write_all_at(bytes, offset).await.0 {
+            // A short write may have extended the file before a retry failed.
+            if let Ok(metadata) = file.metadata().await {
+                self.set(path, metadata.len());
+            }
+            return Err(error);
+        }
+        self.set(path, end);
+        Ok(end)
     }
     fn remove(&self, path: &Path) {
         let mut files = self.files.lock().unwrap();
@@ -287,7 +301,7 @@ fn recover<M: Machine>(root: PathBuf, mut machine: M, threads: usize) -> io::Res
         .chain(current.logs.iter().map(|g| path(&root, false, *g)))
         .chain(std::iter::once(root.join("CURRENT")))
     {
-        files.insert(p.clone(), stat(&p)?);
+        files.insert(p.clone(), std::fs::metadata(&p)?.len());
     }
     Ok(Recovered {
         root,
@@ -388,20 +402,10 @@ impl Disk {
                 control.writes.fetch_add(1, Ordering::Relaxed);
                 crate::tests::pause(&control.write_pause).await;
             }
-            file.write_all_at(bytes, offset).await.0?;
+            accounting.write(&file, path, bytes, offset).await?;
             if let Some((file, offset, path, bytes)) = staged {
-                file.write_all_at(bytes, offset).await.0?;
-                accounting.set(path, file.metadata().await?.blocks() * 512);
+                accounting.write(&file, path, bytes, offset).await?;
             }
-            let n = file.metadata().await?.blocks() * 512;
-            let old = accounting
-                .files
-                .lock()
-                .unwrap()
-                .get(&path)
-                .copied()
-                .unwrap_or(0);
-            accounting.set(path, n.max(old));
             Ok(())
         }))
     }
@@ -424,14 +428,18 @@ impl Disk {
     async fn publish(&self) -> io::Result<()> {
         let temp = self.root.join("CURRENT.tmp");
         let f = create(&temp).await?;
-        f.write_all_at(self.current.encode()?, 0).await.0?;
+        let bytes = self.current.encode()?;
+        let n = bytes.len() as u64;
+        f.write_all_at(bytes, 0).await.0?;
         f.sync_all().await?;
-        let n = f.metadata().await?.blocks() * 512;
         f.close().await?;
         monoio::fs::rename(temp, self.root.join("CURRENT")).await?;
-        sync_dir(&self.root).await?;
         self.accounting.set(self.root.join("CURRENT"), n);
-        Ok(())
+        #[cfg(test)]
+        if self.control.fail_current_dir_sync.load(Ordering::Relaxed) {
+            return Err(io::Error::other("injected CURRENT directory sync failure"));
+        }
+        sync_dir(&self.root).await
     }
     pub async fn begin_checkpoint(&mut self) -> io::Result<u64> {
         self.sync().await?;
@@ -447,6 +455,7 @@ impl Disk {
         if self.current.logs.len() == MAX_GENERATIONS {
             // CURRENT has no room for another WAL. Mirror records after the
             // cut while the old WAL remains authoritative for acknowledgements.
+            self.accounting.set(tmp, 0);
             self.staged = Some(StagedWal {
                 file: Rc::new(f),
                 start: self.offset,
@@ -457,7 +466,7 @@ impl Disk {
         let p = path(&self.root, false, generation);
         monoio::fs::rename(tmp, &p).await?;
         sync_dir(&self.root).await?;
-        self.accounting.set(p, f.metadata().await?.blocks() * 512);
+        self.accounting.set(p, 0);
         self.current.logs.push(generation);
         self.current.pending = generation;
         self.publish().await?;
@@ -538,6 +547,7 @@ impl Disk {
                 };
                 create(&temp).await?
             };
+            accounting.set(temp.clone(), 0);
             let mut offset = 0;
             let mut records = 0;
             let mut encoded_all = false;
@@ -574,10 +584,7 @@ impl Disk {
                     },
                     None => None,
                 };
-                let n = bytes.len() as u64;
-                f.write_all_at(bytes, offset).await.0?;
-                offset += n;
-                accounting.set(temp.clone(), f.metadata().await?.blocks() * 512);
+                offset = accounting.write(&f, temp.clone(), bytes, offset).await?;
             }
             if !encoded_all {
                 return Ok(None);
@@ -600,7 +607,6 @@ impl Disk {
                 None => None,
             };
             f.sync_all().await?;
-            accounting.set(temp, f.metadata().await?.blocks() * 512);
             f.close().await?;
             Ok(Some(Snapshot {
                 generation,
@@ -640,10 +646,6 @@ impl Disk {
         if let Some(wal) = &self.staged {
             self.file.sync_all().await?;
             wal.file.sync_all().await?;
-            self.accounting.set(
-                self.root.join("journal.tmp"),
-                wal.file.metadata().await?.blocks() * 512,
-            );
             #[cfg(test)]
             let _ = life
                 .until_maintenance_end(crate::tests::pause(&self.control.handoff_pause))

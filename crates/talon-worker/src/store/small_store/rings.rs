@@ -21,7 +21,6 @@ pub struct SmallObjectStore {
     fallback: Arc<SegmentStore>,
     pub(super) journal: Arc<journal::Journal>,
     pub(super) catalog: catalog::LiveCatalog,
-    allocation_unit: u64,
     access_checkpoint: tokio::sync::Mutex<()>,
     pub(super) access_dirty: Arc<crate::meta::packed::dirty::DirtyQueue>,
     streams: RwLock<BTreeMap<usize, Stream>>,
@@ -97,15 +96,10 @@ impl SmallObjectStore {
             streams.insert(slot, Arc::new(OnceCell::new_with(Some(Arc::new(stream)))));
         }
         let fallback = streams[&0].get().unwrap().clone();
-        let allocation_unit = crate::capacity::filesystem_stats(&root)
-            .map_err(io::Error::other)?
-            .f_frsize
-            .max(1);
         tracing::info!(root = %root.display(), journal_ms, locators_ms,
             setup_ms = setup_started.elapsed().as_secs_f64() * 1000.0,
             "small store recovery phases");
         let store = Self {
-            allocation_unit,
             access_checkpoint: tokio::sync::Mutex::new(()),
             access_dirty: Arc::default(),
             root,
@@ -164,16 +158,7 @@ impl SmallObjectStore {
             }
             catalog.activate(started, compact)?;
         }
-        for (id, allocated) in journal.finish_recovery(model)? {
-            let state = recovered
-                .get_mut(&model.segments[&id].slot)
-                .unwrap()
-                .state
-                .get_mut();
-            let segment = state.segments.get_mut(&id).unwrap();
-            state.allocated = state.allocated - segment.allocated + allocated;
-            segment.allocated = allocated;
-        }
+        journal.finish_recovery(model)?;
         journal.start_checkpoints();
         Ok(recovered)
     }
@@ -650,9 +635,9 @@ impl SmallObjectStore {
         self.lookup_entry(&id.view()).ok().flatten()?.access
     }
 
-    /// Sample allocation and planning credit together per stream. Publication
-    /// moves credit from eligible segments to pending unlinks, then unlink
-    /// either releases that allocation or transfers it to reader-retained bytes.
+    /// Sample charged file lengths and planning credit together per stream.
+    /// Publication moves credit from eligible segments to pending unlinks.
+    /// Unlink releases that charge or transfers it to reader-retained bytes.
     pub(crate) async fn capacity_usage(&self) -> SmallStoreCapacity {
         let relocation = self.journal.relocation();
         let mut usage = SmallStoreCapacity::default();
@@ -675,19 +660,14 @@ impl SmallObjectStore {
                 {
                     continue;
                 }
-                let destination = if s.records == 0 {
-                    0
-                } else {
-                    s.live_data_bytes.div_ceil(self.allocation_unit) * self.allocation_unit
-                };
-                usage.reclaim_credit += s.allocated.saturating_sub(destination);
+                usage.reclaim_credit += s.allocated.saturating_sub(s.live_data_bytes);
             }
         }
         usage.allocated_bytes += self.metadata_allocated_bytes();
         usage
     }
 
-    /// One segment per stream, stopping once enough physical space was released.
+    /// One segment per stream, stopping once enough bytes have been reclaimed.
     /// Readers retaining retired inodes remain charged until their last fd closes.
     pub(crate) async fn reclaim_with_budget(
         self: &Arc<Self>,
@@ -1278,8 +1258,7 @@ mod tests {
         let active = state.active.unwrap();
         let actual = std::fs::metadata(store.journal.data_path(active))
             .unwrap()
-            .blocks()
-            * 512;
+            .len();
         assert!(actual > 0);
         assert_eq!(state.segments[&active].allocated, actual);
         assert_eq!(stream.stats().unwrap().allocated_bytes, actual);
@@ -1533,7 +1512,7 @@ mod recovery_tests {
                     .file
                     .path
                     .clone();
-                let source_bytes = std::fs::metadata(&source).unwrap().blocks() * 512;
+                let source_bytes = std::fs::metadata(&source).unwrap().len();
                 let reconcile = Arc::new(super::super::tests::AppendPause::default());
                 *stream.reconcile_pause.lock().unwrap() = Some(reconcile.clone());
                 let unlink = store.pause_compaction_unlink(&survivor);
@@ -1544,7 +1523,7 @@ mod recovery_tests {
                         super::super::tests::staged_compaction_id(&stream).await,
                         "data",
                     );
-                    let staged_bytes = std::fs::metadata(&staged).unwrap().blocks() * 512;
+                    let staged_bytes = std::fs::metadata(&staged).unwrap().len();
                     assert!(source_bytes > 0 && staged_bytes > 0);
                     store.delete(&survivor).await.unwrap();
                     reconcile.resume.notify_one();

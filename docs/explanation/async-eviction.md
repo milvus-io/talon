@@ -122,9 +122,12 @@ victims are unlinked with bounded concurrency and the shared deletion budget.
 Watermarks must satisfy `0 < low < high < 1`; the interval must be positive.
 See the generated [configuration reference](../reference/configuration.md#async_eviction_enabled).
 
-Occupancy is tracked resident cache data bytes divided by `capacity_bytes`, for
-both whole-block and paged L2. It excludes metadata, temporary files, other
-applications, and filesystem overhead. A zero capacity disables watermark eviction.
+Occupancy is the sum of L2 cache file lengths across namespaces divided by
+`capacity_bytes`. It includes Direct I/O padding, small-store metadata and
+packed segments, including staged copies and segments retained by readers.
+Reserve disk headroom for filesystem block rounding, post-EOF preallocation,
+directories, file catalog overhead, temporary files outside this budget and
+other applications. A zero capacity disables watermark eviction.
 
 Reaching the high watermark starts a reclamation cycle. Each invocation performs
 one bounded Second-Chance scan/deletion batch. If pins, recent accesses, ongoing

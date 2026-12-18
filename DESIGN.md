@@ -161,8 +161,8 @@ LOAD commits, resident byte reads and cold descriptor opens. It retains buffered
 sendfile/splice reads and probes the cache filesystem's Direct I/O alignment
 at initialization. Native downloads retain aligned tail padding in their receive
 allocation and on disk, while sidecars and block metadata retain logical lengths.
-Data-file residency and eviction charge measured allocated disk bytes
-(`st_blocks * 512`), rebuilt from files at startup.
+Data-file residency and eviction charge written file lengths, including Direct
+I/O padding. Filesystem block rounding and post-EOF preallocation are excluded.
 This requires no body-to-alignment-buffer copy or truncate. TLS defaults to
 `auto`: rustls authenticates the origin, then the record layer uses kTLS when
 startup capabilities and TLS policy allow it, otherwise unbuffered rustls.

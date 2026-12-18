@@ -17,7 +17,7 @@ pub(super) use crate::meta::packed::{
 use bytes::Bytes;
 use model::JournalMachine;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -357,7 +357,7 @@ impl Journal {
 
     /// Called only after all recoverable payloads and identities have been validated
     /// and their locators constructed. Never delete orphan data on that failure.
-    pub(super) fn finish_recovery(&self, model: &Model) -> io::Result<BTreeMap<u64, u64>> {
+    pub(super) fn finish_recovery(&self, model: &Model) -> io::Result<()> {
         let root = &self.root;
         let handle = &self.handle;
         let mut next = model.next;
@@ -398,7 +398,6 @@ impl Journal {
             .iter()
             .filter_map(|(&id, s)| (s.durable_end == 0).then_some(id))
             .collect();
-        let mut allocations = BTreeMap::new();
         // Resolve old unsealed state before deleting its payloads or accepting
         // new inserts. The allocator high-water mark survives orphan cleanup.
         futures::executor::block_on(tokio::task::unconstrained(async {
@@ -407,7 +406,6 @@ impl Journal {
                 .iter()
                 .filter(|(_, s)| !s.sealed && s.durable_end > 0)
             {
-                use std::os::unix::fs::MetadataExt;
                 let file = std::fs::OpenOptions::new()
                     .write(true)
                     .open(self.data_path(segment))?;
@@ -422,7 +420,6 @@ impl Journal {
                     .await?;
                 #[cfg(test)]
                 super::tests::crash("recover_commit");
-                allocations.insert(segment, file.metadata()?.blocks() * 512);
             }
             for old in abandoned {
                 handle
@@ -441,7 +438,7 @@ impl Journal {
         tracing::info!(root = %root.display(),
             reconcile_ms = reconcile_started.elapsed().as_secs_f64() * 1000.0,
             "small journal recovery reconciled");
-        Ok(allocations)
+        Ok(())
     }
     #[cfg(test)]
     pub fn set_budget(&self, budget: Arc<dyn talon_journal::Maintenance>) {

@@ -26,7 +26,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talon_core::{BlockHandle, BlockId, BlockMeta, Error, ObjectStore, PageIndex, Result};
@@ -174,14 +174,13 @@ impl WholeBlockStore {
                             file.write_all(&value.into_bytes())
                         })?;
                         talon_telemetry::sync_io("talon.cache.fsync", || file.sync_all())?;
-                        let allocated = file.metadata()?.blocks() * 512;
                         #[cfg(test)]
                         crate::page_access_store::crash_barrier("whole_staged")?;
                         talon_telemetry::sync_io("talon.cache.rename", || {
                             std::fs::rename(&staged, &path)
                         })?;
                         std::fs::File::open(dir)?.sync_all()?;
-                        Ok(allocated)
+                        Ok(len)
                     })
                     .await
                 };
@@ -656,7 +655,9 @@ mod tests {
         let id = block(0);
         store.put(&id, Bytes::from(vec![0; 6000])).await.unwrap();
         let path = store.read_path(&id, None).unwrap();
-        let allocated = std::fs::metadata(&path).unwrap().blocks() * 512;
+        #[cfg(target_os = "linux")]
+        crate::store::preallocate_past_eof(&path);
+        let allocated = std::fs::metadata(&path).unwrap().len();
         let shard = path.parent().unwrap().to_owned();
         store.catalog.checkpoint().await.unwrap();
         drop(store);

@@ -381,10 +381,10 @@ mod tests {
             Arc::new(InFlightLoads::new()),
             backend,
             8,
-            1024 * disk_unit(),
+            1024 * 8,
             0,
             0,
-            WorkerMetrics::new(1024 * disk_unit()),
+            WorkerMetrics::new(1024 * 8),
         );
         (root, runtime)
     }

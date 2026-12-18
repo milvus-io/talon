@@ -73,7 +73,7 @@ handle.checkpoint() -> io::Result<()>;
 handle.start_checkpoints();
 handle.stop_checkpoints();
 handle.poison();
-handle.allocated_bytes() -> u64;
+handle.allocated_bytes() -> u64; // Sum of tracked journal file lengths.
 ```
 
 `StreamOptions::defer_checkpoints` holds automatic and explicit checkpoints
@@ -176,7 +176,7 @@ not remove the O(live records + replay tail) work of restoring an in-memory inde
 ## Adapter responsibilities
 
 The file cache catalog retains paged/whole store registration, page/block identity, Begin and
-Complete/Resolve records, pending intents, allocation accounting and startup
+Complete/Resolve records, pending intents, file-length accounting and startup
 reconciliation by exact data path. Begin and Complete/Resolve request `Durable`.
 Its business admission permit spans Begin, data I/O and Complete. Pending
 transaction IDs are explicit snapshot payload fields, not overloaded snapshot

@@ -35,7 +35,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -182,12 +182,12 @@ impl PagedBlockStore {
                     .write(true)
                     .create_new(true)
                     .open(&staged)?;
-                file.write_all(&payload.into_bytes())?;
+                let bytes = payload.into_bytes();
+                file.write_all(&bytes)?;
                 file.sync_all()?;
-                let allocated = file.metadata()?.blocks() * 512;
                 std::fs::rename(&staged, &path)?;
                 std::fs::File::open(dir)?.sync_all()?;
-                Ok(allocated)
+                Ok(bytes.len() as u64)
             })
             .await
         };
@@ -530,7 +530,7 @@ impl PagedBlockStore {
             .collect())
     }
 
-    /// Restore indexed logical metadata and measured data-file allocations.
+    /// Restore indexed logical metadata and written data-file lengths.
     /// Intended for startup while the cache directory is exclusively owned.
     pub fn restore_index(&self, index: &crate::BlockIndex) -> Result<()> {
         if let Some((catalog, path)) = &self.catalog {
@@ -678,7 +678,7 @@ impl PagedBlockStore {
                         continue;
                     }
                     present.set(PageIndex(index));
-                    allocated.push((Some(PageIndex(index)), file.blocks() * 512));
+                    allocated.push((Some(PageIndex(index)), file.len()));
                 }
             }
             if present.count() > 0 {
@@ -720,9 +720,8 @@ impl PagedBlockStore {
             let mut f = std::fs::File::create(&tmp)?;
             talon_telemetry::sync_io("talon.cache.write", || f.write_all(&value))?;
             talon_telemetry::sync_io("talon.cache.fsync", || f.sync_all())?;
-            let allocated = f.metadata()?.blocks() * 512;
             talon_telemetry::sync_io("talon.cache.rename", || std::fs::rename(&tmp, &path))?;
-            Ok(allocated)
+            Ok(value.len() as u64)
         })() {
             Ok(allocated) => {
                 // The rename swapped in a new inode; drop any descriptor still
@@ -1100,9 +1099,16 @@ mod tests {
                 len: 256 << 20,
             };
             std::fs::write(dir.join("block.meta"), serde_json::to_vec(&meta).unwrap()).unwrap();
-            std::fs::write(dir.join("2.page"), b"resident").unwrap();
+            let committed = store
+                .put_page_allocated(&id, PageIndex(2), Bytes::from_static(b"resident"))
+                .unwrap();
+            #[cfg(target_os = "linux")]
+            if n == 0 {
+                crate::store::preallocate_past_eof(&dir.join("2.page"));
+            }
             std::fs::write(dir.join("3.page.tmp.crashed"), b"partial").unwrap();
-            let allocated = std::fs::metadata(dir.join("2.page")).unwrap().blocks() * 512;
+            let allocated = std::fs::metadata(dir.join("2.page")).unwrap().len();
+            assert_eq!(committed, allocated);
             expected.push((id, allocated));
         }
         assert!(store.shard_paths().unwrap().len() > 8);

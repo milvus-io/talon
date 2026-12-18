@@ -1,16 +1,11 @@
 //! Buffered I/O on the current native ring; Tokio callers use its blocking pool.
-//! Never run filesystem syscalls on a reactor or require O_DIRECT alignment.
+//! Only the failed-write fstat runs synchronously on the reactor.
 use bytes::{Buf, Bytes};
 use std::{
-    future::Future,
     io,
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
-    os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 #[cfg(test)]
@@ -103,69 +98,46 @@ pub(super) async fn write(fd: Arc<OwnedFd>, bytes: Bytes, offset: u64) -> io::Re
     .await
 }
 
-/// An active segment's descriptor and shared allocation observations.
-pub(super) struct SegmentWriter {
-    pub(super) fd: Arc<OwnedFd>,
-    allocation: AllocationSampler,
-}
-
-impl SegmentWriter {
-    pub(super) fn new(fd: Arc<OwnedFd>) -> Self {
-        Self {
-            fd,
-            allocation: Default::default(),
-        }
-    }
-
-    /// Write a record without copying the payload. Sample even a failed write,
-    /// since its completed prefix may have allocated disk blocks.
-    pub(super) async fn append(
-        self: Arc<Self>,
-        payload: Bytes,
-        checksum: u64,
-        offset: u64,
-    ) -> io::Result<(io::Result<()>, io::Result<u64>)> {
-        let trailer = checksum.to_le_bytes();
-        #[cfg(target_os = "linux")]
-        if talon_uring::on_ring() {
-            return receive(talon_uring::spawn_local(async move {
-                let file = native(&self.fd)?;
-                let payload = async {
-                    let mut offset = offset;
-                    let mut parts = [payload, Bytes::copy_from_slice(&trailer)];
-                    while !parts[1].is_empty() {
-                        let (written, returned) = file.write_vectored_at(parts, offset).await?;
-                        parts = returned;
-                        advance_record(&mut parts, &mut offset, written)?;
-                    }
-                    Ok(())
+/// Write a record without copying the payload.
+pub(super) async fn append(
+    fd: Arc<OwnedFd>,
+    payload: Bytes,
+    checksum: u64,
+    offset: u64,
+) -> io::Result<()> {
+    let trailer = checksum.to_le_bytes();
+    #[cfg(target_os = "linux")]
+    if talon_uring::on_ring() {
+        return receive(talon_uring::spawn_local(async move {
+            let file = native(&fd)?;
+            let payload = async {
+                let mut offset = offset;
+                let mut parts = [payload, Bytes::copy_from_slice(&trailer)];
+                while !parts[1].is_empty() {
+                    let (written, returned) = file.write_vectored_at(parts, offset).await?;
+                    parts = returned;
+                    advance_record(&mut parts, &mut offset, written)?;
                 }
-                .await;
-                #[cfg(test)]
-                if payload.is_ok() {
-                    super::tests::crash("append_payload");
-                }
-                let allocated = self
-                    .allocation
-                    .observe(async { Ok(file.metadata().await?.blocks() * 512) })
-                    .await;
-                Ok((payload.and(file.close().await), allocated))
-            }))
+                Ok(())
+            }
             .await;
-        }
-        blocking(move || {
-            let payload = write_record_blocking(&self.fd, &payload, &trailer, offset);
             #[cfg(test)]
             if payload.is_ok() {
                 super::tests::crash("append_payload");
             }
-            let allocated = self
-                .allocation
-                .observe_blocking(|| allocated_blocking(&self.fd));
-            Ok((payload, allocated))
-        })
-        .await
+            payload.and(file.close().await)
+        }))
+        .await;
     }
+    blocking(move || {
+        let payload = write_record_blocking(&fd, &payload, &trailer, offset);
+        #[cfg(test)]
+        if payload.is_ok() {
+            super::tests::crash("append_payload");
+        }
+        payload
+    })
+    .await
 }
 
 fn write_record_blocking(
@@ -250,57 +222,22 @@ pub(super) async fn truncate(fd: Arc<OwnedFd>, len: u64) -> io::Result<()> {
     blocking(move || std::fs::File::from(fd.try_clone()?).set_len(len)).await
 }
 
-pub(super) async fn allocated(fd: Arc<OwnedFd>) -> io::Result<u64> {
-    if talon_uring::on_ring() {
-        return receive(talon_uring::spawn_local(async move {
-            let file = native(&fd)?;
-            let bytes = file.metadata().await?.blocks() * 512;
-            file.close().await?;
-            Ok(bytes)
-        }))
-        .await;
+/// Only failed writes need a stat. Successful positional writes establish
+/// their end directly, even when later reservations finish first.
+pub(super) fn written_end(fd: &OwnedFd, end: u64, result: &io::Result<()>) -> u64 {
+    if result.is_ok() {
+        return end;
     }
-    blocking(move || allocated_blocking(&fd)).await
-}
-
-fn allocated_blocking(fd: &OwnedFd) -> io::Result<u64> {
+    // Native append can fail with EMFILE, so stat the original descriptor.
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fd remains live and fstat initializes stat on success.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstat returned success.
-    Ok(unsafe { stat.assume_init() }.st_blocks as u64 * 512)
-}
-
-#[derive(Default)]
-struct AllocationSampler {
-    completed: AtomicU64,
-    // (last sampled completion, physical bytes)
-    sampled: tokio::sync::Mutex<(u64, u64)>,
-}
-
-impl AllocationSampler {
-    /// Register after payload I/O finishes. One stat covers all completions
-    /// before its cut. Take the count before submitting the stat.
-    async fn observe(&self, stat: impl Future<Output = io::Result<u64>>) -> io::Result<u64> {
-        let completion = self.completed.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut sampled = self.sampled.lock().await;
-        if completion > sampled.0 {
-            let cut = self.completed.load(Ordering::Acquire);
-            *sampled = (cut, stat.await?);
+    // SAFETY: fd stays open and fstat initializes stat on success.
+    unsafe {
+        if libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) == 0 {
+            stat.assume_init().st_size as u64
+        } else {
+            // Retain the reservation until recovery if even the stat failed.
+            end
         }
-        Ok(sampled.1)
-    }
-
-    fn observe_blocking(&self, stat: impl FnOnce() -> io::Result<u64>) -> io::Result<u64> {
-        let completion = self.completed.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut sampled = self.sampled.blocking_lock();
-        if completion > sampled.0 {
-            let cut = self.completed.load(Ordering::Acquire);
-            *sampled = (cut, stat()?);
-        }
-        Ok(sampled.1)
     }
 }
 
@@ -346,31 +283,4 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| io::Error::other(format!("small store I/O task stopped: {e}")))?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{pin::pin, task::Poll};
-
-    #[tokio::test]
-    async fn allocation_sample_covers_only_completions_before_its_cut() {
-        let sampler = AllocationSampler::default();
-        let ready = tokio::sync::Notify::new();
-        let mut first = pin!(sampler.observe(async {
-            ready.notified().await;
-            Ok(4096)
-        }));
-        assert!(futures::poll!(first.as_mut()).is_pending());
-
-        let mut second = pin!(sampler.observe(async { Ok(8192) }));
-        let mut third = pin!(sampler.observe(async { panic!("covered by second sample") }));
-        assert!(futures::poll!(second.as_mut()).is_pending());
-        assert!(futures::poll!(third.as_mut()).is_pending());
-        ready.notify_one();
-
-        assert!(matches!(futures::poll!(first), Poll::Ready(Ok(4096))));
-        assert_eq!(second.await.unwrap(), 8192);
-        assert_eq!(third.await.unwrap(), 8192);
-    }
 }

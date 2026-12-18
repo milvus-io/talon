@@ -1161,7 +1161,7 @@ impl WorkerRuntime {
         self.index.len() as u64 + self.small.as_ref().map_or(0, |s| s.len() as u64)
     }
 
-    /// Allocated disk bytes of indexed cache data files, excluding sidecars.
+    /// File lengths charged to capacity, including padding and small-store metadata.
     pub fn resident_bytes(&self) -> u64 {
         let indexed = self.index.resident_bytes();
         match self.small.as_ref().and_then(|s| s.stats().ok()) {
@@ -1243,20 +1243,6 @@ fn available_range_len(block_len: u64, offset: u64, requested: u64) -> anyhow::R
         anyhow::bail!("offset {offset} beyond block length {block_len} bytes");
     }
     Ok(requested.min(block_len - offset))
-}
-
-#[cfg(test)]
-fn disk_unit() -> u64 {
-    use std::{io::Write, os::unix::fs::MetadataExt, sync::OnceLock};
-    static UNIT: OnceLock<u64> = OnceLock::new();
-    *UNIT.get_or_init(|| {
-        // Keep the file linked until the allocation is measured. Shared
-        // filesystems may reject metadata lookups on unlinked open files.
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&[0; 16]).unwrap();
-        file.as_file().sync_all().unwrap();
-        file.as_file().metadata().unwrap().blocks() * 512
-    })
 }
 
 #[cfg(test)]

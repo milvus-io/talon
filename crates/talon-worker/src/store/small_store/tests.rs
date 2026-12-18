@@ -443,6 +443,160 @@ fn id(name: &str) -> BlockId {
 fn open(root: &Path) -> Arc<SegmentStore> {
     Arc::new(SegmentStore::open(root.to_owned(), 128 << 10, 256 << 10, 4 << 20, None).unwrap())
 }
+async fn assert_segment_lengths(store: &SegmentStore, expected: u64) {
+    let state = store.state.lock().await;
+    assert_eq!(state.allocated, expected);
+    assert_eq!(
+        state.allocated,
+        state.segments.values().map(|s| s.allocated).sum::<u64>()
+    );
+    for (&id, segment) in &state.segments {
+        assert_eq!(
+            segment.allocated,
+            std::fs::metadata(store.path(id, "data")).unwrap().len()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn post_eof_preallocation_never_leaks_through_delete_and_relocation() {
+    use crate::store::preallocate_past_eof;
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let dead = id("dead");
+    let live = id("live");
+    put(&store, &dead, &[1; 8192]).await.unwrap();
+    let source = store.path(store.state.lock().await.active.unwrap(), "data");
+    preallocate_past_eof(&source);
+    put(&store, &live, b"kept").await.unwrap();
+    let survivor = 4 + CHECKSUM_BYTES;
+    let total = 8192 + CHECKSUM_BYTES + survivor;
+    assert_segment_lengths(&store, total).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, total);
+    store.checkpoint().await.unwrap();
+    assert_segment_lengths(&store, total).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, total);
+    // Drop the post-EOF extent between seal and delete, as XFS can on close.
+    let before = std::fs::metadata(&source).unwrap();
+    assert_eq!(before.len(), total);
+    OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_len(total)
+        .unwrap();
+    let after = std::fs::metadata(&source).unwrap();
+    assert_eq!(after.len(), total);
+    assert!(before.blocks() * 512 >= after.blocks() * 512 + (1 << 19));
+    store.delete(&dead).await.unwrap();
+    assert_segment_lengths(&store, total).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, total);
+    preallocate_past_eof(&source);
+    drop(store);
+
+    let store = open(dir.path());
+    assert_segment_lengths(&store, total).await;
+    let staged = Arc::new(AppendPause::default());
+    let published = Arc::new(AppendPause::default());
+    *store.reconcile_pause.lock().unwrap() = Some(staged.clone());
+    *store.unlink_pause.lock().unwrap() = Some(published.clone());
+    let (result, ()) = tokio::join!(store.maintain(false), async {
+        staged.entered.notified().await;
+        let copy = store.path(staged_compaction_id(&store).await, "data");
+        preallocate_past_eof(&copy);
+        assert_segment_lengths(&store, total).await;
+        assert_eq!(store.stats().unwrap().allocated_bytes, total + survivor);
+        staged.resume.notify_one();
+        published.entered.notified().await;
+        assert_segment_lengths(&store, survivor).await;
+        assert_eq!(store.stats().unwrap().allocated_bytes, total + survivor);
+        published.resume.notify_one();
+    });
+    assert!(result.unwrap());
+    assert!(!source.exists());
+    assert_segment_lengths(&store, survivor).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, survivor);
+    drop(store);
+
+    let store = open(dir.path());
+    assert_segment_lengths(&store, survivor).await;
+    store.delete(&live).await.unwrap();
+    assert_segment_lengths(&store, survivor).await;
+    assert!(store.maintain(false).await.unwrap());
+    assert_segment_lengths(&store, 0).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, 0);
+    drop(store);
+    assert_segment_lengths(&open(dir.path()), 0).await;
+}
+
+#[tokio::test]
+async fn failed_payload_charges_only_the_prefix_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    put(&store, &id("seed"), b"seed").await.unwrap();
+    let prefix = 4 + CHECKSUM_BYTES;
+    {
+        let mut state = store.state.lock().await;
+        let active = state.active.unwrap();
+        let path = store.path(active, "data");
+        // Simulate a partial write, then make the remaining write fail.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(b"ab", prefix)
+            .unwrap();
+        state.segments.get_mut(&active).unwrap().writer =
+            Some(Arc::new(File::open(path).unwrap().into()));
+    }
+    assert!(put(&store, &id("failed"), b"abcdef").await.is_err());
+    assert_segment_lengths(&store, prefix + 2).await;
+    assert_eq!(store.stats().unwrap().allocated_bytes, prefix + 2);
+    assert!(!store.contains(&id("failed")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_append_at_fd_limit_preserves_segment_length() {
+    const CHILD: &str = "TALON_SMALL_EMFILE_CHILD";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let store = open(Path::new(&root));
+    let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let ring = talon_uring::LocalRing::enter();
+        put(&store, &id("seed"), b"seed").await.unwrap();
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: only the dedicated child loses the ability to open descriptors.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut held = Vec::new();
+        while let Ok(file) = File::open("/dev/null") {
+            held.push(file);
+        }
+        let error = put(&store, &id("failed"), b"unwritten").await.unwrap_err();
+        drop(held);
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        assert_segment_lengths(&store, 4 + CHECKSUM_BYTES).await;
+        ring.drain().await;
+    });
+}
+
 fn read_handle(handle: &BlockHandle) -> Vec<u8> {
     let file = File::from(handle.fd.try_clone().unwrap());
     let mut bytes = vec![0; handle.len as usize];
@@ -962,10 +1116,10 @@ async fn small_layout_probe() {
         let mut allocated = 0;
         while let Some(path) = todo.pop() {
             let metadata = std::fs::metadata(&path).unwrap();
-            allocated += metadata.blocks() * 512;
             if metadata.is_dir() {
                 todo.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
             } else {
+                allocated += metadata.len();
                 files += 1;
             }
         }
@@ -1031,8 +1185,8 @@ async fn small_layout_probe() {
     println!(
         "{}",
         serde_json::json!({"objects":10000,"payload_bytes":3072,
-        "whole":{"write_ms":whole_write.as_millis(),"restore_ms":whole_restore.as_millis(),"files":whole_usage.0,"allocated_bytes":whole_usage.1},
-        "packed":{"write_ms":packed_write.as_millis(),"restore_ms":packed_restore.as_millis(),"files":packed_usage.0,"allocated_bytes":packed_usage.1}})
+        "whole":{"write_ms":whole_write.as_millis(),"restore_ms":whole_restore.as_millis(),"files":whole_usage.0,"file_bytes":whole_usage.1},
+        "packed":{"write_ms":packed_write.as_millis(),"restore_ms":packed_restore.as_millis(),"files":packed_usage.0,"file_bytes":packed_usage.1}})
     );
     assert!(packed_usage.1 < whole_usage.1);
     assert!(packed_usage.0 < whole_usage.0 / 100);
@@ -1098,12 +1252,14 @@ fn native_small_io_uses_current_ring_without_blocking_fallback() {
         .unwrap();
     runtime.block_on(async {
         let ring = talon_uring::LocalRing::enter();
-        disk_io::NATIVE_CALLS.with(|c| c.set(0));
+        let native_calls = || disk_io::NATIVE_CALLS.with(|c| c.get());
         disk_io::BLOCKING_CALLS.with(|c| c.set(0));
         for n in 0..10 {
+            let before = native_calls();
             put(&store, &id(&n.to_string()), &vec![n as u8; 3072])
                 .await
                 .unwrap();
+            assert!(native_calls() > before);
         }
         store.flush().await.unwrap();
         {
@@ -1114,10 +1270,13 @@ fn native_small_io_uses_current_ring_without_blocking_fallback() {
         }
         store.maintain(true).await.unwrap();
         let old = store.get(&id("9")).await.unwrap().unwrap();
+        let before = native_calls();
         for n in 0..9 {
             store.delete(&id(&n.to_string())).await.unwrap();
         }
+        assert_eq!(native_calls(), before, "tombstones need no segment I/O");
         store.maintain(false).await.unwrap();
+        assert!(native_calls() > before);
         assert_eq!(
             store.read(&id("9")).await.unwrap().unwrap().as_ref(),
             vec![9; 3072]
@@ -1131,7 +1290,6 @@ fn native_small_io_uses_current_ring_without_blocking_fallback() {
             vec![9; 3072]
         );
         ring.drain().await;
-        assert!(disk_io::NATIVE_CALLS.with(|c| c.get()) > 50);
         assert_eq!(disk_io::BLOCKING_CALLS.with(|c| c.get()), 0);
     });
 }
@@ -1350,6 +1508,7 @@ async fn out_of_order_append_rollover_and_cancelled_caller_preserve_seal_barrier
         store.contains(&id("b")),
         "later append publishes independently"
     );
+    assert_segment_lengths(&store, 4 + (200 << 10) + 3 * CHECKSUM_BYTES).await;
     // Reserved A + completed B fill the old segment; C must use the spare.
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -1379,6 +1538,7 @@ async fn out_of_order_append_rollover_and_cancelled_caller_preserve_seal_barrier
     pause.resume.notify_one();
     checkpoint.await.unwrap().unwrap();
     store.tasks.drain().await;
+    assert_segment_lengths(&store, 4 + (300 << 10) + 4 * CHECKSUM_BYTES).await;
     drop(store);
     let recovered = open(dir.path());
     assert_eq!(

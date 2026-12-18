@@ -105,7 +105,7 @@ fn runtime_l1(
         Arc::new(InFlightLoads::new()),
         backend,
         8,
-        l2_capacity.div_ceil(8) * disk_unit(),
+        l2_capacity,
         l1_capacity,
         l1_page_size,
         metrics,

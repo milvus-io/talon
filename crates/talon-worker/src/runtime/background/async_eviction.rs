@@ -209,7 +209,6 @@ impl WorkerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::disk_unit;
     use crate::Worker;
     use crate::{
         BlockIndex, CacheUnit, InFlightLoads, PagedBlockStore, WholeBlockStore, WorkerMetrics,
@@ -230,7 +229,6 @@ mod tests {
     }
 
     fn runtime(root: &Path, paged: bool, capacity: u64) -> WorkerRuntime {
-        let capacity = capacity.div_ceil(16) * disk_unit();
         let store = WholeBlockStore::open(root.join("whole")).unwrap();
         let index = Arc::new(BlockIndex::new());
         for entry in store.scan_allocated().unwrap() {
@@ -288,7 +286,7 @@ mod tests {
         let config = WorkerConfig {
             small_object_threshold_bytes: 0,
             block_size: 16,
-            capacity_bytes: 10 * disk_unit(),
+            capacity_bytes: 10 * 16,
             l2_page_size_bytes: if paged { 16 } else { 0 },
             page_tti_hours: 0,
             backend: Some("s3".into()),
@@ -338,7 +336,7 @@ mod tests {
         cycle.tick(&worker).await;
         assert_eq!(
             namespaces.iter().map(|w| w.resident_bytes()).sum::<u64>(),
-            5 * disk_unit()
+            5 * 16
         );
         let future = worker
             .for_namespace(&talon_core::NamespaceId::named("created-after-update"))
@@ -354,12 +352,12 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (worker, config, namespaces) = filled_namespaces(root.path(), paged, 0.8).await;
             let resident = || namespaces.iter().map(|w| w.resident_bytes()).sum::<u64>();
-            assert_eq!(resident(), 9 * disk_unit());
+            assert_eq!(resident(), 9 * 16);
             let mut cycle = EvictionCycle::new(config.capacity_bytes, &config);
             cycle.tick(&worker).await;
             assert_eq!(
                 resident(),
-                8 * disk_unit(),
+                8 * 16,
                 "only one of the nine cache units must be evicted"
             );
             assert_eq!(
@@ -370,7 +368,7 @@ mod tests {
             cycle.tick(&worker).await;
             assert_eq!(
                 resident(),
-                8 * disk_unit(),
+                8 * 16,
                 "a completed cycle must leave other namespaces intact"
             );
         }
@@ -389,7 +387,7 @@ mod tests {
                 .collect();
             let mut cycle = EvictionCycle::new(config.capacity_bytes, &config);
             cycle.tick(&worker).await;
-            assert_eq!(resident(), 8 * disk_unit());
+            assert_eq!(resident(), 8 * 16);
             assert!(
                 cycle.active,
                 "pins prevent reaching the global low watermark of seven units"
@@ -408,7 +406,7 @@ mod tests {
             cycle.tick(&worker).await;
             assert_eq!(
                 resident(),
-                7 * disk_unit(),
+                7 * 16,
                 "resume below the high watermark and reclaim only one more unit"
             );
             assert!(!cycle.active);
@@ -433,18 +431,18 @@ mod tests {
                 async_eviction_low_watermark: 0.2,
                 ..Default::default()
             };
-            let mut cycle = EvictionCycle::new(10 * disk_unit(), &config);
+            let mut cycle = EvictionCycle::new(10 * 16, &config);
             for _ in 0..9 {
                 cycle.tick(&r).await;
                 assert_eq!(
                     r.resident_bytes(),
-                    9 * disk_unit(),
+                    9 * 16,
                     "one scan step only clears one reference bit"
                 );
             }
             for remaining in (2..9).rev() {
                 cycle.tick(&r).await;
-                assert_eq!(r.resident_bytes(), remaining * disk_unit());
+                assert_eq!(r.resident_bytes(), remaining * 16);
             }
             assert!(!cycle.active);
         }
@@ -472,15 +470,13 @@ mod tests {
             let worker = r.clone();
             let started = std::time::Instant::now();
             let task = tokio::spawn(async move {
-                EvictionCycle::new(3 * disk_unit(), &config)
-                    .tick(&worker)
-                    .await;
+                EvictionCycle::new(3 * 16, &config).tick(&worker).await;
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!task.is_finished());
             assert_eq!(
                 r.resident_bytes(),
-                3 * disk_unit(),
+                3 * 16,
                 "no unlink while the shared disk slot is occupied"
             );
             drop(slot);
@@ -488,7 +484,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(r.resident_bytes(), disk_unit());
+            assert_eq!(r.resident_bytes(), 16);
             assert!(started.elapsed() >= Duration::from_millis(80));
         }
     }
@@ -514,9 +510,7 @@ mod tests {
             let r = Arc::new(r);
             let worker = r.clone();
             let task = tokio::spawn(async move {
-                EvictionCycle::new(2 * disk_unit(), &config)
-                    .tick(&worker)
-                    .await;
+                EvictionCycle::new(2 * 16, &config).tick(&worker).await;
             });
             tokio::time::timeout(Duration::from_secs(2), async {
                 while budget.available_io() != 0 {
@@ -533,10 +527,10 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(20), budget.io())
                 .await
                 .is_err());
-            assert_eq!(r.resident_bytes(), 2 * disk_unit());
+            assert_eq!(r.resident_bytes(), 2 * 16);
             drop(gate);
             r.drain_page_mutations().await;
-            assert_eq!(r.resident_bytes(), disk_unit());
+            assert_eq!(r.resident_bytes(), 16);
             let _slot = tokio::time::timeout(Duration::from_secs(1), budget.io())
                 .await
                 .unwrap();
@@ -549,7 +543,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let r = runtime(root.path(), paged, 160);
             let mut cycle = EvictionCycle::new(
-                10 * disk_unit(),
+                10 * 16,
                 &WorkerConfig {
                     async_eviction_high_watermark: 0.9,
                     async_eviction_low_watermark: 0.8,
@@ -561,21 +555,21 @@ mod tests {
                 fill(&r, n, paged).await;
             }
             cycle.tick(&r).await;
-            assert_eq!(r.resident_bytes(), 8 * disk_unit());
+            assert_eq!(r.resident_bytes(), 8 * 16);
             fill(&r, 8, paged).await;
             assert_eq!(
                 r.resident_bytes(),
-                9 * disk_unit(),
+                9 * 16,
                 "admission below capacity must not wait for watermark reclamation"
             );
             cycle.tick(&r).await;
-            assert_eq!(r.resident_bytes(), 8 * disk_unit());
-            assert_eq!(r.lru.total_bytes(), 8 * disk_unit());
+            assert_eq!(r.resident_bytes(), 8 * 16);
+            assert_eq!(r.lru.total_bytes(), 8 * 16);
             assert!(!cycle.active);
             cycle.tick(&r).await;
             assert_eq!(
                 r.resident_bytes(),
-                8 * disk_unit(),
+                8 * 16,
                 "no repeated eviction at the low watermark"
             );
         }
@@ -597,15 +591,15 @@ mod tests {
                 async_eviction_low_watermark: 0.7,
                 ..Default::default()
             };
-            let mut cycle = EvictionCycle::new(10 * disk_unit(), &config);
+            let mut cycle = EvictionCycle::new(10 * 16, &config);
             tokio::time::timeout(Duration::from_secs(2), cycle.tick(&r))
                 .await
                 .unwrap();
-            assert_eq!(r.resident_bytes(), 8 * disk_unit());
+            assert_eq!(r.resident_bytes(), 8 * 16);
             assert!(cycle.active, "stay active between high=144 and low=112");
             drop(pins);
             cycle.tick(&r).await;
-            assert_eq!(r.resident_bytes(), 7 * disk_unit());
+            assert_eq!(r.resident_bytes(), 7 * 16);
             assert!(!cycle.active);
         }
     }
@@ -624,12 +618,12 @@ mod tests {
             async_eviction_low_watermark: 0.25,
             ..Default::default()
         };
-        let mut cycle = EvictionCycle::new(2 * disk_unit(), &config);
+        let mut cycle = EvictionCycle::new(2 * 16, &config);
         tokio::time::timeout(Duration::from_secs(2), cycle.tick(&r))
             .await
             .unwrap();
-        assert_eq!(r.resident_bytes(), disk_unit());
-        assert_eq!(r.lru.total_bytes(), disk_unit());
+        assert_eq!(r.resident_bytes(), 16);
+        assert_eq!(r.lru.total_bytes(), 16);
         assert!(cycle.active);
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, [1; 16]).unwrap();
@@ -660,7 +654,7 @@ mod tests {
         let service =
             crate::runtime::WorkerBackground::start(Worker::standalone(r.clone()), &config);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while r.resident_bytes() > 2 * disk_unit() {
+            while r.resident_bytes() > 2 * 16 {
                 tokio::task::yield_now().await;
             }
         })
@@ -693,7 +687,7 @@ mod tests {
         let service =
             crate::runtime::WorkerBackground::start(Worker::standalone(r.clone()), &config);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while r.resident_bytes() > 8 * disk_unit() {
+            while r.resident_bytes() > 8 * 16 {
                 tokio::task::yield_now().await;
             }
         })
@@ -708,14 +702,14 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(
             r.resident_bytes(),
-            9 * disk_unit(),
+            9 * 16,
             "configured interval uses minutes"
         );
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::time::resume();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while r.resident_bytes() > 8 * disk_unit() {
+            while r.resident_bytes() > 8 * 16 {
                 tokio::task::yield_now().await;
             }
         })
@@ -728,7 +722,7 @@ mod tests {
         tokio::time::advance(interval + Duration::from_secs(1)).await;
         tokio::time::resume();
         tokio::task::yield_now().await;
-        assert_eq!(r.resident_bytes(), 9 * disk_unit());
+        assert_eq!(r.resident_bytes(), 9 * 16);
         let disabled = crate::runtime::WorkerBackground::start(
             Worker::standalone(r.clone()),
             &WorkerConfig {
@@ -737,12 +731,12 @@ mod tests {
             },
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(r.resident_bytes(), 9 * disk_unit());
+        assert_eq!(r.resident_bytes(), 9 * 16);
         disabled.shutdown().await;
         // The foreground fallback still enforces the hard cap.
         fill(&r, 11, false).await;
         fill(&r, 12, false).await;
-        assert_eq!(r.resident_bytes(), 10 * disk_unit());
+        assert_eq!(r.resident_bytes(), 10 * 16);
     }
 
     #[tokio::test]
@@ -777,7 +771,7 @@ mod tests {
             assert!(!shutdown.is_finished(), "shutdown retains owned disk work");
             assert_eq!(
                 r.resident_bytes(),
-                2 * disk_unit(),
+                2 * 16,
                 "blocked unlink remains accounted"
             );
             drop(gate);
@@ -785,8 +779,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(r.resident_bytes(), disk_unit());
-            assert_eq!(r.lru.total_bytes(), disk_unit());
+            assert_eq!(r.resident_bytes(), 16);
+            assert_eq!(r.lru.total_bytes(), 16);
         }
     }
 
@@ -798,14 +792,12 @@ mod tests {
             for n in 0..3 {
                 fill(&r, n, paged).await;
             }
-            let pending = r
-                .lru
-                .candidates_to_fit(2 * disk_unit(), &Default::default());
+            let pending = r.lru.candidates_to_fit(2 * 16, &Default::default());
             assert_eq!(pending.len(), 1);
             // Independent GC has already brought usage to the background target.
             r.unlink_units(r.lru.block_candidates(&block(2)), 2).await;
-            r.unlink_units_to_target(pending, 1, 2 * disk_unit()).await;
-            assert_eq!(r.resident_bytes(), 2 * disk_unit());
+            r.unlink_units_to_target(pending, 1, 2 * 16).await;
+            assert_eq!(r.resident_bytes(), 2 * 16);
         }
     }
 }

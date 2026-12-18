@@ -233,7 +233,7 @@ impl WorkerMetrics {
         );
         let resident_bytes = registry.gauge(
             "talon_worker_resident_bytes",
-            "Allocated disk bytes of indexed cache data files (st_blocks * 512); excludes metadata and temporary files.",
+            "Cache file lengths charged to capacity, including Direct I/O padding and small-store metadata.",
             BTreeMap::new(),
         );
         let l1_pages = registry.gauge(

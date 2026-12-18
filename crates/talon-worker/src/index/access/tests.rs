@@ -362,7 +362,7 @@ fn allocation_cost_is_independent_of_logical_length_and_replacement() {
     index.commit_allocated(whole_meta(id.clone(), 6000), [(None, 8192)]);
     assert_eq!(index.resident_bytes(), 8192);
     assert_eq!(index.get(&id).unwrap().len, 6000);
-    // Sparse replacement: a nonempty logical file may have no allocated blocks.
+    // Older catalogs can carry a zero charge for a sparse file.
     index.commit_allocated(whole_meta(id.clone(), 6000), [(None, 0)]);
     assert_eq!(index.resident_bytes(), 0);
     index.remove(&id);
@@ -396,7 +396,7 @@ fn sparse_page_slots_preserve_partial_admission_and_clear_all_state() {
         assert!(pages.read().unwrap().is_empty());
     });
 
-    // A resident sparse file can have zero allocation. Presence and access
+    // Older catalogs can record zero for a resident page. Presence and access
     // publication must not be inferred from its byte cost.
     assert!(index.mark_page_allocated(&id, page, 0));
     assert_eq!(index.presence(&id, page, end), Presence::PageHit);
