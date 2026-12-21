@@ -1,5 +1,5 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
-# Fixing an entry here never fails CI; new issues not listed here fail.
+# New module-cycle, wide-directory and shallow-module findings fail CI. Other rules warn.
 tangle talon_cache_client::block_reader::BlockReader,talon_cache_client::range_stream::StreamState
 tangle talon_telemetry::Operation,talon_telemetry::recording::start
 tangle talon_worker::meta::block_key::BlockIdentity,talon_worker::meta::block_key::BlockKey,talon_worker::meta::block_key::BlockRef,talon_worker::meta::packed::key::SmallRef,talon_worker::meta::unit::CacheUnit,talon_worker::meta::unit::UnitKey
@@ -8,7 +8,6 @@ tangle talon_worker::index::access::BlockIndex,talon_worker::index::access::Page
 tangle talon_worker::meta::packed::catalog::Access,talon_worker::meta::packed::catalog::AccessHandle,talon_worker::meta::packed::catalog::Catalog,talon_worker::meta::packed::catalog::Location,talon_worker::meta::packed::catalog::PolicyEntry,talon_worker::meta::packed::catalog::Retired,talon_worker::meta::packed::catalog::SmallAccess,talon_worker::meta::packed::catalog::SmallGcCandidate
 tangle talon_worker::runtime::WorkerRuntime,talon_worker::runtime::namespaces::NamespaceRuntimes
 field-leak talon_backend::monoio_client::ktls::KtlsStream::socket
-field-leak talon_backend::origin::AzureOrigin::config
 field-leak talon_coordinator::observability::state::CoordinatorObservability::listeners_ready
 field-leak talon_coordinator::observability::state::CoordinatorObservability::metrics
 field-leak talon_coordinator::observability::state::CoordinatorObservability::shutdown
@@ -19,7 +18,6 @@ field-leak talon_gateway::azure::AzureQuery::comp
 field-leak talon_journal::lifecycle::Life::changed
 field-leak talon_journal::lifecycle::Life::closing
 field-leak talon_journal::lifecycle::Life::done
-field-leak talon_telemetry::Operation::recording
 field-leak talon_worker::scheduler::background::BackgroundBudget::io
 field-leak talon_worker::scheduler::background::Rate::per_second
 field-leak talon_worker::index::access::pages::PageRows::ages
@@ -36,13 +34,14 @@ field-leak talon_worker::meta::packed::catalog::SmallGcCandidate::ticket
 field-leak talon_worker::meta::packed::catalog::SmallGcCandidate::unit
 field-leak talon_worker::meta::packed::catalog::gc::OwnershipRetries::epoch
 field-leak talon_worker::meta::packed::dirty::DirtyAccess::clock
-field-leak talon_worker::meta::packed::dirty::DirtyQueue::enabled
-field-leak talon_worker::meta::packed::dirty::DirtyQueue::overflow
 field-leak talon_worker::meta::packed::recency::Recency::rows
 field-leak talon_worker::runtime::background::stale_gc::PositiveHeads::checked
 field-leak talon_worker::store::small_store::journal::Journal::readers
 field-leak talon_worker::worker_metrics::WorkerMetrics::registry
+shallow-module talon_backend::http
+shallow-module talon_core
 shallow-module talon_core::config
+shallow-module talon_core::object
 shallow-module talon_fuse::ops
 shallow-module talon_telemetry
 shallow-module talon_transport
