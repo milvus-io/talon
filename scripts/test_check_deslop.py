@@ -107,13 +107,13 @@ class DeslopCheckTests(unittest.TestCase):
                 self.assertIn("<li>how to find it</li>", summary)
 
     def test_other_rules_and_unknown_rule_warn(self):
-        rules = ("field-leak", "long-file", "tangle", "new-rule")
+        rules = ("field-leak", "long-file", "tangle", "time-in-test", "new-rule")
         code, output, summary = self.run_report(report(*(finding(rule) for rule in rules)))
         self.assertEqual(code, 0)
         self.assertEqual(output.splitlines(), [
             f"::warning file=src/lib.rs,line=17::{rule}: new {rule} finding" for rule in rules
         ])
-        self.assertIn("Blocking findings: 0. Warnings: 4.", summary)
+        self.assertIn(f"Blocking findings: 0. Warnings: {len(rules)}.", summary)
         for rule in rules:
             self.assertIn(f"<strong>Warning</strong> {rule}: new {rule} finding", summary)
 

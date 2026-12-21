@@ -40,7 +40,7 @@ def read_diagnostics(binary, allow):
         [binary, "--lang", "rust", "--all-features", "--allow", allow, "--json"],
         capture_output=True, encoding="utf-8", check=False,
     )
-    # v0.2.0 exits 1 for a valid report with findings and 2 for tool errors.
+    # deslop-please exits 1 for a valid report with findings and 2 for tool errors.
     if result.returncode not in (0, 1):
         message = f"deslop-please exited with status {result.returncode}"
         if result.stderr.strip():

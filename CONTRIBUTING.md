@@ -105,12 +105,12 @@ required for a green PR. Run `just fmt` to auto-format.
 
 ### Rust architecture check
 
-Install [deslop-please v0.2.0](https://github.com/deterministic-machines/deslop-please/releases/tag/v0.2.0)
+Install [deslop-please v0.3.0](https://github.com/deterministic-machines/deslop-please/releases/tag/v0.3.0)
 and run `python3 scripts/check_deslop.py` from the repository root. The check
 uses `.deslop-please.allow` for existing findings. New `module-cycle`,
 `wide-directory`, and `shallow-module` findings fail the check, and other new
-findings appear as warnings. Remove baseline entries as their findings are
-fixed.
+findings, including `time-in-test`, appear as warnings. Remove baseline entries
+as their findings are fixed.
 
 ### Documentation checks
 
