@@ -6,7 +6,7 @@
 
   <groupId>io.milvus</groupId>
   <artifactId>talon-client</artifactId>
-  <version>0.4.2</version>
+  <version>0.4.3</version>
   <packaging>jar</packaging>
 
   <name>Talon Java client</name>
