@@ -73,8 +73,8 @@ rejects invalid configurations at render time — an unknown backend, or the
 ## Staged image upgrades
 
 Helm shares `image.tag` across Coordinator and Worker and defaults to schema-7
-`0.4.2`. When staging an upgrade from `v0.4.0` (schema 6), use the default
-`0.4.2` tag (or set `schema7_tag` to a tested schema-7 tag such as `0.4.2`) and
+`0.4.3`. When staging an upgrade from `v0.4.0` (schema 6), use the default
+`0.4.3` tag (or set `schema7_tag` to a tested schema-7 tag such as `0.4.3`) and
 the release's values. Keep the Worker replica count fixed and set
 `worker.rollingUpdate.partition="$worker_replicas"` to hold existing Worker Pods
 on their current revision.
@@ -86,7 +86,7 @@ before upgrading to preserve the previous `DoNotSchedule` and `minDomains`
 constraints.
 
 ```sh
-schema7_tag=0.4.2
+schema7_tag=0.4.3
 worker_replicas=$(kubectl -n talon get statefulset talon-worker -o jsonpath='{.spec.replicas}')
 helm upgrade talon deploy/helm/talon -n talon -f values-production.yaml \
   --set-string image.tag="$schema7_tag" --set worker.replicas="$worker_replicas" \

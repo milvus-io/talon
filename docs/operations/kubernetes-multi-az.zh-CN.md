@@ -29,7 +29,7 @@ LOAD/BatchLoad 使用本 AZ primary，不会改派到远端 owner。本地 AZ �
 
 ## 2. 部署前检查
 
-1. Helm 默认镜像 `0.4.2` 已使用 schema 7；从 v0.4.0 升级时，须按分阶段方式先完成所有
+1. Helm 默认镜像 `0.4.3` 已使用 schema 7；从 v0.4.0 升级时，须按分阶段方式先完成所有
    Coordinator 的升级，再以任意顺序升级 Worker 和读端。见
    [滚动升级手册](../how-to/rolling-upgrade.md) 与
    [Helm 分阶段升级](../../deploy/helm/talon/README.md#staged-image-upgrades)。

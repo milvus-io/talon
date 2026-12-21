@@ -3873,7 +3873,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "talon-backend"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3916,7 +3916,7 @@ dependencies = [
 
 [[package]]
 name = "talon-c"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "cc",
  "talon-core",
@@ -3929,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "talon-cache-client"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "futures",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "talon-client"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "talon-coordinator"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "talon-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "talon-fuse"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4038,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "talon-gateway"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "talon-journal"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "futures",
@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "talon-metadata"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "etcd-client",
@@ -4106,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "talon-observability"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "talon-python"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "pyo3",
  "talon-rust-client",
@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "talon-rust-client"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "futures",
  "talon-backend",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "talon-telemetry"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "talon-transport"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4178,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "talon-uring"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "futures",
@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "talon-worker"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "arc-swap",
