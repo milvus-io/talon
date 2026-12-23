@@ -8,7 +8,7 @@ Talon runs a three-tier continuous fuzzing and fault-injection architecture desi
 | --- | --- | --- | --- |
 | **L1** | Input, wire, HTTP/kTLS, auth, and on-disk format parsers (5 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
 | **L2** | Structure-aware stateful reference-model fuzzers for storage, catalog, index, and packed metadata (3 targets) | Standalone `fuzz/core` (stable `1.96.1`) + `fuzz/` (`libfuzzer-sys`, nightly ASan) | PR deterministic replay (`fuzz-regression.yml`); nightly ClusterFuzzLite (`fuzz-nightly.yml`); OSS-Fuzz |
-| **L3** | End-to-end native (`io_uring` + kTLS) vs Tokio soak & fault-injection harness | Jenkins executor (`jenkins-milvus-ci.milvus.io`, `scripts/l3_soak_fuzz.py`) | `workflow_dispatch` + opt-in schedule / `v*` tags (`fuzz-l3-soak.yml`) |
+| **L3** | End-to-end native (`io_uring` + kTLS) vs Tokio soak & fault-injection harness | Jenkins executor (`scripts/l3_soak_ci.py` and `scripts/l3_soak_fuzz.py`) | `workflow_dispatch` + opt-in schedule / `v*` tags (`fuzz-l3-soak.yml`) |
 
 ### Target Inventory
 
@@ -209,7 +209,7 @@ Restart and resume both disable background eviction and use a `cache-only` gatew
 **State upgrades.** Manifest schema v2 records the full worker geometry in `cluster_config`. The v1 and v2 harnesses reject each other's manifests. Keep separate state for each workload profile.
 
 - For standalone CLI runs, use a new empty `--state-dir` with `--resume`. To reuse an existing path, archive it first, then replace `--resume` with `--reset-state` for one run. This deletes the directory contents. Restore `--resume` for subsequent runs.
-- For Jenkins, archive the build artifacts before running once with `RESET_STATE=true`, which deletes regression metadata and snapshots along with the cache. Allow roughly 512 MiB per full `soak` cache snapshot because generated payloads compress poorly. Coordinate the state migration and snapshot retention with the companion job in `vdc-jenkins`.
+- Jenkins isolates each job and workload pair automatically. It accepts legacy job snapshots only when the schema and worker geometry match. Save existing artifacts before using `RESET_STATE=true`, which starts with empty metadata, regression seeds and working state.
 
 ### Running Locally
 
@@ -241,6 +241,36 @@ python3 scripts/l3_soak_fuzz.py \
 
 Run `--mode native` on a host with `io_uring` and kTLS enabled.
 
+### Jenkins execution and cross-run state
+
+From the checked-out Talon root, Jenkins invokes [l3_soak_ci.py](../../scripts/l3_soak_ci.py) with `python3 scripts/l3_soak_ci.py <stage>` in this order.
+
+1. `prepare` installs build tools with `apt-get` only when `TALON_EXECUTION_MODE=k8s`. Other modes, including an unset mode, only report available tool versions. All runners need Python 3 to start.
+2. `preflight` checks the toolchain and runs the harness's live kernel probes. Native mode requires Linux 5.10 or later, cgroup v2, `io_uring` and kTLS. Linux 5.15 or later is recommended.
+3. `plan` resolves `TALON_WORKLOAD_PROFILE` (default `auto`) and prints `fault|reason|replay_count|workload`. Automatic faults start with `chaos` on a new SHA or an explicit seed. Repeated runs of the same SHA rotate through `chaos`, `truncation`, `chunked` and `mild`.
+4. `build` prepares patched dependencies, tests both Python scripts and builds the three release binaries.
+5. `replay` runs up to five open seeds for the selected mode without inherited state. Smoke replays take at most 60 seconds. Soak replays preserve the original workload and rate, allowing at least two cache turnovers (274 seconds at 40 RPS). They wait for a soak run and must fit both its duration and a 600-second limit. The total replay budget is 1,800 seconds. Three consecutive passing reports for the intended workload resolve a seed.
+6. `run` executes the plan, updates metadata and records replayable failures, including startup readiness failures. Pre-launch setup errors and failures during inherited-state recovery stay out of the stateless replay corpus.
+
+The planner merges duplicate seeds by mode, workload, fault profile and seed number. Legacy entries without a workload default to `smoke`. Invalid records produce warnings. Seeds marked `stateless_replayable: false` or `failure_phase: state_recovery` cannot advance through stateless replay. To reproduce a recovery failure, restore the healthy snapshot from before the failed run and use the `--resume` command in `meta/failure-context.json`.
+
+With `STATEFUL_RESUME=true`, each lane (for example, `adhoc-smoke` or `adhoc-soak`) runs in `work-<lane>`. A persistent runner validates and copies the generation named in `healthy-<lane>.current`, falling back to the legacy `healthy-<lane>` directory when the pointer is absent. Without a usable local baseline, the planner looks for a compatible snapshot from the last successful build.
+
+After a passing run with a validated manifest, the runner renames the work directory to `healthy-<lane>-<generation>`, atomically replaces the pointer and then removes older generations. A failed copy stays in `failed-<lane>` on persistent storage. `RESET_STATE=true` clears the lane's local generations, pointer, work and failed copies and bypasses inheritance.
+
+| `TALON_SNAPSHOT_POLICY` | Cache retention |
+|---|---|
+| `auto` (default) | Keep local state on a PVC or fixed agent. Both source data and the final compressed archive must fit `TALON_SNAPSHOT_ARTIFACT_MAX_MIB` (default 64 MiB). This applies to healthy, failed and carried-forward snapshots. |
+| `artifact` | Force archival regardless of size. |
+| `pvc` | Keep state on disk only. Mount persistent storage for cross-run recovery. |
+| `none` | Run statelessly and skip snapshot archival. |
+
+The 512 MiB soak cache compresses poorly. Use `USE_CARGO_PVC=true` or a fixed `AGENT_LABEL` to resume large runs without uploading the cache. `TALON_PERSISTENT_STATE` overrides detection from `TALON_USE_CARGO_PVC` and `TALON_EXECUTION_MODE=agent`.
+
+Jenkins archives `TALON_OUT_DIR` recursively, excluding `cache/`, `tls/` and `*.tmp`. Start with `meta/run-plan.json` for skipped replays, `meta/failure-context.json` for reproduction commands and `snapshots/snapshot-index.json` for size and retention decisions. Failed state manifests remain under `failed-states/` even when the tarball exceeds the limit. Reports, logs and `regression-replays/` remain at the output root.
+
+For inheritance, copy the last completed build's `meta/state.json` and `meta/regression-seeds.json` to `TALON_INHERITED_META_DIR`. Copy the last successful build's metadata and `snapshots/state-snapshot-*.tar.gz` to `TALON_INHERITED_HEALTHY_DIR`. The planner accepts the artifact directory prefix and legacy flat files.
+
 ### Scheduled & Manual Jenkins Dispatch (`.github/workflows/fuzz-l3-soak.yml`)
 
 `.github/workflows/fuzz-l3-soak.yml` runs as a lightweight asynchronous dispatcher on `ubuntu-latest` and triggers the dedicated `jenkins-milvus-ci.milvus.io` L3 executor (`talon/l3-soak-fuzz`) without blocking on multi-hour soak durations:
@@ -248,11 +278,9 @@ Run `--mode native` on a host with `io_uring` and kTLS enabled.
 1. **Schedules & triggers** (scheduled and `v*` tag triggers are guarded by `vars.ENABLE_L3_SOAK_SCHEDULE == 'true'` so forks skip cleanly):
    - Mon–Thu `02:15 Asia/Shanghai` (`15 18 * * 0-3` UTC): `RUN_PROFILE=nightly` (8h)
    - Fri `00:15 Asia/Shanghai` (`15 16 * * 4` UTC): `RUN_PROFILE=weekly` (72h)
-   - `workflow_dispatch`: supports `run_profile`, `mode`, `duration_seconds`, `target_rps`, `fault_profile`, `seed`, and `dry_run`. For `adhoc`, a duration override can switch the automatic workload profile and make existing state incompatible. Coordinate duration overrides and state isolation with the companion `vdc-jenkins` job before reusing that state.
+   - `workflow_dispatch` supports `run_profile`, `mode`, `duration_seconds`, `target_rps`, `fault_profile`, `seed` and `dry_run`.
 2. **Repository secrets & variables**:
    - `secrets.TALON_JENKINS_URL`: optional Jenkins base URL (defaults to `https://jenkins-milvus-ci.milvus.io`).
    - `secrets.TALON_JENKINS_USER` and `secrets.TALON_JENKINS_API_TOKEN`: Jenkins API credentials for `POST /job/talon/job/l3-soak-fuzz/buildWithParameters`.
    - `vars.ENABLE_L3_SOAK_SCHEDULE`: set to `'true'` to enable scheduled and release-tag dispatches.
-3. **Executor kernel requirements & callbacks**:
-   - The Jenkins executor host provides Linux 5.15+ (6.1+ recommended for TLS 1.3 kTLS rekey) with `io_uring` enabled (`/proc/sys/kernel/io_uring_disabled=0`) and the kernel `tls` module loaded (`SOL_TLS` TX/RX).
-   - Jenkins reports Commit Status `talon/l3-soak-<profile>` on start/completion and opens/updates a GitHub issue on failure, with zero GitHub Actions cache writes.
+3. Jenkins handles optional GitHub notifications, including commit status `talon/l3-soak-<profile>` and failure issues. The dispatcher writes no GitHub Actions caches.
