@@ -23,10 +23,10 @@ fault-injection origin with:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import ctypes
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import errno
 import hashlib
 import http.client
@@ -52,7 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Literal
 
 
 # Linux UAPI constants matching crates/talon-backend/src/monoio_client/ktls.rs.
@@ -74,12 +74,47 @@ IO_URING_SETUP_SYSCALL = {
 IO_URING_PARAMS_SIZE = 120
 
 STATE_MANIFEST_FILENAME = "manifest.json"
-STATE_MANIFEST_SCHEMA_VERSION = 1
+STATE_MANIFEST_SCHEMA_VERSION = 2
 STATE_MAX_HISTORY = 100
 STATE_MAX_DELETED = 256
 WORKER_BLOCK_SIZE_BYTES = 65536
-WORKER_CAPACITY_BYTES = 32 << 20
+SOAK_SECONDS = 1800
+CHURN_SLOTS = 32768
+CHURN_CYCLE = 24
+EVICTION_HIGH_WATERMARK = 0.9
+LATENCY_SAMPLE_SIZE = 65536
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def workload_profile(requested: str, duration: float, target_rps: float) -> str:
+    if not math.isfinite(duration) or duration <= 0 or not math.isfinite(target_rps) or target_rps <= 0:
+        raise ValueError("duration and target RPS must be finite and positive")
+    # Count only full, non-deleted, fault-free churn in complete cycles.
+    # Budget two turnovers so Poisson jitter and dropped arrivals have room.
+    cycle = (churn_step(seq, "soak") for seq in range(CHURN_CYCLE))
+    cycle_bytes = sum(step.size for step in cycle if step.known_good and not step.byte_range and not step.delete)
+    enough = duration * target_rps // CHURN_CYCLE * cycle_bytes >= 2 * cluster_config("soak")["capacity_bytes"]
+    if requested == "auto":
+        return "soak" if duration >= SOAK_SECONDS and enough else "smoke"
+    if requested == "soak" and not enough:
+        raise ValueError("insufficient offered churn for soak capacity pressure, increase duration or target RPS")
+    return requested
+
+
+def cluster_config(profile: str) -> dict[str, int]:
+    large = profile == "soak"
+    return {
+        "block_size": WORKER_BLOCK_SIZE_BYTES,
+        "capacity_bytes": (512 if large else 32) << 20,
+        "small_object_threshold_bytes": WORKER_BLOCK_SIZE_BYTES,
+        "small_object_segment_bytes": (64 if large else 4) << 20,
+        "l1_capacity_bytes": (16 if large else 2) << 20,
+        "l1_page_size_bytes": WORKER_BLOCK_SIZE_BYTES,
+        "l2_page_size_bytes": WORKER_BLOCK_SIZE_BYTES,
+        "data_plane_rings": 4,
+        "page_fd_cache_capacity": 128,
+        "whole_fd_cache_capacity": 64,
+    }
 
 
 class _AbortSoak(Exception):
@@ -152,34 +187,69 @@ class ObjectSpec:
     etag: str
     sha256: str
     known_good: bool
+    version: str = ""
+
+    @classmethod
+    def from_manifest(cls, entry: dict[str, Any]) -> ObjectSpec:
+        return cls(
+            entry["bucket"], entry["key"], entry["size"], entry["etag"], entry["sha256"],
+            known_good=True,
+        )
+
+    def payload(self, start: int, length: int) -> bytes:
+        return deterministic_bytes(self.key, start, length, self.version)
 
 
-def deterministic_bytes(key: str, start: int, length: int) -> bytes:
-    """Return deterministic bytes for `(key, [start, start + length))`."""
-    if length <= 0:
-        return b""
-    seed = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
-    base = int.from_bytes(seed, "little") % 251
-    period = 251
-    ramp = bytes(((base + i * 17) % 251) for i in range(period))
-    off = start % period
-    need = length + off
-    reps = (need + period - 1) // period
-    return (ramp * reps)[off : off + length]
+def deterministic_bytes(key: str, start: int, length: int, version: str = "") -> bytes:
+    """Generate independently addressable blocks, including unaligned ranges."""
+    block = WORKER_BLOCK_SIZE_BYTES
+    first, offset = divmod(start, block)
+    seed = f"{key}:{version}:"
+    return b"".join(
+        hashlib.shake_128(f"{seed}{i}".encode()).digest(min(block, start + length - i * block))
+        for i in range(first, (start + length + block - 1) // block)
+    )[offset:]
 
 
-def make_object_spec(bucket: str, key: str, size: int, known_good: bool) -> ObjectSpec:
-    """Build an immutable `ObjectSpec` with exact ground-truth SHA-256."""
-    body = deterministic_bytes(key, 0, size)
-    digest = hashlib.sha256(body).hexdigest()
-    etag = f'"{digest[:32]}"'
-    return ObjectSpec(
-        bucket=bucket,
-        key=key,
-        size=size,
-        etag=etag,
-        sha256=digest,
-        known_good=known_good,
+def make_object_spec(
+    bucket: str, key: str, size: int, known_good: bool, version: str = ""
+) -> ObjectSpec:
+    digest = hashlib.sha256(deterministic_bytes(key, 0, size, version)).hexdigest()
+    return ObjectSpec(bucket, key, size, f'"{digest[:32]}"', digest, known_good, version)
+
+
+@dataclass(frozen=True)
+class ChurnStep:
+    seq: int
+    probe_index: int | None
+    size: int
+    known_good: bool
+    byte_range: tuple[int, int] | None
+    clean_retry: bool
+    delete: bool
+
+
+def churn_step(seq: int, profile: str) -> ChurnStep:
+    phase = seq % CHURN_CYCLE
+    if phase == 2:
+        size = (2 << 20) if profile == "soak" else (256 << 10)
+    elif phase in (7, 19):
+        size = 192 << 10
+    else:
+        size = (40 + phase) << 10
+    return ChurnStep(
+        seq=seq, probe_index=seq // 3 if phase % 3 == 0 else None,
+        size=size, known_good=phase % 3 == 2,
+        byte_range=((seq * 4096) % (size - 4096), 4096) if phase % 8 == 4 else None,
+        clean_retry=phase in (1, 7), delete=phase == CHURN_CYCLE - 1,
+    )
+
+
+def churn_object(bucket: str, generation: int, step: ChurnStep) -> ObjectSpec:
+    """Reuse a bounded key space with a new immutable version on every lap."""
+    slot = step.seq % CHURN_SLOTS
+    return make_object_spec(
+        bucket, f"churn-{slot:05d}.bin", step.size, step.known_good, f"{generation}:{step.seq}:{step.size}"
     )
 
 
@@ -336,8 +406,9 @@ def resolve_origin_scheme(mode: str, requested_scheme: str) -> tuple[str, list[s
     return (requested_scheme, [])
 
 
-def generate_ephemeral_tls_certs(tls_dir: Path) -> tuple[Path, Path, Path]:
+def generate_ephemeral_tls_certs(tls_dir: Path, duration_seconds: float) -> tuple[Path, Path, Path]:
     """Generate an ephemeral self-signed CA and leaf server certificate for 127.0.0.1/localhost."""
+    days = str(max(2, math.ceil(duration_seconds / 86400) + 1))
     tls_dir.mkdir(parents=True, exist_ok=True)
     ca_key = tls_dir / "ca.key"
     ca_pem = tls_dir / "ca.pem"
@@ -400,7 +471,7 @@ def generate_ephemeral_tls_certs(tls_dir: Path) -> tuple[Path, Path, Path]:
             "-nodes",
             "-sha256",
             "-days",
-            "2",
+            days,
             "-keyout",
             str(ca_key),
             "-out",
@@ -437,7 +508,7 @@ def generate_ephemeral_tls_certs(tls_dir: Path) -> tuple[Path, Path, Path]:
             "-out",
             str(server_pem),
             "-days",
-            "2",
+            days,
             "-sha256",
             "-extfile",
             str(leaf_ext),
@@ -446,9 +517,11 @@ def generate_ephemeral_tls_certs(tls_dir: Path) -> tuple[Path, Path, Path]:
     return ca_pem, server_pem, server_key
 
 
-def verify_worker_ktls_transfers(log_text: str, mode: str) -> dict[str, Any]:
+def verify_worker_ktls_transfers(
+    log_text: str | Iterable[str], mode: str, *, warmup_bytes: int = 0, load_end: int | None = None
+) -> dict[str, Any]:
     """Verify worker logs prove real kTLS handoff and payload transfers in native mode."""
-    plain = ANSI_ESCAPE_RE.sub("", log_text)
+    lines = log_text.splitlines(keepends=True) if isinstance(log_text, str) else log_text
     selected_re = re.compile(
         r'protocol=\(Some\((TLSv1_[23])\).*?origin_tls="?ktls"?.*?origin TLS record layer selected'
         r'|origin TLS record layer selected.*?protocol=\(Some\((TLSv1_[23])\).*?origin_tls="?ktls"?'
@@ -460,12 +533,6 @@ def verify_worker_ktls_transfers(log_text: str, mode: str) -> dict[str, Any]:
 
     protocols: set[str] = set()
     ktls_handoffs = 0
-    for match in selected_re.finditer(plain):
-        proto = match.group(1) or match.group(2)
-        if proto:
-            protocols.add(proto)
-        ktls_handoffs += 1
-
     ktls_exchanges = 0
     ktls_success_payload_exchanges = 0
     ktls_success_body_bytes = 0
@@ -473,14 +540,27 @@ def verify_worker_ktls_transfers(log_text: str, mode: str) -> dict[str, Any]:
     ktls_error_body_bytes = 0
     plain_exchanges = 0
     rustls_exchanges = 0
-    for match in exchange_re.finditer(plain):
+    offset = 0
+    for line in lines:
+        during_load = offset >= warmup_bytes and (load_end is None or offset < load_end)
+        offset += len(line.encode())
+        if "origin TLS record layer selected" not in line and "origin HTTP exchange completed" not in line:
+            continue
+        plain = ANSI_ESCAPE_RE.sub("", line)
+        selected = selected_re.search(plain)
+        if selected:
+            protocols.add(selected.group(1) or selected.group(2))
+            ktls_handoffs += 1
+        match = exchange_re.search(plain)
+        if not match:
+            continue
         layer = match.group(1) or match.group(4)
         status = int(match.group(2) or match.group(5) or 0)
         body_bytes = int(match.group(3) or match.group(6) or 0)
         if layer == "ktls":
             ktls_exchanges += 1
             if status in (200, 206):
-                if body_bytes > 0:
+                if during_load and body_bytes > 0:
                     ktls_success_payload_exchanges += 1
                     ktls_success_body_bytes += body_bytes
             elif status >= 400:
@@ -550,6 +630,9 @@ def verify_worker_runtime_logs(log_text: str, mode: str) -> tuple[bool, list[str
     return (len(errors) == 0, errors)
 
 
+OriginMode = Literal["normal", "recovery"]
+
+
 class FaultOriginState:
     """Thread-safe shared state for the programmable S3 fault-injection origin."""
 
@@ -559,7 +642,9 @@ class FaultOriginState:
         self._rng = random.Random(seed)
         self._profile = FAULT_PROFILES["none"]
         self._fault_enabled = False
-        self._recovery_block_known_good_gets = False
+        self._mode: OriginMode = "normal"
+        self._destructive_faults: set[ObjectSpec] = set()
+        self._clean_retries: set[ObjectSpec] = set()
         self.stats: dict[str, int] = {
             "head_requests": 0,
             "get_requests": 0,
@@ -572,6 +657,7 @@ class FaultOriginState:
             "fragmented_chunked": 0,
             "malformed_chunked": 0,
             "etag_mismatches": 0,
+            "clean_retries_verified": 0,
             "recovery_known_good_origin_heads": 0,
             "recovery_known_good_origin_gets": 0,
         }
@@ -582,7 +668,18 @@ class FaultOriginState:
 
     def add_object(self, obj: ObjectSpec) -> None:
         with self._lock:
+            old = self.objects.get(obj.key)
+            if old is not None:
+                self._destructive_faults.discard(old)
+                self._clean_retries.discard(old)
             self.objects[obj.key] = obj
+
+    def start_clean_retry(self, obj: ObjectSpec) -> bool:
+        with self._lock:
+            if obj not in self._destructive_faults:
+                return False
+            self._clean_retries.add(obj)
+            return True
 
     def delete_object(self, key: str) -> ObjectSpec | None:
         with self._lock:
@@ -595,17 +692,13 @@ class FaultOriginState:
             self._profile = FAULT_PROFILES[profile_name]
             self._fault_enabled = enabled and profile_name != "none"
 
-    def set_recovery_mode(self, enabled: bool) -> None:
-        """Enable or disable zero-refetch recovery mode (allow HEAD, reject known-good GET)."""
+    def set_mode(self, mode: OriginMode) -> None:
         with self._lock:
-            self._recovery_block_known_good_gets = enabled
-            if enabled:
-                self._profile = FAULT_PROFILES["none"]
-                self._fault_enabled = False
+            self._mode = mode
 
     def is_recovery_mode(self) -> bool:
         with self._lock:
-            return self._recovery_block_known_good_gets
+            return self._mode == "recovery"
 
     def inc(self, key: str) -> None:
         with self._lock:
@@ -624,7 +717,7 @@ class FaultOriginState:
         Returns `(action, delay_ms)`.
         """
         with self._lock:
-            if not self._fault_enabled:
+            if self._mode != "normal" or not self._fault_enabled or obj in self._clean_retries:
                 return ("clean", 0)
             profile = self._profile
             roll = self._rng.random()
@@ -655,6 +748,8 @@ class FaultOriginState:
             ):
                 cursor += prob
                 if roll < cursor:
+                    if action != "fragmented_chunked":
+                        self._destructive_faults.add(obj)
                     return (action, delay_ms)
             return ("clean", delay_ms)
 
@@ -732,7 +827,7 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
             self.end_headers()
             self.close_connection = True
 
-            data = deterministic_bytes(obj.key, start, length)
+            data = obj.payload(start, length)
             offset = 0
             idx = 0
             cut = max(1, len(data) // 3) if malformed else len(data)
@@ -818,6 +913,13 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
                 return
 
             action, delay_ms = state.choose_fault(is_head=False, obj=obj)
+            if obj.version:
+                kind = "small" if obj.size < WORKER_BLOCK_SIZE_BYTES else "paged"
+                state.inc(f"{kind}_churn_gets")
+                if not obj.known_good:
+                    state.inc("fault_target_gets")
+                    if action != "clean":
+                        state.inc("fault_target_get_faults")
             if delay_ms > 0:
                 state.inc("latency_spikes")
                 time.sleep(delay_ms / 1000.0)
@@ -865,7 +967,7 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
                 partial_len = max(1, min(length - 1, length // 3)) if length > 1 else 0
                 try:
                     if partial_len > 0:
-                        self.wfile.write(deterministic_bytes(obj.key, start, partial_len))
+                        self.wfile.write(obj.payload(start, partial_len))
                         self.wfile.flush()
                 except OSError:
                     pass
@@ -874,7 +976,7 @@ def make_origin_handler(state: FaultOriginState) -> type[BaseHTTPRequestHandler]
                 return
 
             state.inc("clean_responses")
-            body = deterministic_bytes(obj.key, start, length)
+            body = obj.payload(start, length)
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             if status == 206:
@@ -970,6 +1072,40 @@ def read_cgroup_v2_memory(pid: int) -> dict[str, Any]:
     return info
 
 
+def worker_counters(port: int) -> dict[str, int]:
+    names = {
+        "talon_worker_evictions_total": "evictions",
+        'talon_worker_page_gc_reclaimed_total{reason="capacity"}': "capacity_pages",
+        "talon_worker_l1_evictions_total": "l1_evictions",
+    }
+    counters = {}
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+        for line in response:
+            fields = line.decode().split()
+            if len(fields) >= 2 and fields[0] in names:
+                counters[names[fields[0]]] = int(float(fields[1]))
+    return counters
+
+
+def lifecycle_failures(
+    profile: str, offered: float, stats: dict[str, int], lifecycle: dict[str, int]
+) -> list[str]:
+    # Even truncation has one clean admission per three arrivals. Budget
+    # several cache turnovers before requiring pressure and reclamation.
+    if profile == "smoke" and offered < 2000:
+        return []
+    required = ["small_churn_gets", "paged_churn_gets", "delete_requests"]
+    failures = [f"zero soak {name}" for name in required if not stats.get(name)]
+    for name in ("capacity_pages", "l1_evictions"):
+        if not lifecycle.get(name):
+            failures.append(f"missing worker lifecycle evidence: {name}")
+    if stats.get("fault_target_gets", 0) < offered / 100:
+        failures.append("fewer than one fault-target origin GET per 100 offered arrivals")
+    if profile == "soak" and not lifecycle.get("multi_mib_reads"):
+        failures.append("no verified multi-MiB reads during soak")
+    return failures
+
+
 class ResourceMonitor:
     """Background sampler tracking worker `/proc` and cgroup v2 metrics."""
 
@@ -977,18 +1113,22 @@ class ResourceMonitor:
         self._proc = proc
         self._interval_s = interval_s
         self._stop = threading.Event()
-        self._samples: list[dict[str, Any]] = []
+        self._sample_count = 0
+        self._first: dict[str, int] = {}
+        self._peak: dict[str, int] = {}
+        self._cg: dict[str, Any] = {"available": False, "reason": "no samples"}
         self._unexpected_exit_code: int | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        self._samples.append(read_proc_sample(self._proc.pid))
+        self._record(read_proc_sample(self._proc.pid))
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5.0)
-        self._samples.append(read_proc_sample(self._proc.pid))
+        self._thread.join()
+        self._unexpected_exit_code = self._proc.poll()
+        self._record(read_proc_sample(self._proc.pid))
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval_s):
@@ -996,51 +1136,36 @@ class ResourceMonitor:
             if rc is not None:
                 self._unexpected_exit_code = rc
                 break
-            self._samples.append(read_proc_sample(self._proc.pid))
+            self._record(read_proc_sample(self._proc.pid))
+
+    def _record(self, sample: dict[str, Any]) -> None:
+        self._sample_count += 1
+        cg = sample["cgroup_v2"]
+        if cg["available"] or not self._cg["available"]:
+            self._cg = cg
+        for key in ("vm_rss_kib", "fd_count", "threads", "oom", "oom_kill", "memory_current_bytes"):
+            value = sample.get(key, cg.get(key))
+            if value is not None:
+                self._first.setdefault(key, value)
+                self._peak[key] = max(self._peak.get(key, 0), value)
 
     def summarize(self, max_rss_growth_mib: float, max_fd_count: int) -> dict[str, Any]:
-        rss_vals = [s["vm_rss_kib"] for s in self._samples if s["vm_rss_kib"] is not None]
-        fd_vals = [s["fd_count"] for s in self._samples if s["fd_count"] is not None]
-        thread_vals = [s["threads"] for s in self._samples if s["threads"] is not None]
-        baseline_rss_kib = rss_vals[0] if rss_vals else 0
-        peak_rss_kib = max(rss_vals) if rss_vals else 0
+        baseline_rss_kib = self._first.get("vm_rss_kib", 0)
+        peak_rss_kib = self._peak.get("vm_rss_kib", 0)
         rss_growth_mib = (peak_rss_kib - baseline_rss_kib) / 1024.0
-        peak_fd = max(fd_vals) if fd_vals else 0
-        peak_threads = max(thread_vals) if thread_vals else 0
-
-        cg_samples = [s["cgroup_v2"] for s in self._samples if s["cgroup_v2"].get("available")]
-        oom_delta = 0
-        oom_kill_delta = 0
-        cg_peak_bytes = None
-        cg_status: dict[str, Any]
-        if cg_samples:
-            oom_vals = [c["oom"] for c in cg_samples if c.get("oom") is not None]
-            oom_kill_vals = [c["oom_kill"] for c in cg_samples if c.get("oom_kill") is not None]
-            mem_vals = [
-                c["memory_current_bytes"]
-                for c in cg_samples
-                if c.get("memory_current_bytes") is not None
-            ]
-            if len(oom_vals) >= 2:
-                oom_delta = max(0, oom_vals[-1] - oom_vals[0])
-            if len(oom_kill_vals) >= 2:
-                oom_kill_delta = max(0, oom_kill_vals[-1] - oom_kill_vals[0])
-            if mem_vals:
-                cg_peak_bytes = max(mem_vals)
+        peak_fd = self._peak.get("fd_count", 0)
+        peak_threads = self._peak.get("threads", 0)
+        oom_delta = self._peak.get("oom", 0) - self._first.get("oom", 0)
+        oom_kill_delta = self._peak.get("oom_kill", 0) - self._first.get("oom_kill", 0)
+        cg_status = self._cg
+        if cg_status["available"]:
             cg_status = {
                 "available": True,
-                "path": cg_samples[0].get("path"),
-                "peak_memory_bytes": cg_peak_bytes,
+                "path": self._cg.get("path"),
+                "peak_memory_bytes": self._peak.get("memory_current_bytes"),
                 "oom_delta": oom_delta,
                 "oom_kill_delta": oom_kill_delta,
             }
-        else:
-            reason = (
-                self._samples[0]["cgroup_v2"].get("reason", "unavailable")
-                if self._samples
-                else "no samples"
-            )
-            cg_status = {"available": False, "reason": reason}
 
         failures: list[str] = []
         if self._unexpected_exit_code is not None:
@@ -1057,7 +1182,7 @@ class ResourceMonitor:
             )
 
         return {
-            "sample_count": len(self._samples),
+            "sample_count": self._sample_count,
             "baseline_rss_kib": baseline_rss_kib,
             "peak_rss_kib": peak_rss_kib,
             "rss_growth_mib": round(rss_growth_mib, 3),
@@ -1094,6 +1219,7 @@ class RequestOutcome:
     integrity_ok: bool
     integrity_error: str | None = None
     known_good: bool = True
+    verified_bytes: int = 0
 
 
 def execute_gateway_read(
@@ -1146,7 +1272,7 @@ def execute_gateway_read(
                             f"(expected {obj.sha256[:16]}..., got {actual_sha[:16]}...)"
                         )
                 else:
-                    expected_bytes = deterministic_bytes(obj.key, start, expected_len)
+                    expected_bytes = obj.payload(start, expected_len)
                     if hashlib.sha256(body).digest() != hashlib.sha256(expected_bytes).digest():
                         integrity_ok = False
                         integrity_error = f"{obj.key}: SHA-256 mismatch on HTTP {resp.status}"
@@ -1158,6 +1284,7 @@ def execute_gateway_read(
             integrity_ok=integrity_ok,
             integrity_error=integrity_error,
             known_good=obj.known_good,
+            verified_bytes=len(body) if resp.status in (200, 206) and integrity_ok else 0,
         )
     except (TimeoutError, socket.timeout):
         finished_at = time.monotonic()
@@ -1181,6 +1308,38 @@ def execute_gateway_read(
         )
     finally:
         conn.close()
+
+
+def transient_error(status: str) -> bool:
+    return status in ("timeout", "503") or status.startswith("transport_error:")
+
+
+def read_churn(
+    state: FaultOriginState, port: int, obj: ObjectSpec, step: ChurnStep, timeout: float, scheduled_at: float
+) -> RequestOutcome:
+    state.add_object(obj)
+    outcome = execute_gateway_read(port, obj, step.byte_range, timeout, scheduled_at)
+    # Sample a small and a paged fault target while the version's slot is locked.
+    if step.clean_retry and state.start_clean_retry(obj):
+        for _ in range(3):
+            retry = execute_gateway_read(port, obj, None, timeout, time.monotonic())
+            if not retry.integrity_ok or not transient_error(retry.status):
+                break
+        if retry.status != "200" or not retry.integrity_ok:
+            raise RuntimeError(f"clean retry failed for {obj.key} version {obj.version}: "
+                               f"{retry.integrity_error or retry.status}")
+        state.inc("clean_retries_verified")
+    if step.delete:
+        for _ in range(3):
+            ok, detail = execute_gateway_delete(port, obj.bucket, obj.key, timeout)
+            if ok or not transient_error(detail):
+                break
+        if not ok or state.get_object(obj.key) is not None:
+            raise RuntimeError(f"churn DELETE failed for {obj.key}: {detail}")
+        absent, detail = verify_deleted_object_absent(port, obj.bucket, obj.key, timeout)
+        if not absent:
+            raise RuntimeError(detail)
+    return outcome
 
 
 class OpenLoopLoadRunner:
@@ -1221,15 +1380,46 @@ class OpenLoopLoadRunner:
         scheduled = 0
         dispatched = 0
         dropped_backpressure = 0
-        outcomes: list[RequestOutcome] = []
-        futures: list[Future[None]] = []
+        completed = integrity_failures = multi_mib_reads = 0
+        status_counts: dict[str, int] = {}
+        integrity_errors: list[str] = []
+        requests = {True: 0, False: 0}
+        successes = {True: 0, False: 0}
+        latencies: list[tuple[float, float]] = []
+        max_total = max_service = 0.0
+        sampler = random.Random(0)
+        error: Exception | None = None
 
         def tracked_call(seq: int, scheduled_at: float) -> None:
-            nonlocal in_flight
+            nonlocal in_flight, completed, integrity_failures, max_total, max_service, error, multi_mib_reads
             try:
                 outcome = request_fn(seq, scheduled_at)
                 with lock:
-                    outcomes.append(outcome)
+                    completed += 1
+                    status = outcome.status
+                    status_counts[status] = status_counts.get(status, 0) + 1
+                    requests[outcome.known_good] += 1
+                    if not outcome.integrity_ok:
+                        integrity_failures += 1
+                        if len(integrity_errors) < 10:
+                            integrity_errors.append(outcome.integrity_error or outcome.key)
+                    elif status in ("200", "206"):
+                        successes[outcome.known_good] += 1
+                        if outcome.verified_bytes >= 2 << 20:
+                            multi_mib_reads += 1
+                    pair = (outcome.total_latency_ms, outcome.service_latency_ms)
+                    max_total = max(max_total, pair[0])
+                    max_service = max(max_service, pair[1])
+                    # Uniform reservoir for percentiles. Counts and maxima remain exact.
+                    if len(latencies) < LATENCY_SAMPLE_SIZE:
+                        latencies.append(pair)
+                    else:
+                        index = sampler.randrange(completed)
+                        if index < len(latencies):
+                            latencies[index] = pair
+            except Exception as exc:
+                with lock:
+                    error = exc
             finally:
                 with lock:
                     in_flight -= 1
@@ -1255,6 +1445,8 @@ class OpenLoopLoadRunner:
                 next_t += self._next_interarrival()
 
                 with lock:
+                    if error is not None:
+                        raise error
                     if in_flight >= self.max_concurrency:
                         dropped_backpressure += 1
                         continue
@@ -1262,39 +1454,17 @@ class OpenLoopLoadRunner:
                     peak_in_flight = max(peak_in_flight, in_flight)
                     dispatched += 1
 
-                futures.append(pool.submit(tracked_call, seq, scheduled_at))
+                pool.submit(tracked_call, seq, scheduled_at)
 
-            for fut in futures:
-                fut.result()
-
+        if error is not None:
+            raise error
         elapsed_s = max(0.001, time.monotonic() - start_t)
-        total_lat = sorted(o.total_latency_ms for o in outcomes)
-        svc_lat = sorted(o.service_latency_ms for o in outcomes)
-        status_counts: dict[str, int] = {}
-        integrity_errors: list[str] = []
-        known_good_requests = 0
-        known_good_successes = 0
-        known_good_errors = 0
-        fault_target_requests = 0
-        fault_target_successes = 0
-        fault_target_errors = 0
-        for outcome in outcomes:
-            status_counts[outcome.status] = status_counts.get(outcome.status, 0) + 1
-            if not outcome.integrity_ok and outcome.integrity_error:
-                integrity_errors.append(outcome.integrity_error)
-            succeeded = outcome.status in ("200", "206") and outcome.integrity_ok
-            if outcome.known_good:
-                known_good_requests += 1
-                if succeeded:
-                    known_good_successes += 1
-                else:
-                    known_good_errors += 1
-            else:
-                fault_target_requests += 1
-                if succeeded:
-                    fault_target_successes += 1
-                else:
-                    fault_target_errors += 1
+        total_lat = sorted(pair[0] for pair in latencies)
+        svc_lat = sorted(pair[1] for pair in latencies)
+        known_good_requests, fault_target_requests = requests[True], requests[False]
+        known_good_successes, fault_target_successes = successes[True], successes[False]
+        known_good_errors = known_good_requests - known_good_successes
+        fault_target_errors = fault_target_requests - fault_target_successes
 
         known_good_success_rate = (
             round(known_good_successes / known_good_requests, 4)
@@ -1309,22 +1479,22 @@ class OpenLoopLoadRunner:
             "elapsed_seconds": round(elapsed_s, 3),
             "scheduled_requests": scheduled,
             "dispatched_requests": dispatched,
-            "completed_requests": len(outcomes),
+            "completed_requests": completed,
             "dropped_backpressure": dropped_backpressure,
             "scheduled_rps": round(scheduled / self.duration_seconds, 2),
-            "achieved_rps": round(len(outcomes) / elapsed_s, 2),
+            "achieved_rps": round(completed / elapsed_s, 2),
             "peak_in_flight": peak_in_flight,
             "total_latency_ms": {
                 "p50": round(percentile(total_lat, 50), 2),
                 "p95": round(percentile(total_lat, 95), 2),
                 "p99": round(percentile(total_lat, 99), 2),
-                "max": round(total_lat[-1], 2) if total_lat else 0.0,
+                "max": round(max_total, 2),
             },
             "service_latency_ms": {
                 "p50": round(percentile(svc_lat, 50), 2),
                 "p95": round(percentile(svc_lat, 95), 2),
                 "p99": round(percentile(svc_lat, 99), 2),
-                "max": round(svc_lat[-1], 2) if svc_lat else 0.0,
+                "max": round(max_service, 2),
             },
             "known_good_requests": known_good_requests,
             "known_good_successes": known_good_successes,
@@ -1336,7 +1506,9 @@ class OpenLoopLoadRunner:
             "total_successes": known_good_successes + fault_target_successes,
             "total_errors": known_good_errors + fault_target_errors,
             "status_breakdown": status_counts,
-            "integrity_failures": len(integrity_errors),
+            "multi_mib_reads": multi_mib_reads,
+            "latency_samples": len(latencies),
+            "integrity_failures": integrity_failures,
             "integrity_error_samples": integrity_errors[:10],
         }
 
@@ -1400,6 +1572,10 @@ def evaluate_soak_gates(
                 f"known-good success rate {rate:.3f} below threshold "
                 f"{min_known_good_success_rate:.2f} ({kg_ok}/{kg_reqs})"
             )
+        if not soak_origin_stats.get("fault_target_gets"):
+            failures.append("no soak origin GETs for fault targets")
+        if not soak_origin_stats.get("fault_target_get_faults"):
+            failures.append("no GET faults injected on soak fault targets")
         injected = count_injected_faults(soak_origin_stats)
         if injected == 0:
             failures.append(
@@ -1450,8 +1626,8 @@ def stop_process(proc: subprocess.Popen[Any], timeout_s: float = 15.0) -> int:
         return proc.wait(timeout=5.0)
 
 
-def build_object_catalog(bucket: str) -> tuple[list[ObjectSpec], list[ObjectSpec]]:
-    """Build deterministic known-good (small + paged) and fault-target objects."""
+def build_object_catalog(bucket: str) -> list[ObjectSpec]:
+    """Build the fixed small and paged restart probes."""
     known_good = [
         make_object_spec(bucket, "good-small-00.bin", 4096, known_good=True),
         make_object_spec(bucket, "good-small-01.bin", 16384, known_good=True),
@@ -1459,16 +1635,7 @@ def build_object_catalog(bucket: str) -> tuple[list[ObjectSpec], list[ObjectSpec
         make_object_spec(bucket, "good-paged-00.bin", 131072, known_good=True),
         make_object_spec(bucket, "good-paged-01.bin", 262144, known_good=True),
     ]
-    fault_targets = [
-        make_object_spec(bucket, f"fault-small-{idx:02d}.bin", 8192 + idx * 512, known_good=False)
-        for idx in range(12)
-    ] + [
-        make_object_spec(
-            bucket, f"fault-paged-{idx:02d}.bin", 131072 + idx * 16384, known_good=False
-        )
-        for idx in range(6)
-    ]
-    return known_good, fault_targets
+    return known_good
 
 
 def verify_known_good_objects(
@@ -1626,7 +1793,7 @@ def load_state_manifest(
     state_dir: Path,
     *,
     expected_bucket: str,
-    expected_block_size: int = WORKER_BLOCK_SIZE_BYTES,
+    profile: str = "smoke",
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Load and validate `<state_dir>/manifest.json` and persisted cache directory."""
     manifest_path = state_dir / STATE_MANIFEST_FILENAME
@@ -1652,8 +1819,14 @@ def load_state_manifest(
         errors.append(f"state manifest invalid generation={gen!r}")
     if raw.get("bucket") != expected_bucket:
         errors.append(f"state manifest bucket mismatch: {raw.get('bucket')!r} != {expected_bucket!r}")
-    if (raw.get("cluster_config") or {}).get("block_size") != expected_block_size:
-        errors.append("state manifest cluster_config.block_size mismatch")
+    expected = cluster_config(profile)
+    if raw.get("cluster_config") != expected:
+        errors.append(
+            f"state manifest cluster_config mismatch for {profile}: "
+            f"found {raw.get('cluster_config')!r}, expected {expected!r}. "
+            "Use the original --workload-profile, a new --state-dir, or archive the old "
+            "state and initialize once with --reset-state instead of --resume."
+        )
 
     health = raw.get("health")
     if not isinstance(health, dict) or health.get("healthy") is not True or health.get("status") != "healthy":
@@ -1678,6 +1851,10 @@ def load_state_manifest(
                 or not isinstance(item.get("size"), int)
                 or isinstance(item.get("size"), bool)
                 or item["size"] < 0
+                or not item["key"].startswith("state-g")
+                or type(item.get("created_generation")) is not int
+                or item.get("version", "") != ""
+                or item.get("known_good", True) is not True
                 or not isinstance(item.get("etag"), str)
                 or not isinstance(item.get("sha256"), str)
                 or not SHA256_HEX_RE.match(item["sha256"])
@@ -1705,14 +1882,14 @@ def load_state_manifest(
     cache_dir = state_dir / "cache"
     if not cache_dir.is_dir():
         errors.append(f"state_dir '{state_dir}' missing persisted 'cache/' directory")
-    elif isinstance(objects, list) and objects and next(cache_dir.iterdir(), None) is None:
-        errors.append(f"state_dir '{state_dir}' has {len(objects)} manifest objects but 'cache/' is empty")
+    elif next(cache_dir.iterdir(), None) is None:
+        errors.append(f"state_dir '{state_dir}' persisted 'cache/' is empty")
 
     return (None, errors) if errors else (raw, [])
 
 
 def prepare_state_dir(
-    state_dir: Path, *, resume: bool, reset_state: bool, expected_bucket: str
+    state_dir: Path, *, resume: bool, reset_state: bool, expected_bucket: str, profile: str = "smoke"
 ) -> dict[str, Any]:
     """Validate or initialize `--state-dir` according to `--resume` and `--reset-state`."""
     if state_dir.exists() and not state_dir.is_dir():
@@ -1746,7 +1923,7 @@ def prepare_state_dir(
             ],
         }
 
-    manifest, errors = load_state_manifest(state_dir, expected_bucket=expected_bucket)
+    manifest, errors = load_state_manifest(state_dir, expected_bucket=expected_bucket, profile=profile)
     if errors or manifest is None:
         return {"ok": False, "resumed": False, "errors": errors}
     lineage = manifest["lineage"]
@@ -1764,24 +1941,6 @@ def prepare_state_dir(
     }
 
 
-def sample_recovery_items(
-    items: list[dict[str, Any]], max_objects: int, seed: int, *, prioritize_base: bool = False
-) -> tuple[list[dict[str, Any]], bool]:
-    """Deterministically bound recovery verification to `max_objects` (`0` = all)."""
-    if max_objects <= 0 or len(items) <= max_objects:
-        return (list(items), False)
-    rng = random.Random(seed)
-    if prioritize_base:
-        base = [e for e in items if e.get("origin_kind") == "base"]
-        gen = [e for e in items if e.get("origin_kind") != "base"]
-        if len(base) < max_objects:
-            pick = sorted(rng.sample(range(len(gen)), max_objects - len(base)))
-            return (base + [gen[i] for i in pick], True)
-        items = base
-    pick = sorted(rng.sample(range(len(items)), max_objects))
-    return ([items[i] for i in pick], True)
-
-
 def build_generation_objects(bucket: str, generation: int) -> tuple[list[ObjectSpec], ObjectSpec]:
     """Return generation-scoped active objects (small + paged) plus one deletable object."""
     p = f"state-g{generation:04d}"
@@ -1796,7 +1955,7 @@ def build_generation_objects(bucket: str, generation: int) -> tuple[list[ObjectS
 
 def verify_persisted_state_recovery(
     gateway_port: int,
-    active_entries: list[dict[str, Any]],
+    specs: list[ObjectSpec],
     deleted_entries: list[dict[str, Any]],
     *,
     log_path: Path | None = None,
@@ -1805,18 +1964,7 @@ def verify_persisted_state_recovery(
 ) -> dict[str, Any]:
     """Verify inherited active objects (size + SHA-256) and confirm deleted objects stay 404."""
     log_lines = [
-        f"started_at={_utc_now()} active={len(active_entries)} deleted={len(deleted_entries)}"
-    ]
-    specs = [
-        ObjectSpec(
-            bucket=e["bucket"],
-            key=e["key"],
-            size=int(e["size"]),
-            etag=e["etag"],
-            sha256=e["sha256"],
-            known_good=bool(e.get("known_good", True)),
-        )
-        for e in active_entries
+        f"started_at={_utc_now()} active={len(specs)} deleted={len(deleted_entries)}"
     ]
     res = verify_known_good_objects(
         gateway_port, specs, retries=retries, timeout_s=timeout_s, log_lines=log_lines
@@ -1839,7 +1987,7 @@ def verify_persisted_state_recovery(
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     return {
-        "objects_checked": len(active_entries),
+        "objects_checked": len(specs),
         "deleted_checked": len(deleted_entries),
         "reads_verified": res["reads_verified"],
         "log_path": str(log_path) if log_path is not None else None,
@@ -1858,11 +2006,15 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
         f"- **Fault Profile**: `{report['fault_profile']}`",
         f"- **Duration / Target RPS**: `{report['duration_seconds']}s` @ `{report['target_rps']} RPS`",
         "",
+    ]
+    if report["failures"]:
+        lines.extend(["## Failures", "", *(f"- {item}" for item in report["failures"]), ""])
+    lines.extend([
         "## Runtime Preflight",
         "",
         f"- `io_uring`: `{report['preflight']['io_uring']['available']}` ({report['preflight']['io_uring']['detail']})",
         f"- `kTLS`: `{report['preflight']['ktls']['available']}` ({report['preflight']['ktls']['detail']})",
-    ]
+    ])
     if report.get("ktls_transfers"):
         kt = report["ktls_transfers"]
         lines.extend(
@@ -1914,12 +2066,26 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"- Scheduled / Dispatched / Completed: `{soak['scheduled_requests']}` / `{soak['dispatched_requests']}` / `{soak['completed_requests']}` (backpressure drops: `{soak['dropped_backpressure']}`)",
                 f"- Scheduled vs Achieved RPS: `{soak['scheduled_rps']}` vs `{soak['achieved_rps']}` (peak in-flight: `{soak['peak_in_flight']}`)",
                 f"- Known-good successes: `{soak.get('known_good_successes', 0)}` / `{soak.get('known_good_requests', 0)}` (rate=`{soak.get('known_good_success_rate', 0.0)}`)",
+                f"- Verified clean same-version retries: `{report.get('soak_origin_stats', {}).get('clean_retries_verified', 0)}`",
                 f"- Injected origin faults (soak): `{count_injected_faults(report.get('soak_origin_stats', {}))}`",
                 f"- Total latency (ms): p50=`{soak['total_latency_ms']['p50']}` p95=`{soak['total_latency_ms']['p95']}` p99=`{soak['total_latency_ms']['p99']}` max=`{soak['total_latency_ms']['max']}`",
                 f"- Integrity failures: `{soak['integrity_failures']}`",
                 f"- Status breakdown: `{json.dumps(soak['status_breakdown'], sort_keys=True)}`",
             ]
         )
+    if report.get("lifecycle"):
+        stats = report["soak_origin_stats"]
+        lines.extend([
+            "",
+            "## Storage lifecycle during load",
+            "",
+            f"- Workload `{report['workload_profile']}` with `{json.dumps(report['cluster_config'])}`",
+            f"- Origin GETs `{stats['get_requests']}`, small / paged churn "
+            f"`{stats.get('small_churn_gets', 0)}` / `{stats.get('paged_churn_gets', 0)}`, "
+            f"fault-target GETs / faults `{stats.get('fault_target_gets', 0)}` / "
+            f"`{stats.get('fault_target_get_faults', 0)}`, DELETEs `{stats['delete_requests']}`",
+            *[f"- `{name}` = `{value}`" for name, value in report["lifecycle"].items()],
+        ])
     if report.get("resources"):
         res = report["resources"]
         lines.extend(
@@ -1945,10 +2111,6 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"known_good_origin_heads: `{rec.get('known_good_origin_heads', 0)}`)",
             ]
         )
-    if report["failures"]:
-        lines.extend(["", "## Failures", ""])
-        for item in report["failures"]:
-            lines.append(f"- {item}")
     lines.append("")
     return "\n".join(lines)
 
@@ -1976,6 +2138,7 @@ def run_soak(
     before_recovery_restart: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Execute the full L3 soak, fault-injection, and zero-refetch restart-recovery lifecycle."""
+    profile = workload_profile(args.workload_profile, args.duration_seconds, args.target_rps)
     output_dir = Path(args.output_dir).resolve() if args.output_dir else default_output_dir()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1992,6 +2155,7 @@ def run_soak(
     state_dir_path = Path(state_dir_raw).resolve() if state_dir_raw else None
     state_dir_enabled = state_dir_path is not None
 
+    config = cluster_config(profile)
     preflight = preflight_runtime(args.mode)
     report: dict[str, Any] = {
         "mode": args.mode,
@@ -2000,6 +2164,8 @@ def run_soak(
         "duration_seconds": args.duration_seconds,
         "target_rps": args.target_rps,
         "output_dir": str(output_dir),
+        "workload_profile": profile,
+        "cluster_config": config,
         "preflight": preflight,
         "runtime_checks": {},
         "ktls_transfers": None,
@@ -2050,7 +2216,7 @@ def run_soak(
 
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
     bucket = "soak-bucket"
-    known_good, fault_targets = build_object_catalog(bucket)
+    known_good = build_object_catalog(bucket)
 
     logs_dir = output_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -2059,11 +2225,10 @@ def run_soak(
     active_entries: dict[str, dict[str, Any]] = {}
     deleted_entries: list[dict[str, Any]] = []
     gen_active_specs: list[ObjectSpec] = []
-    this_run_deleted: list[ObjectSpec] = []
 
     if state_dir_enabled and state_dir_path is not None:
         prep = prepare_state_dir(
-            state_dir_path, resume=resume, reset_state=reset_state, expected_bucket=bucket
+            state_dir_path, resume=resume, reset_state=reset_state, expected_bucket=bucket, profile=profile
         )
         if not prep["ok"]:
             report["failures"].extend(f"state dir: {err}" for err in prep["errors"])
@@ -2090,15 +2255,8 @@ def run_soak(
         cache_dir = output_dir / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    all_objects = {obj.key: obj for obj in known_good + fault_targets}
-    if state_ctx and state_ctx["resumed"]:
-        for e in state_ctx["inherited_objects"]:
-            all_objects[e["key"]] = ObjectSpec(
-                e["bucket"], e["key"], int(e["size"]), e["etag"], e["sha256"], bool(e.get("known_good", True))
-            )
-        for e in state_ctx["inherited_deleted_objects"]:
-            all_objects.pop(e["key"], None)
-    origin_state = FaultOriginState(all_objects, seed=args.seed)
+    inherited_targets = known_good + [ObjectSpec.from_manifest(e) for e in active_entries.values()]
+    origin_state = FaultOriginState({obj.key: obj for obj in inherited_targets}, seed=args.seed)
 
     ca_pem: Path | None = None
     ports = allocate_ports(
@@ -2107,7 +2265,7 @@ def run_soak(
     origin_server = ThreadingHTTPServer(("127.0.0.1", ports["origin"]), make_origin_handler(origin_state))
     origin_server.daemon_threads = True
     if origin_scheme == "https":
-        ca_pem, server_pem, server_key = generate_ephemeral_tls_certs(output_dir / "tls")
+        ca_pem, server_pem, server_key = generate_ephemeral_tls_certs(output_dir / "tls", args.duration_seconds)
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ssl_ctx.load_cert_chain(certfile=str(server_pem), keyfile=str(server_key))
@@ -2122,7 +2280,7 @@ def run_soak(
             "state_id": state_ctx["state_id"],
             "generation": state_ctx["generation"],
             "bucket": bucket,
-            "cluster_config": {"block_size": WORKER_BLOCK_SIZE_BYTES, "capacity_bytes": WORKER_CAPACITY_BYTES},
+            "cluster_config": config,
             "health": {
                 "healthy": healthy,
                 "status": status,
@@ -2158,15 +2316,23 @@ def run_soak(
         )
 
     open_logs: list[Any] = []
-    processes: list[tuple[str, subprocess.Popen[Any]]] = []
-    coord_proc: subprocess.Popen[Any] | None = None
-    worker_proc: subprocess.Popen[Any] | None = None
-    gateway_proc: subprocess.Popen[Any] | None = None
-    phase1_worker_clean_exit = True
+    processes: list[tuple[str, subprocess.Popen[Any], float]] = []
     clean_shutdown = True
 
+    def stop_processes(*, keep_coordinator: bool = False) -> None:
+        nonlocal clean_shutdown
+        while processes:
+            label, proc, timeout_s = processes[-1]
+            if keep_coordinator and label == "coordinator":
+                break
+            rc = stop_process(proc, timeout_s=timeout_s)
+            processes.pop()
+            if rc != 0:
+                clean_shutdown = False
+                report["failures"].append(f"{label} did not shut down cleanly (exit {rc})")
+
     def start_proc(
-        name: str, binary: Path, argv: list[str], extra_env: dict[str, str]
+        name: str, binary: Path, argv: list[str], extra_env: dict[str, str], timeout_s: float = 15.0
     ) -> tuple[subprocess.Popen[Any], Path]:
         log_path = logs_dir / f"{name}.log"
         log_file = log_path.open("wb")
@@ -2179,20 +2345,24 @@ def run_soak(
             stderr=log_file,
             env=env,
         )
-        processes.append((name, proc))
+        processes.append((name, proc, timeout_s))
         return proc, log_path
 
-    def start_worker(run_label: str) -> tuple[subprocess.Popen[Any], Path]:
+    def start_phase(
+        label: str, *, recovery: bool
+    ) -> tuple[subprocess.Popen[Any], Path]:
         is_native = args.mode == "native"
         worker_env = {
             "RUST_LOG": "info,talon_backend::monoio_client=debug" if is_native else "info",
             "TALON_WORKER_NODE_ID": "l3-soak-worker-1",
             "TALON_WORKER_CLUSTER_ID": "l3-soak",
             "TALON_WORKER_CACHE_DIRS": str(cache_dir),
-            "TALON_WORKER_BLOCK_SIZE": str(65536),
-            "TALON_WORKER_CAPACITY_BYTES": str(32 << 20),
-            "TALON_WORKER_SMALL_OBJECT_THRESHOLD_BYTES": str(65536),
-            "TALON_WORKER_SMALL_OBJECT_SEGMENT_BYTES": str(4 << 20),
+            **{f"TALON_WORKER_{k.upper()}": str(v) for k, v in config.items()},
+            # The scheduler runs its first eviction tick at startup. Isolate
+            # read-only verification from this tick, never the load worker.
+            "TALON_WORKER_ASYNC_EVICTION_ENABLED": "false" if recovery else "true",
+            "TALON_WORKER_ASYNC_EVICTION_HIGH_WATERMARK": str(EVICTION_HIGH_WATERMARK),
+            "TALON_WORKER_RESET_INCOMPATIBLE_CACHE": "false",
             "TALON_WORKER_HEARTBEAT_INTERVAL_MS": "200",
             "TALON_WORKER_BACKEND": "s3",
             "TALON_WORKER_S3_REGION": "us-east-1",
@@ -2206,8 +2376,8 @@ def run_soak(
         }
         if ca_pem is not None:
             worker_env["SSL_CERT_FILE"] = str(ca_pem)
-        return start_proc(
-            run_label,
+        proc, log = start_proc(
+            f"worker-{label}",
             binaries["talon-worker"],
             [
                 "--listen",
@@ -2220,10 +2390,41 @@ def run_soak(
                 f"127.0.0.1:{ports['coord']}",
             ],
             worker_env,
+            timeout_s=20.0,
         )
+        wait_http_ready(ports["worker_admin"], "/readyz", timeout_s=25.0)
+        ok, errors = verify_worker_runtime_logs(log.read_text(encoding="utf-8", errors="replace"), args.mode)
+        report["runtime_checks"][label.replace("-", "_")] = {"passed": ok, "errors": errors}
+        if not ok:
+            report["failures"].extend(f"{label} runtime check: {err}" for err in errors)
+            raise _AbortSoak()
+        gateway_env = {
+            "TALON_GATEWAY_PROTOCOL": "s3",
+            "TALON_GATEWAY_MODE": "development",
+            "TALON_GATEWAY_BIND": f"127.0.0.1:{ports['gateway']}",
+            "TALON_COORDINATOR_ADDR": f"127.0.0.1:{ports['coord']}",
+            # Direct origin fallback would mask worker failures during retries and refresh.
+            "TALON_GATEWAY_ROUTE": "cache-only",
+            "TALON_GATEWAY_PATH_STYLE": "true",
+            "TALON_GATEWAY_BLOCK_SIZE": str(config["block_size"]),
+            "TALON_GATEWAY_S3_REGION": "us-east-1",
+            "TALON_GATEWAY_S3_ENDPOINT": origin_endpoint,
+            "AWS_ACCESS_KEY_ID": "soak-key",
+            "AWS_SECRET_ACCESS_KEY": "soak-secret",
+        }
+        if ca_pem is not None:
+            gateway_env["SSL_CERT_FILE"] = str(ca_pem)
+        start_proc(
+            f"gateway-{label}" if recovery else "gateway",
+            binaries["talon-gateway"],
+            [],
+            gateway_env,
+        )
+        wait_http_ready(ports["gateway"], "/readyz", timeout_s=25.0)
+        return proc, log
 
     try:
-        coord_proc, _ = start_proc(
+        start_proc(
             "coordinator",
             binaries["talon-coordinator"],
             [
@@ -2240,62 +2441,26 @@ def run_soak(
         )
         wait_http_ready(ports["coord_admin"], "/readyz", timeout_s=25.0)
 
-        worker_proc, worker_log_1 = start_worker("worker-phase1")
-        wait_http_ready(ports["worker_admin"], "/readyz", timeout_s=25.0)
-
-        log1_text = worker_log_1.read_text(encoding="utf-8", errors="replace")
-        rt_ok_1, rt_errs_1 = verify_worker_runtime_logs(log1_text, args.mode)
-        report["runtime_checks"]["phase1"] = {"passed": rt_ok_1, "errors": rt_errs_1}
-        if not rt_ok_1:
-            report["failures"].extend(f"phase1 runtime check: {err}" for err in rt_errs_1)
-            raise _AbortSoak()
-
-        gateway_env = {
-            "TALON_GATEWAY_PROTOCOL": "s3",
-            "TALON_GATEWAY_MODE": "development",
-            "TALON_GATEWAY_BIND": f"127.0.0.1:{ports['gateway']}",
-            "TALON_COORDINATOR_ADDR": f"127.0.0.1:{ports['coord']}",
-            "TALON_GATEWAY_ROUTE": "cache",
-            "TALON_GATEWAY_PATH_STYLE": "true",
-            "TALON_GATEWAY_BLOCK_SIZE": str(65536),
-            "TALON_GATEWAY_S3_REGION": "us-east-1",
-            "TALON_GATEWAY_S3_ENDPOINT": origin_endpoint,
-            "AWS_ACCESS_KEY_ID": "soak-key",
-            "AWS_SECRET_ACCESS_KEY": "soak-secret",
-        }
-        if ca_pem is not None:
-            gateway_env["SSL_CERT_FILE"] = str(ca_pem)
-        gateway_proc, _ = start_proc(
-            "gateway",
-            binaries["talon-gateway"],
-            [],
-            gateway_env,
-        )
-        wait_http_ready(ports["gateway"], "/readyz", timeout_s=25.0)
-
-        # Phase 0 (Stateful Resume): Verify inherited objects (zero-refetch) and deleted absence.
+        # Phase 0: Verify inherited objects (zero-refetch) and deleted absence.
         if state_ctx and state_ctx["resumed"]:
-            active_check, act_sampled = sample_recovery_items(
-                state_ctx["inherited_objects"], recovery_max_objects, args.seed, prioritize_base=True
-            )
-            del_check, del_sampled = sample_recovery_items(
-                state_ctx["inherited_deleted_objects"], recovery_max_objects, args.seed + 1
-            )
+            del_check = deleted_entries
+            if 0 < recovery_max_objects < len(deleted_entries):
+                del_check = random.Random(args.seed).sample(deleted_entries, recovery_max_objects)
             state_rec_log = logs_dir / "state-recovery.log"
             before_srec = origin_state.snapshot_stats()
-            origin_state.set_recovery_mode(True)
+            origin_state.set_mode("recovery")
+            start_phase("resume", recovery=True)
             srec = verify_persisted_state_recovery(
                 ports["gateway"],
-                active_check,
+                inherited_targets,
                 del_check,
                 log_path=state_rec_log,
                 retries=15,
                 timeout_s=args.request_timeout_seconds,
             )
-            origin_state.set_recovery_mode(False)
             srec_delta = diff_origin_stats(before_srec, origin_state.snapshot_stats())
             srec_gets = srec_delta.get("recovery_known_good_origin_gets", 0)
-            srec["sampled"] = act_sampled or del_sampled
+            srec["sampled"] = len(del_check) < len(deleted_entries)
             srec["known_good_origin_gets"] = srec_gets
             srec["known_good_origin_heads"] = srec_delta.get("recovery_known_good_origin_heads", 0)
             if srec_gets > 0:
@@ -2315,11 +2480,15 @@ def run_soak(
             if not srec["passed"]:
                 report["failures"].extend(f"state recovery: {err}" for err in srec["failures"])
                 raise _AbortSoak()
-            for item in active_check:
-                if item["key"] in active_entries:
-                    active_entries[item["key"]]["last_verified_generation"] = state_ctx["generation"]
+            for item in active_entries.values():
+                item["last_verified_generation"] = state_ctx["generation"]
+            stop_processes(keep_coordinator=True)
+            if not clean_shutdown:
+                raise _AbortSoak()
 
         # Phase 1: Warm and commit known-good objects cleanly to on-disk cache.
+        origin_state.set_mode("normal")
+        worker_proc, worker_log_1 = start_phase("phase1", recovery=False)
         origin_state.set_profile("none", enabled=False)
         warmup_targets = list(known_good)
         gen_deletable_spec: ObjectSpec | None = None
@@ -2339,29 +2508,14 @@ def run_soak(
 
         if state_ctx is not None:
             gen = state_ctx["generation"]
-            for kind, specs in (("base", known_good), ("generation", gen_active_specs)):
-                for obj in specs:
-                    prev = active_entries.get(obj.key)
-                    active_entries[obj.key] = {
-                        "bucket": obj.bucket,
-                        "key": obj.key,
-                        "size": obj.size,
-                        "etag": obj.etag,
-                        "sha256": obj.sha256,
-                        "known_good": obj.known_good,
-                        "origin_kind": kind,
-                        "created_generation": int(prev["created_generation"]) if prev else gen,
-                        "last_verified_generation": gen,
-                    }
+            for obj in gen_active_specs:
+                active_entries[obj.key] = {
+                    **asdict(obj), "created_generation": gen, "last_verified_generation": gen,
+                }
             to_delete = [gen_deletable_spec] if gen_deletable_spec else []
-            gen_sorted = sorted(
-                (e for e in active_entries.values() if e.get("origin_kind") == "generation"),
-                key=lambda x: (int(x.get("created_generation", 0)), str(x["key"])),
-            )
+            gen_sorted = sorted(active_entries.values(), key=lambda e: (e["created_generation"], e["key"]))
             for old in gen_sorted[: max(0, len(gen_sorted) - state_max_objects)]:
-                to_delete.append(
-                    ObjectSpec(old["bucket"], old["key"], int(old["size"]), old["etag"], old["sha256"], True)
-                )
+                to_delete.append(ObjectSpec.from_manifest(old))
             for del_spec in to_delete:
                 ok, detail = execute_gateway_delete(
                     ports["gateway"], del_spec.bucket, del_spec.key, args.request_timeout_seconds
@@ -2387,29 +2541,33 @@ def run_soak(
                         "deleted_at": _utc_now(),
                     }
                 )
-                this_run_deleted.append(del_spec)
 
         # Phase 2: Open-loop soak under programmable origin faults + resource sampling.
+        baseline = worker_counters(ports["worker_admin"])
+        load_log_offset = worker_log_1.stat().st_size
         origin_stats_before_soak = origin_state.snapshot_stats()
         origin_state.set_profile(args.fault_profile, enabled=True)
-        monitor = ResourceMonitor(worker_proc, interval_s=0.5)
+        monitor = ResourceMonitor(worker_proc)
         monitor.start()
 
-        request_pool = known_good + gen_active_specs + fault_targets
+        # Exercise the entire retained set, including earlier generations.
+        recovery_targets = known_good + [origin_state.objects[k] for k in active_entries]
+        generation = report["state"]["generation"]
+        slot_locks = [threading.Lock() for _ in range(256)]
 
         def dispatch_one(seq: int, scheduled_at: float) -> RequestOutcome:
-            obj = request_pool[seq % len(request_pool)]
-            byte_range: tuple[int, int] | None = None
-            if seq % 3 == 1 and obj.size >= 8192:
-                start = (seq * 4096) % (obj.size - 4096)
-                byte_range = (start, 4096)
-            return execute_gateway_read(
-                ports["gateway"],
-                obj,
-                byte_range,
-                timeout_s=args.request_timeout_seconds,
-                scheduled_at=scheduled_at,
-            )
+            step = churn_step(seq, profile)
+            if step.probe_index is not None:
+                obj = recovery_targets[step.probe_index % len(recovery_targets)]
+                return execute_gateway_read(
+                    ports["gateway"], obj, None, args.request_timeout_seconds, scheduled_at
+                )
+            # Serialize overlapping versions even if a slow request spans a lap.
+            with slot_locks[seq % len(slot_locks)]:
+                obj = churn_object(bucket, generation, step)
+                return read_churn(
+                    origin_state, ports["gateway"], obj, step, args.request_timeout_seconds, scheduled_at
+                )
 
         runner = OpenLoopLoadRunner(
             target_rps=args.target_rps,
@@ -2418,66 +2576,66 @@ def run_soak(
             arrival_pattern=args.arrival_pattern,
             seed=args.seed,
         )
-        soak_summary = runner.run(dispatch_one)
-        monitor.stop()
-        resource_summary = monitor.summarize(
-            max_rss_growth_mib=args.max_rss_growth_mib,
-            max_fd_count=args.max_fd_count,
-        )
-        origin_stats_after_soak = origin_state.snapshot_stats()
-        soak_origin_stats = diff_origin_stats(origin_stats_before_soak, origin_stats_after_soak)
-        report["soak"] = soak_summary
-        report["resources"] = resource_summary
-        report["origin_stats"] = origin_stats_after_soak
-        report["soak_origin_stats"] = soak_origin_stats
+        try:
+            report["soak"] = runner.run(dispatch_one)
+        finally:
+            monitor.stop()
+            resources = monitor.summarize(args.max_rss_growth_mib, args.max_fd_count)
+            report["resources"] = resources
+            report["origin_stats"] = origin_state.snapshot_stats()
+            soak_origin_stats = diff_origin_stats(origin_stats_before_soak, report["origin_stats"])
+            report["soak_origin_stats"] = soak_origin_stats
+            if report["soak"] is None:
+                report["failures"].extend(resources["failures"])
+            else:
+                report["failures"].extend(evaluate_soak_gates(
+                    report["soak"], soak_origin_stats, args.fault_profile, resources
+                ))
 
-        report["failures"].extend(
-            evaluate_soak_gates(
-                soak_summary=soak_summary,
-                soak_origin_stats=soak_origin_stats,
-                fault_profile=args.fault_profile,
-                resource_summary=resource_summary,
+        load_end = worker_log_1.stat().st_size
+        try:
+            if worker_proc.poll() is not None:
+                if resources["unexpected_exit_code"] is None:
+                    report["failures"].append(f"worker exited before metrics scrape ({worker_proc.returncode})")
+                raise _AbortSoak()
+            counters = worker_counters(ports["worker_admin"])
+            lifecycle = diff_origin_stats(baseline, counters)
+            lifecycle["multi_mib_reads"] = report["soak"]["multi_mib_reads"]
+            report["lifecycle"] = lifecycle
+            report["failures"].extend(lifecycle_failures(
+                profile, args.duration_seconds * args.target_rps, soak_origin_stats, lifecycle
+            ))
+
+            # Refresh legitimate evictions once, then forbid refetch through restart.
+            origin_state.set_profile("none", enabled=False)
+            refresh = verify_known_good_objects(
+                ports["gateway"], recovery_targets, timeout_s=args.request_timeout_seconds
             )
-        )
-
-        # Phase 3: Stop worker cleanly, verify real kTLS transfers in phase 1,
-        # then restart on the same cache_dir with origin GET blocked for known-good objects.
-        origin_state.set_profile("none", enabled=False)
-        exit_code = stop_process(worker_proc, timeout_s=20.0)
-        if exit_code != 0:
-            phase1_worker_clean_exit = False
-            report["failures"].append(
-                f"worker did not shut down cleanly before restart recovery (exit {exit_code})"
-            )
-
-        log1_full = worker_log_1.read_text(encoding="utf-8", errors="replace")
-        ktls_check = verify_worker_ktls_transfers(log1_full, args.mode)
-        report["ktls_transfers"] = ktls_check
-        if not ktls_check["passed"]:
+            if not refresh["passed"]:
+                report["failures"].extend(f"refresh: {err}" for err in refresh["failures"])
+                raise _AbortSoak()
+            origin_stats_before_recovery = origin_state.snapshot_stats()
+            origin_state.set_mode("recovery")
+            stop_processes(keep_coordinator=True)
+            if not clean_shutdown:
+                raise _AbortSoak()
+        finally:
+            with worker_log_1.open(encoding="utf-8", errors="replace") as log:
+                ktls_check = verify_worker_ktls_transfers(
+                    log, args.mode, warmup_bytes=load_log_offset, load_end=load_end
+                )
+            report["ktls_transfers"] = ktls_check
             report["failures"].extend(f"ktls transfer check: {err}" for err in ktls_check["errors"])
 
-        origin_stats_before_recovery = origin_state.snapshot_stats()
-        origin_state.set_recovery_mode(True)
+        # Phase 3: Recover the full refreshed set from disk.
         if before_recovery_restart is not None:
             before_recovery_restart(cache_dir)
 
-        worker_proc, worker_log_2 = start_worker("worker-phase2-recovery")
-        wait_http_ready(ports["worker_admin"], "/readyz", timeout_s=25.0)
-        log2_text = worker_log_2.read_text(encoding="utf-8", errors="replace")
-        rt_ok_2, rt_errs_2 = verify_worker_runtime_logs(log2_text, args.mode)
-        report["runtime_checks"]["phase2_recovery"] = {"passed": rt_ok_2, "errors": rt_errs_2}
-        if not rt_ok_2:
-            report["failures"].extend(f"phase2 runtime check: {err}" for err in rt_errs_2)
-
-        recovery_targets = known_good + gen_active_specs
-        recovery = verify_known_good_objects(ports["gateway"], recovery_targets, retries=20)
-        for del_spec in this_run_deleted:
-            absent_ok, absent_detail = verify_deleted_object_absent(
-                ports["gateway"], del_spec.bucket, del_spec.key, args.request_timeout_seconds
-            )
-            if not absent_ok:
-                recovery["passed"] = False
-                recovery["failures"].append(absent_detail)
+        start_phase("phase2-recovery", recovery=True)
+        recovery = verify_persisted_state_recovery(
+            ports["gateway"], recovery_targets, deleted_entries, retries=20,
+            timeout_s=args.request_timeout_seconds,
+        )
         final_origin_stats = origin_state.snapshot_stats()
         report["origin_stats"] = final_origin_stats
         rec_delta = diff_origin_stats(origin_stats_before_recovery, final_origin_stats)
@@ -2499,22 +2657,7 @@ def run_soak(
     except Exception as exc:  # noqa: BLE001 - capture top-level harness error in report
         report["failures"].append(f"harness error: {type(exc).__name__}: {exc}")
     finally:
-        clean_shutdown = phase1_worker_clean_exit
-        shutdown_errors: list[str] = []
-        stopped: set[int] = set()
-        for label, proc, timeout_s in (
-            ("gateway", gateway_proc, 15.0),
-            ("worker", worker_proc, 20.0),
-            ("coordinator", coord_proc, 15.0),
-            *((n, p, 10.0) for n, p in reversed(processes)),
-        ):
-            if proc is None or id(proc) in stopped:
-                continue
-            stopped.add(id(proc))
-            rc = stop_process(proc, timeout_s=timeout_s)
-            if rc != 0:
-                clean_shutdown = False
-                shutdown_errors.append(f"{label} did not shut down cleanly (exit {rc})")
+        stop_processes()
         origin_server.shutdown()
         origin_server.server_close()
         for log_file in open_logs:
@@ -2522,10 +2665,6 @@ def run_soak(
                 log_file.close()
             except OSError:
                 pass
-        if state_dir_enabled:
-            for err in shutdown_errors:
-                if err not in report["failures"]:
-                    report["failures"].append(err)
 
     report["passed"] = len(report["failures"]) == 0
     report["state"]["clean_shutdown"] = clean_shutdown
@@ -2622,6 +2761,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Bounded worker pool concurrency for open-loop dispatch",
     )
     parser.add_argument(
+        "--workload-profile",
+        choices=("auto", "smoke", "soak"),
+        default="auto",
+        help="Auto uses soak at 1800+ seconds with at least two cache turnovers of clean churn",
+    )
+    parser.add_argument(
         "--fault-profile",
         choices=tuple(FAULT_PROFILES.keys()),
         default="chaos",
@@ -2675,7 +2820,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--recovery-max-objects",
         type=int,
         default=128,
-        help="Maximum inherited active/deleted objects verified on --resume (0 verifies all)",
+        help="Maximum inherited tombstones verified on --resume (0 verifies all)",
     )
     parser.add_argument(
         "--state-max-objects",
@@ -2684,9 +2829,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum generation-scoped active objects retained in --state-dir",
     )
     args = parser.parse_args(argv)
+    if args.max_concurrency <= 0:
+        parser.error("--max-concurrency must be positive")
+    if not math.isfinite(args.request_timeout_seconds) or args.request_timeout_seconds <= 0:
+        parser.error("--request-timeout-seconds must be finite and positive")
+    if args.max_fd_count <= 0:
+        parser.error("--max-fd-count must be positive")
+    if not math.isfinite(args.max_rss_growth_mib) or args.max_rss_growth_mib <= 0:
+        parser.error("--max-rss-growth-mib must be finite and positive")
     state_errors = validate_state_options(
         args.state_dir, args.resume, args.reset_state, args.recovery_max_objects, args.state_max_objects
     )
+    try:
+        workload_profile(args.workload_profile, args.duration_seconds, args.target_rps)
+    except ValueError as exc:
+        parser.error(str(exc))
     if state_errors:
         parser.error("; ".join(state_errors))
     return args

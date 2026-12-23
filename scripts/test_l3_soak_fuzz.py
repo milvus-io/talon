@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -128,6 +129,11 @@ class RuntimeVerificationTests(unittest.TestCase):
             'DEBUG talon_backend::monoio_client: origin_tls="ktls" status=503 body_bytes=128 '
             'origin HTTP exchange completed\n'
         )
+        warmup_only = l3.verify_worker_ktls_transfers(
+            io.StringIO(good_log), "native", warmup_bytes=len(good_log.encode())
+        )
+        self.assertFalse(warmup_only["passed"])
+        self.assertFalse(l3.verify_worker_ktls_transfers(good_log, "native", load_end=0)["passed"])
         res = l3.verify_worker_ktls_transfers(good_log, "native")
         self.assertTrue(res["passed"], res["errors"])
         self.assertEqual(res["ktls_handoffs"], 1)
@@ -176,10 +182,19 @@ class RuntimeVerificationTests(unittest.TestCase):
         self.assertEqual(res["ktls_error_body_bytes"], 298)
         self.assertTrue(any("200/206" in err for err in res["errors"]))
 
+    def test_weekly_tls_chain_remains_valid_during_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ca, leaf, _ = l3.generate_ephemeral_tls_certs(Path(tmp), 72 * 3600)
+            subprocess.run(
+                ["openssl", "verify", "-attime", str(int(time.time()) + 73 * 3600),
+                 "-CAfile", ca, leaf],
+                check=True, capture_output=True,
+            )
+
     def test_ephemeral_tls_certs_verify_with_ca_and_fail_without_ca(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ca_pem, server_pem, server_key = l3.generate_ephemeral_tls_certs(Path(tmp) / "tls")
-            known_good, _ = l3.build_object_catalog("tls-bucket")
+            ca_pem, server_pem, server_key = l3.generate_ephemeral_tls_certs(Path(tmp) / "tls", 15)
+            known_good = l3.build_object_catalog("tls-bucket")
             state = l3.FaultOriginState({o.key: o for o in known_good}, seed=1)
             server = ThreadingHTTPServer(("127.0.0.1", 0), l3.make_origin_handler(state))
             server.daemon_threads = True
@@ -303,16 +318,165 @@ class OpenLoopSchedulerTests(unittest.TestCase):
 
         ok_failures = l3.evaluate_soak_gates(
             soak_summary=no_faults_summary,
-            soak_origin_stats={"http_errors": 3, "latency_spikes": 2},
+            soak_origin_stats={"http_errors": 3, "latency_spikes": 2, "fault_target_gets": 2, "fault_target_get_faults": 1},
             fault_profile="chaos",
             resource_summary={"passed": True, "failures": []},
         )
         self.assertEqual(ok_failures, [])
 
 
+class WorkloadTests(unittest.TestCase):
+    def test_auto_profiles_and_worker_geometry(self) -> None:
+        self.assertEqual(l3.workload_profile("auto", 1799, 40), "smoke")
+        for duration in (1800, 28800, 259200):
+            self.assertEqual(l3.workload_profile("auto", duration, 40), "soak")
+        self.assertEqual(l3.workload_profile("smoke", 28800, 40), "smoke")
+        self.assertEqual(l3.workload_profile("soak", 900, 40), "soak")
+        for profile, segment in (("smoke", 4), ("soak", 64)):
+            config = l3.cluster_config(profile)
+            self.assertEqual(config["small_object_segment_bytes"], segment << 20)
+            self.assertGreaterEqual(config["capacity_bytes"], segment << 22)
+            self.assertGreaterEqual(config["l1_capacity_bytes"], config["l1_page_size_bytes"])
+            self.assertEqual(config["l1_page_size_bytes"], config["l2_page_size_bytes"])
+            self.assertEqual(config["block_size"] % config["l2_page_size_bytes"], 0)
+
+    def test_invalid_numeric_options_rejected_before_state_changes(self) -> None:
+        self.assertEqual(l3.workload_profile("auto", 1800, 1), "smoke")
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text("existing state")
+            argv = ["--mode", "native", "--state-dir", tmp, "--reset-state", "--workload-profile", "soak"]
+            for duration, rate in (("1800", "1"), ("-3600", "-40"), ("nan", "1"), ("1", "inf"),
+                                   ("0", "40"), ("1", "0")):
+                with self.subTest(duration=duration, rate=rate), redirect_stderr(io.StringIO()) as stderr, \
+                        self.assertRaises(SystemExit):
+                    l3.main([*argv, "--duration-seconds", duration, "--target-rps", rate])
+                expected = "insufficient offered churn" if duration == "1800" else "finite and positive"
+                self.assertIn(expected, stderr.getvalue())
+                self.assertEqual(manifest.read_text(), "existing state")
+
+            for option in ("--max-concurrency", "--max-fd-count", "--request-timeout-seconds", "--max-rss-growth-mib"):
+                for value in ("0", "-1", "nan", "inf"):
+                    with self.subTest(option=option, value=value), redirect_stderr(io.StringIO()) as stderr, \
+                            self.assertRaises(SystemExit):
+                        l3.main(["--mode", "native", "--state-dir", tmp, "--reset-state", option, value])
+                    self.assertIn(option, stderr.getvalue().split("error: ")[-1])
+                    self.assertEqual(manifest.read_text(), "existing state")
+
+    def test_corruption_only_on_clean_same_version_retry(self) -> None:
+        state = l3.FaultOriginState({}, seed=1)
+        state.set_profile("truncation", enabled=True)
+        obj = l3.churn_object("test", 1, l3.churn_step(1, "smoke"))
+        def respond():
+            self.assertEqual(state.get_object(obj.key), obj)
+            action, _ = state.choose_fault(False, obj)
+            response = mock.Mock(status=200)
+            if action == "clean":
+                response.read.return_value = b"x" * obj.size
+            else:
+                response.read.side_effect = http.client.IncompleteRead(b"partial")
+            return response
+        with mock.patch.object(http.client.HTTPConnection, "request"), \
+                mock.patch.object(http.client.HTTPConnection, "getresponse", side_effect=respond) as reads:
+            with self.assertRaisesRegex(RuntimeError, "clean retry failed.*SHA-256 mismatch"):
+                l3.read_churn(state, 1, obj, l3.churn_step(1, "smoke"), 1, time.monotonic())
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(state.snapshot_stats()["clean_retries_verified"], 0)
+
+    def test_clean_retry_transient_errors_are_bounded(self) -> None:
+        state = l3.FaultOriginState({})
+        step = l3.churn_step(1, "smoke")
+        obj = l3.churn_object("test", 1, step)
+        for final in ("200", "503"):
+            statuses = ["transport_error:IncompleteRead", "timeout", "503", final]
+            outcomes = [l3.RequestOutcome(obj.key, status, 0, 0, True) for status in statuses]
+            with mock.patch.object(state, "start_clean_retry", return_value=True), \
+                    mock.patch.object(l3, "execute_gateway_read", side_effect=outcomes) as read:
+                if final == "200":
+                    self.assertIs(l3.read_churn(state, 1, obj, step, 1, 0), outcomes[0])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "clean retry failed"):
+                        l3.read_churn(state, 1, obj, step, 1, 0)
+                self.assertEqual(read.call_count, 4)
+        self.assertEqual(state.snapshot_stats()["clean_retries_verified"], 1)
+
+    def test_reused_slots_change_both_etag_and_bytes(self) -> None:
+        obj = l3.churn_object("test", 1, l3.churn_step(2, "soak"))
+        self.assertEqual(obj, l3.churn_object("test", 1, l3.churn_step(2, "soak")))
+        self.assertEqual(obj.size, 2 << 20)
+        self.assertEqual(obj.payload(65530, 140000), obj.payload(0, obj.size)[65530:205530])
+        self.assertNotEqual(obj.payload(0, 1024), obj.payload(65536, 1024))
+        state = l3.FaultOriginState({})
+        state.add_object(obj)
+        for generation, lap in ((2, 0), (1, 3), (1, 306)):
+            other = l3.churn_object("test", generation, l3.churn_step(2 + lap * l3.CHURN_SLOTS, "soak"))
+            self.assertEqual(obj.key, other.key)
+            self.assertNotEqual(obj.etag, other.etag)
+            self.assertNotEqual(obj.payload(9, 40), other.payload(9, 40))
+            state.add_object(other)
+        self.assertEqual(len(state.objects), 1)
+        for generation in (1, 2):
+            pool = [l3.churn_object("test", generation, l3.churn_step(n, "smoke")) for n in range(1, 24, 3)]
+            self.assertTrue(all(not obj.known_good for obj in pool))
+            self.assertEqual({obj.size < 65536 for obj in pool}, {True, False})
+
+    def test_head_only_faults_cannot_pass(self) -> None:
+        failures = l3.evaluate_soak_gates(
+            {"completed_requests": 20, "known_good_requests": 10, "known_good_successes": 10},
+            {"get_requests": 50, "http_errors": 5, "latency_spikes": 7},
+            "chaos", {"passed": True},
+        )
+        self.assertTrue(any("no GET faults" in f for f in failures))
+
+    def test_online_statistics_and_runner_errors(self) -> None:
+        runner = l3.OpenLoopLoadRunner(1, 12, arrival_pattern="fixed")
+
+        def request(seq, scheduled):
+            return l3.RequestOutcome("key", "200", seq, seq, False, "bad bytes")
+
+        with mock.patch.object(l3, "LATENCY_SAMPLE_SIZE", 3), mock.patch.object(time, "sleep"), \
+                mock.patch.object(time, "monotonic", return_value=0):
+            result = runner.run(request)
+        self.assertEqual(result["latency_samples"], 3)
+        self.assertEqual(result["total_latency_ms"]["max"], result["scheduled_requests"] - 1)
+        self.assertEqual(result["integrity_failures"], result["completed_requests"])
+        self.assertEqual(len(result["integrity_error_samples"]), 10)
+        with mock.patch.object(time, "sleep"), mock.patch.object(time, "monotonic", return_value=0), \
+                self.assertRaisesRegex(ValueError, "request failed"):
+            runner.run(mock.Mock(side_effect=ValueError("request failed")))
+
+    def test_worker_pressure_counters(self) -> None:
+        metrics = (b"# HELP talon_worker_evictions_total ...\n"
+                   b"talon_worker_evictions_total 12\n"
+                   b'talon_worker_page_gc_reclaimed_total{reason="superseded"} 10\n'
+                   b'talon_worker_page_gc_reclaimed_total{reason="capacity"} 2\n'
+                   b"talon_worker_l1_evictions_total 5.0\n")
+        with mock.patch.object(urllib.request, "urlopen", return_value=io.BytesIO(metrics)):
+            self.assertEqual(l3.worker_counters(1), {
+                "evictions": 12, "capacity_pages": 2, "l1_evictions": 5,
+            })
+
+    def test_pressure_gates(self) -> None:
+        self.assertFalse(l3.lifecycle_failures("smoke", 300, {}, {}))
+        stats = dict(small_churn_gets=10, paged_churn_gets=10, delete_requests=10, fault_target_gets=10000)
+        events = dict(capacity_pages=2, l1_evictions=3, multi_mib_reads=1)
+        superseded_only = dict(events, evictions=100, capacity_pages=0)
+        for profile in ("smoke", "soak"):
+            self.assertEqual(l3.lifecycle_failures(profile, 72000, stats, superseded_only),
+                             ["missing worker lifecycle evidence: capacity_pages"])
+        self.assertFalse(l3.lifecycle_failures("smoke", 2000, stats, events))
+        self.assertFalse(l3.lifecycle_failures("soak", 72000, stats, events))
+        for key in events:
+            self.assertTrue(l3.lifecycle_failures("soak", 72000, stats, {**events, key: 0}))
+        for key in stats:
+            self.assertTrue(l3.lifecycle_failures("soak", 72000, {**stats, key: 0}, events))
+        self.assertFalse(l3.lifecycle_failures("soak", 500000, stats, events))
+
+
 class FaultOriginTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.known_good, self.fault_targets = l3.build_object_catalog("test-bucket")
+        self.known_good = l3.build_object_catalog("test-bucket")
+        self.fault_targets = [l3.churn_object("test-bucket", 1, l3.churn_step(1, "smoke"))]
         objs = {o.key: o for o in self.known_good + self.fault_targets}
         self.state = l3.FaultOriginState(objs, seed=99)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), l3.make_origin_handler(self.state))
@@ -324,6 +488,48 @@ class FaultOriginTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+    def test_truncation_and_clean_retries_reach_soak_gates(self) -> None:
+        profile = l3.FaultProfile(name="truncation", truncated_eof_prob=1)
+        with mock.patch.dict(l3.FAULT_PROFILES, truncation=profile):
+            self.state.set_profile("truncation", enabled=True)
+        before = self.state.snapshot_stats()
+        for seq in (1, 7):
+            step = l3.churn_step(seq, "smoke")
+            obj = l3.churn_object("test-bucket", 1, step)
+            outcome = l3.read_churn(self.state, self.port, obj, step, 5, time.monotonic())
+            self.assertEqual(outcome.status, "transport_error:IncompleteRead")
+        stats = l3.diff_origin_stats(before, self.state.snapshot_stats())
+        self.assertEqual(stats["fault_target_gets"], 4)
+        self.assertEqual(stats["fault_target_get_faults"], 2)
+        self.assertEqual(stats["truncated_eofs"], 2)
+        self.assertEqual(stats["clean_retries_verified"], 2)
+        self.assertEqual((stats["small_churn_gets"], stats["paged_churn_gets"]), (2, 2))
+        summary = dict(completed_requests=3, known_good_requests=1, known_good_successes=1)
+        self.assertFalse(l3.evaluate_soak_gates(summary, stats, "truncation", {"passed": True}))
+
+    def test_24th_arrival_retries_delete_and_verifies_absence(self) -> None:
+        step = l3.churn_step(23, "smoke")
+        obj = l3.churn_object("test-bucket", 1, step)
+        delete = l3.execute_gateway_delete
+        with mock.patch.object(l3, "execute_gateway_delete", side_effect=[
+            (False, "503"), (False, "transport_error:TimeoutError"), mock.DEFAULT
+        ], wraps=delete) as calls:
+            outcome = l3.read_churn(self.state, self.port, obj, step, 5, time.monotonic())
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual(outcome.status, "200")
+        self.assertIsNone(self.state.get_object(obj.key))
+        self.assertEqual(self.state.snapshot_stats()["delete_requests"], 1)
+        self.assertEqual(self.state.snapshot_stats()["get_requests"], 2)
+
+    def test_churn_delete_stops_on_permanent_error_or_retry_limit(self) -> None:
+        step = l3.churn_step(47, "smoke")
+        obj = l3.churn_object("test-bucket", 1, step)
+        for status, attempts in (("403", 1), ("503", 3)):
+            with mock.patch.object(l3, "execute_gateway_delete", return_value=(False, status)) as delete, \
+                    self.assertRaisesRegex(RuntimeError, "churn DELETE failed"):
+                l3.read_churn(self.state, self.port, obj, step, 5, time.monotonic())
+            self.assertEqual(delete.call_count, attempts)
 
     def test_clean_get_and_range_match_deterministic_bytes(self) -> None:
         obj = self.known_good[0]
@@ -366,7 +572,7 @@ class FaultOriginTests(unittest.TestCase):
 
     def test_recovery_mode_allows_head_and_rejects_known_good_get(self) -> None:
         obj = self.known_good[0]
-        self.state.set_recovery_mode(True)
+        self.state.set_mode("recovery")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
         try:
             conn.request("HEAD", f"/test-bucket/{obj.key}")
@@ -379,6 +585,7 @@ class FaultOriginTests(unittest.TestCase):
             get_resp = conn.getresponse()
             get_resp.read()
             self.assertEqual(get_resp.status, 503)
+            self.assertIsNone(get_resp.getheader("Retry-After"))
         finally:
             conn.close()
         stats = self.state.snapshot_stats()
@@ -460,7 +667,7 @@ class FaultOriginTests(unittest.TestCase):
             gw_thread = threading.Thread(target=gw.serve_forever, daemon=True)
             gw_thread.start()
             try:
-                self.state.set_recovery_mode(True)
+                self.state.set_mode("recovery")
                 # Intact cache passes with zero origin GETs.
                 ok_rec = l3.verify_known_good_objects(gw.server_port, self.known_good, retries=2)
                 self.assertTrue(ok_rec["passed"], ok_rec["failures"])
@@ -509,12 +716,19 @@ class ResourceAndReportTests(unittest.TestCase):
             md = (out / "summary.md").read_text(encoding="utf-8")
             self.assertIn("Talon L3 Soak & Fault-Injection Report", md)
             self.assertIn("`PASS`", md)
+            report.update(passed=False, failures=["worker missed recovery probe"],
+                          lifecycle={"metric": "x" * 3000}, workload_profile="smoke",
+                          cluster_config={}, soak_origin_stats={"get_requests": 1, "delete_requests": 0})
+            l3.write_reports(out, report)
+            md = (out / "summary.md").read_text()
+            self.assertIn("worker missed recovery probe", md[:3000])
+            self.assertLess(md.index("## Failures"), md.index("## Storage lifecycle"))
 
     def test_resource_monitor_flags_rss_growth_fd_leak_and_oom(self) -> None:
         dummy_proc = mock.MagicMock()
         dummy_proc.pid = os.getpid()
         monitor = l3.ResourceMonitor(dummy_proc, interval_s=0.1)
-        monitor._samples = [
+        for sample in [
             {
                 "alive": True,
                 "vm_rss_kib": 10_240,
@@ -529,7 +743,8 @@ class ResourceAndReportTests(unittest.TestCase):
                 "fd_count": 600,
                 "cgroup_v2": {"available": True, "path": "/cg", "memory_current_bytes": 2048, "oom": 1, "oom_kill": 1},
             },
-        ]
+        ]:
+            monitor._record(sample)
         summary = monitor.summarize(max_rss_growth_mib=256.0, max_fd_count=512)
         self.assertFalse(summary["passed"])
         self.assertEqual(len(summary["failures"]), 3)
@@ -572,7 +787,10 @@ FAKE_TALON_SHIM = textwrap.dedent(
 
     class ReadyHandler(BaseHTTPRequestHandler):
         def log_message(self, *_a): pass
-        def do_GET(self): _send(self, 200 if self.path == "/readyz" else 404, b"ok" if self.path == "/readyz" else b"")
+        def do_GET(self):
+            if self.path == "/metrics":
+                return _send(self, 200, b"talon_worker_evictions_total 0")
+            _send(self, 200 if self.path == "/readyz" else 404, b"ok" if self.path == "/readyz" else b"")
 
     if role == "talon-coordinator":
         ap = argparse.ArgumentParser()
@@ -597,9 +815,19 @@ FAKE_TALON_SHIM = textwrap.dedent(
             def _key(self): return urllib.parse.urlparse(self.path).path.lstrip("/").split("/", 1)[1]
             def do_DELETE(self):
                 (cache / self._key()).unlink(missing_ok=True)
+                (cache / self._key()).with_suffix(".etag").unlink(missing_ok=True)
                 _send(self, 204)
             def do_GET(self):
                 p = cache / self._key()
+                tag = p.with_suffix(".etag")
+                if p.is_file() and tag.is_file():
+                    c = http.client.HTTPConnection(orig.hostname, orig.port, timeout=10.0)
+                    c.request("HEAD", self.path)
+                    head = c.getresponse()
+                    head.read()
+                    c.close()
+                    if head.getheader("ETag") != tag.read_text():
+                        p.unlink()
                 if p.is_file():
                     code, body = _slice(p.read_bytes(), self.headers.get("Range"))
                     return _send(self, code, body)
@@ -613,11 +841,14 @@ FAKE_TALON_SHIM = textwrap.dedent(
                     c.close()
                 if status == 200:
                     tmp = cache / f".tmp.{os.getpid()}.{threading.get_ident()}"
+                    tag.write_text(r.getheader("ETag"))
                     tmp.write_bytes(body); os.replace(tmp, p)
                     code, out = _slice(body, self.headers.get("Range"))
                     return _send(self, code, out)
                 _send(self, status, body)
 
+        print("eviction=" + os.environ["TALON_WORKER_ASYNC_EVICTION_ENABLED"] +
+              " reset=" + os.environ["TALON_WORKER_RESET_INCOMPATIBLE_CACHE"], flush=True)
         print('INFO origin download and cache commit engine origin_tls=Rustls origin_io="tokio"', flush=True)
         print("INFO TALON_WORKER_FORCE_TOKIO_DATA_PLANE is set; serving the data plane on the Tokio path", flush=True)
         admin = _serve(a.admin_listen, ReadyHandler)
@@ -627,6 +858,7 @@ FAKE_TALON_SHIM = textwrap.dedent(
         sys.exit(2 if (cache / ".fail_on_shutdown").exists() else 0)
 
     cache = Path(os.environ["FAKE_TALON_CACHE_DIR"])
+    print("route=" + os.environ["TALON_GATEWAY_ROUTE"], flush=True)
     orig = urllib.parse.urlparse(os.environ["TALON_GATEWAY_S3_ENDPOINT"])
     def _req(host, port, method, path, headers=None):
         c = http.client.HTTPConnection(host, port, timeout=10.0)
@@ -654,7 +886,12 @@ FAKE_TALON_SHIM = textwrap.dedent(
                 if st != 200:
                     return _send(self, st)
             hdrs = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
-            st, body = _req("127.0.0.1", self._wport(), "GET", self.path, hdrs)
+            if key == "good-small-00.bin" and (cache / ".worker_unavailable").exists():
+                if os.environ["TALON_GATEWAY_ROUTE"] == "cache-only":
+                    return _send(self, 503)
+                st, body = _req(orig.hostname, orig.port, "GET", self.path, hdrs)
+            else:
+                st, body = _req("127.0.0.1", self._wport(), "GET", self.path, hdrs)
             _send(self, st, body)
 
     _serve(os.environ["TALON_GATEWAY_BIND"], Gateway).serve_forever(poll_interval=0.05)
@@ -710,20 +947,20 @@ class StatefulResumeTests(unittest.TestCase):
             reset = l3.prepare_state_dir(sd, resume=False, reset_state=True, expected_bucket="soak-bucket")
             self.assertTrue(reset["ok"] and not (sd / "cache" / "stale").exists())
 
-    def test_manifest_validation_sampling_and_origin_delete(self) -> None:
+    def test_manifest_validation_and_origin_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sd = Path(tmp) / "state"
             (sd / "cache").mkdir(parents=True)
-            obj = l3.make_object_spec("soak-bucket", "good-small-00.bin", 4096, known_good=True)
+            obj = l3.build_generation_objects("soak-bucket", 1)[0][0]
             (sd / "cache" / obj.key).write_bytes(b"ok")
             base_mf = {
                 "state_id": "id1", "generation": 1, "bucket": "soak-bucket",
-                "cluster_config": {"block_size": l3.WORKER_BLOCK_SIZE_BYTES},
+                "cluster_config": l3.cluster_config("smoke"),
                 "health": {"healthy": True, "status": "healthy", "clean_shutdown": True, "reason": None},
                 "lineage": {"state_id": "id1", "generation": 1, "created_at": "t", "run_history": []},
                 "objects": [{
                     "bucket": obj.bucket, "key": obj.key, "size": obj.size,
-                    "etag": obj.etag, "sha256": obj.sha256, "known_good": True, "origin_kind": "base",
+                    "etag": obj.etag, "sha256": obj.sha256, "known_good": True, "created_generation": 1,
                 }],
                 "deleted_objects": [],
             }
@@ -731,6 +968,32 @@ class StatefulResumeTests(unittest.TestCase):
             loaded, errs = l3.load_state_manifest(sd, expected_bucket="soak-bucket")
             self.assertIsNotNone(loaded)
             self.assertEqual(errs, [])
+            self.assertEqual(loaded["schema_version"], 2)
+            with mock.patch.object(l3, "STATE_MANIFEST_SCHEMA_VERSION", 1):
+                legacy, errors = l3.load_state_manifest(sd, expected_bucket="soak-bucket")
+                self.assertIsNone(legacy)
+                self.assertIn("schema_version=2", errors[0])
+                l3.write_state_manifest(sd, base_mf)
+            current, errors = l3.load_state_manifest(sd, expected_bucket="soak-bucket")
+            self.assertIsNone(current)
+            self.assertIn("schema_version=1", errors[0])
+
+            for config in ({"block_size": 65536, "capacity_bytes": 32 << 20},
+                           l3.cluster_config("soak"), None):
+                l3.write_state_manifest(sd, {**base_mf, "cluster_config": config})
+                before = mf_path.read_bytes()
+                prep = l3.prepare_state_dir(sd, resume=True, reset_state=False, expected_bucket="soak-bucket")
+                self.assertFalse(prep["ok"])
+                self.assertIn("--reset-state", prep["errors"][0])
+                self.assertEqual(mf_path.read_bytes(), before)
+            l3.write_state_manifest(sd, base_mf)
+
+            for invalid in ({"key": "churn-00001.bin"}, {"known_good": False}, {"version": "v1"},
+                            {"created_generation": None}):
+                entry = {**base_mf["objects"][0], **invalid}
+                l3.write_state_manifest(sd, {**base_mf, "objects": [entry]})
+                self.assertIn("invalid active", l3.load_state_manifest(sd, expected_bucket=obj.bucket)[1][0])
+            l3.write_state_manifest(sd, base_mf)
 
             # Tampered checksum, unhealthy status, active/deleted conflict, empty cache.
             tampered = json.loads(mf_path.read_text(encoding="utf-8"))
@@ -752,13 +1015,6 @@ class StatefulResumeTests(unittest.TestCase):
             (sd / "cache" / obj.key).unlink()
             self.assertTrue(any("empty" in e for e in l3.load_state_manifest(sd, expected_bucket="soak-bucket")[1]))
 
-        items = [{"key": f"b{i}", "origin_kind": "base"} for i in range(2)] + [
-            {"key": f"g{i}", "origin_kind": "generation"} for i in range(8)
-        ]
-        s1, sampled = l3.sample_recovery_items(items, 5, seed=7, prioritize_base=True)
-        s2, _ = l3.sample_recovery_items(items, 5, seed=7, prioritize_base=True)
-        self.assertTrue(sampled and len(s1) == 5 and s1 == s2 and [x["key"] for x in s1[:2]] == ["b0", "b1"])
-
         state = l3.FaultOriginState({obj.key: obj}, seed=1)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), l3.make_origin_handler(state))
         srv.daemon_threads = True
@@ -768,6 +1024,87 @@ class StatefulResumeTests(unittest.TestCase):
             self.assertTrue(l3.verify_deleted_object_absent(srv.server_port, "soak-bucket", obj.key)[0])
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_partial_startup_stops_only_spawned_processes_in_reverse_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, sd = root / "bin", root / "state"
+            _create_fake_talon_binaries(bin_dir)
+            prep = l3.prepare_state_dir(sd, resume=True, reset_state=False, expected_bucket="soak-bucket")
+            for resumed, roles in ((False, ["coordinator", "worker"]), (True, ["coordinator", "worker", "gateway"])):
+                ready = [None] * (len(roles) - 1) + [TimeoutError("startup failed")]
+                with self.subTest(resumed=resumed), \
+                        mock.patch.object(l3, "prepare_state_dir", return_value=dict(prep, resumed=resumed)), \
+                        mock.patch.object(subprocess, "Popen", side_effect=roles), \
+                        mock.patch.object(l3, "wait_http_ready", side_effect=ready), \
+                        mock.patch.object(l3, "verify_worker_runtime_logs", return_value=(True, [])), \
+                        mock.patch.object(l3, "stop_process", return_value=0) as stop:
+                    report = self._run_fake(bin_dir, root / "out", sd / "cache", ["--state-dir", str(sd), "--resume"])
+                    self.assertIn("startup failed", report["failures"][0])
+                    self.assertEqual(stop.call_args_list, [
+                        mock.call(role, timeout_s=20.0 if role == "worker" else 15.0) for role in reversed(roles)
+                    ])
+
+    def test_worker_crash_preserves_diagnostics_without_live_scrape(self) -> None:
+        stop = l3.ResourceMonitor.stop
+        def crash(monitor):
+            monitor._proc.kill()
+            monitor._proc.wait(timeout=5)
+            stop(monitor)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_fake_talon_binaries(root / "bin")
+            with mock.patch.object(l3.ResourceMonitor, "stop", crash), \
+                    mock.patch.object(l3, "worker_counters", wraps=l3.worker_counters) as scrape:
+                self._run_fake(root / "bin", root / "out", root / "out/cache", [])
+            scrape.assert_called_once()
+            report = json.loads((root / "out/report.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertIsNone(report["recovery"])
+            self.assertTrue(report["soak"]["completed_requests"])
+            self.assertTrue(report["resources"]["peak_rss_kib"])
+            self.assertTrue(report["resources"]["peak_fd_count"])
+            self.assertEqual(report["resources"]["unexpected_exit_code"], -9)
+            self.assertTrue(report["origin_stats"]["get_requests"])
+            self.assertTrue(report["soak_origin_stats"]["get_requests"])
+            self.assertTrue(report["ktls_transfers"]["passed"])
+            summary = (root / "out/summary.md").read_text()
+            for text in ("worker exited unexpectedly with code -9", "RSS baseline", "Peak FDs", "Worker kTLS"):
+                self.assertIn(text, summary)
+
+    def test_load_refresh_fails_when_worker_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_fake_talon_binaries(root / "bin")
+            cache = root / "out/cache"
+            stop = l3.ResourceMonitor.stop
+
+            def disconnect(monitor):
+                stop(monitor)
+                (cache / ".worker_unavailable").touch()
+
+            with mock.patch.object(l3.ResourceMonitor, "stop", disconnect):
+                report = self._run_fake(root / "bin", root / "out", cache, [])
+            self.assertIn("route=cache-only\n", (root / "out/logs/gateway.log").read_text())
+            self.assertIsNone(report["recovery"])
+            self.assertTrue(any("refresh:" in e and "last=503" in e for e in report["failures"]))
+
+    def test_refresh_rejects_cached_corruption_before_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_fake_talon_binaries(root / "bin")
+            cache = root / "out/cache"
+            stop = l3.ResourceMonitor.stop
+
+            def corrupt(monitor):
+                stop(monitor)
+                (cache / "good-small-00.bin").write_bytes(bytes(4096))
+
+            with mock.patch.object(l3.ResourceMonitor, "stop", corrupt):
+                report = self._run_fake(root / "bin", root / "out", cache, [])
+            self.assertIsNone(report["recovery"])
+            self.assertTrue(any("refresh:" in e and "SHA-256 mismatch" in e for e in report["failures"]))
 
     def test_stateless_and_stateful_multi_generation_resume_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -784,7 +1121,7 @@ class StatefulResumeTests(unittest.TestCase):
             # Run 1: empty --state-dir + --resume initializes generation 1 cleanly.
             r1 = self._run_fake(bin_dir, root / "r1", sd / "cache", ["--state-dir", str(sd), "--resume"])
             self.assertTrue(r1["passed"], r1["failures"])
-            self.assertEqual((r1["state"]["resumed"], r1["state"]["generation"], r1["state"]["persisted_objects"]), (False, 1, 7))
+            self.assertEqual((r1["state"]["resumed"], r1["state"]["generation"], r1["state"]["persisted_objects"]), (False, 1, 2))
             self.assertTrue(r1["state"]["clean_shutdown"] and r1["state"]["manifest_healthy"])
 
             # Non-empty --state-dir without --resume fails without modifying manifest.
@@ -793,25 +1130,45 @@ class StatefulResumeTests(unittest.TestCase):
             self.assertFalse(r_nf["passed"])
             self.assertEqual((sd / "manifest.json").read_text(encoding="utf-8"), orig_mf)
 
-            # Run 2: --resume inherits gen 1 (7 active + 1 deleted), verifies zero-refetch, writes lineage.
-            r2 = self._run_fake(bin_dir, root / "r2", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            # Evict a fixed and an inherited object after load. Only the clean refresh can refill them.
+            stop = l3.ResourceMonitor.stop
+            def evict(monitor):
+                stop(monitor)
+                for key in ("good-small-00.bin", "state-g0001-paged-00.bin"):
+                    (sd / "cache" / key).unlink()
+            with mock.patch.object(l3.ResourceMonitor, "stop", evict):
+                r2 = self._run_fake(bin_dir, root / "r2", sd / "cache", ["--state-dir", str(sd), "--resume"])
+            self.assertEqual(r2["recovery"]["objects_checked"], 9)
+            self.assertEqual(r2["recovery"]["known_good_origin_gets"], 0)
+            for log in ("gateway-resume", "gateway", "gateway-phase2-recovery"):
+                self.assertIn("route=cache-only\n", (root / "r2/logs" / f"{log}.log").read_text())
+            for phase in ("resume", "phase2-recovery"):
+                log = (root / "r2/logs" / f"worker-{phase}.log").read_text()
+                self.assertIn("eviction=false reset=false", log)
+            self.assertIn("eviction=true", (root / "r2/logs/worker-phase1.log").read_text())
+            self.assertEqual(r2["lifecycle"]["evictions"], 0)
+            self.assertGreater(r2["soak_origin_stats"]["fault_target_gets"], 0)
             self.assertTrue(r2["passed"], r2["failures"])
             s2 = r2["state"]
-            self.assertEqual((s2["resumed"], s2["generation"], s2["inherited_objects"], s2["recovery_checked"], s2["recovery_failures"]), (True, 2, 7, 7, 0))
-            self.assertEqual((s2["persisted_objects"], s2["persisted_deleted_objects"]), (9, 2))
+            self.assertEqual((s2["resumed"], s2["generation"], s2["inherited_objects"], s2["recovery_checked"], s2["recovery_failures"]), (True, 2, 2, 7, 0))
+            self.assertEqual(s2["persisted_deleted_objects"], 2)
+            objects = json.loads((sd / "manifest.json").read_text())["objects"]
+            self.assertEqual(len(objects), 4)
+            self.assertTrue(all(e["key"].startswith("state-g") for e in objects))
             self.assertEqual(s2["state_lineage"]["parent_run_id"], r1["state"]["run_id"])
             self.assertEqual(r2["state_recovery"]["known_good_origin_gets"], 0)
             self.assertTrue((root / "r2" / "logs" / "state-recovery.log").is_file())
             self.assertIn("Stateful Persistence & Resume", (root / "r2" / "summary.md").read_text(encoding="utf-8"))
 
-            # Run 3: bounded recovery sampling + generation retention cap.
+            # Tombstone sampling never limits active verification.
             r3 = self._run_fake(
                 bin_dir, root / "r3", sd / "cache",
-                ["--state-dir", str(sd), "--resume", "--recovery-max-objects", "6", "--state-max-objects", "2"],
+                ["--state-dir", str(sd), "--resume", "--recovery-max-objects", "1", "--state-max-objects", "2"],
             )
             self.assertTrue(r3["passed"], r3["failures"])
-            self.assertTrue(r3["state"]["recovery_sampled"] and r3["state"]["recovery_checked"] == 6)
-            self.assertEqual(r3["state"]["persisted_objects"], 7)
+            self.assertTrue(r3["state"]["recovery_sampled"] and r3["state"]["recovery_checked"] == 9)
+            self.assertEqual(r3["state"]["recovery_deleted_checked"], 1)
+            self.assertEqual(r3["state"]["persisted_objects"], 2)
 
     def test_resume_corruption_resurrection_missing_cache_and_unclean_shutdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
