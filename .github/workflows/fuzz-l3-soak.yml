@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_profile:
-        description: 'Execution profile (nightly=2h, weekly=72h, adhoc=custom)'
+        description: 'Execution profile (nightly=8h, weekly=72h, adhoc=custom)'
         required: false
         default: 'adhoc'
         type: choice
@@ -53,7 +53,7 @@ on:
         default: false
         type: boolean
   schedule:
-    # Mon-Thu 02:15 Asia/Shanghai -> nightly (2h)
+    # Mon-Thu 02:15 Asia/Shanghai -> nightly (8h)
     - cron: '15 18 * * 0-3'
     # Fri 00:15 Asia/Shanghai -> weekly (72h)
     - cron: '15 16 * * 4'

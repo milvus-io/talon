@@ -180,8 +180,36 @@ To onboard Talon to OSS-Fuzz:
   - `--mode tokio` explicitly pins `TALON_WORKER_ORIGIN_IO=tokio`, `TALON_WORKER_ORIGIN_TLS=rustls`, and `TALON_WORKER_FORCE_TOKIO_DATA_PLANE=1` and verifies Tokio startup.
 - **Open-loop arrival-rate load generator & traffic gates**: schedules arrivals on a monotonic clock independently of response completion (Poisson or fixed inter-arrival) across a bounded worker pool so latency stalls cannot mask queueing (no coordinated omission). Reports scheduled vs achieved RPS, p50/p95/p99 latency, peak in-flight depth, known-good success rate, and status/error breakdown. Fails on silent corruption, zero successful known-good responses, unexpected errors in `none`, or zero injected faults under fault profiles.
 - **Programmable fault profiles** (`none`, `mild`, `chaos`, `truncation`, `chunked`): injects origin latency spikes, HTTP 500/503/429/404 bursts, mid-body TCP resets, truncated `Content-Length` EOFs, fragmented and malformed chunked-transfer streams, and HTTP 412 ETag/version mismatches (verifying truncated or malformed responses are never served as valid cached data).
-- **Resource bounds & zero-refetch restart recovery**: periodically samples `/proc/<pid>/status` (`VmRSS`, `Threads`), `/proc/<pid>/fd` count, and cgroup v2 (`memory.current`, `memory.events` `oom`/`oom_kill`), asserting bounded RSS growth, bounded FDs, and zero OOM/unexpected exits. After the fault phase ends, cleanly stops `talon-worker`, switches the origin into zero-refetch recovery mode (allowing metadata `HEAD` requests while counting and rejecting any origin `GET` for known-good objects with HTTP `503`), restarts `talon-worker` against the same on-disk cache root, and verifies `recovery_known_good_origin_gets == 0` while every committed known-good object (full + ranged) reads back from cache with exact SHA-256 byte integrity.
-- **Cross-run stateful persistence & resume (`--state-dir`, `--resume`, `--reset-state`)**: optionally persists `talon-worker` cache data (`cache/`) and an atomic checksummed `manifest.json` (active object keys/sizes/SHA-256 checksums, deleted object tombstones, run lineage, and shutdown health) inside `--state-dir` for multi-day/multi-week Jenkins or PVC/S3 snapshot continuity. On `--resume`, empty directories initialize cleanly while corrupt, incomplete, or unhealthy states fail fast without silent reset; healthy inherited states undergo zero-refetch pre-soak active object checksum/size verification and deleted-object non-resurrection checks (bounded by `--recovery-max-objects`, with generation retention capped by `--state-max-objects`) before starting the next soak generation. On completion, processes shut down in `gateway -> worker -> coordinator` order before writing the final `manifest.json` health gate (`health.healthy` / `health.clean_shutdown`) and `state` / `state_recovery` fields in `report.json` and `summary.md`.
+- **Resource bounds**. The monitor tracks worker RSS, threads, file descriptors and cgroup v2 memory events. Excessive RSS growth or FD counts, OOM events and unexpected exits fail the run.
+- **Persistent state**. With `--state-dir`, the harness stores the cache and an atomic, checksummed `manifest.json` with generation objects, deletion records, lineage and shutdown health. `--resume` initializes an empty directory and rejects incomplete, corrupt or unhealthy state. Before load it verifies every fixed and inherited active object without refetch and checks deleted keys for HTTP 404. `--state-max-objects` caps retained generation objects. `--recovery-max-objects` limits only inherited deletion checks (0 checks all).
+
+### Workload and lifecycle checks
+
+The harness defaults to `--workload-profile auto`. This selects `soak` when the duration is at least 1,800 seconds and the offered workload contains at least 1 GiB of clean churn (twice the soak capacity). The estimate counts full known-good reads of non-deleted objects in complete 24-arrival cycles. At 1,800 seconds and 1 RPS, `auto` selects `smoke`. Both Jenkins schedules at 40 RPS select `soak`. Explicit `--workload-profile soak` requires the same volume even on shorter runs. Insufficient volume fails before any state changes.
+
+| Profile | Disk capacity | Small Store segment | L1 | Largest read |
+| --- | ---: | ---: | ---: | ---: |
+| `smoke` | 32 MiB | 4 MiB | 2 MiB | 256 KiB |
+| `soak` | 512 MiB | 64 MiB | 16 MiB | 2 MiB |
+
+The harness defines the worker geometry in `cluster_config` and selects a profile in `workload_profile` in [l3_soak_fuzz.py](../../scripts/l3_soak_fuzz.py). Both profiles exercise packed small objects and paged reads. The load worker runs with foreground and background eviction enabled.
+
+The schedule in `churn_step` rotates through restart probes, fault targets and known-good cache misses, including multi-block and ranged reads. Every 24th arrival deletes its object through the gateway and checks for a 404. The origin reuses a bounded set of keys with a new version, payload and ETag on each lap and generation. For selected small and paged targets, `read_churn` follows a destructive fault with a full read of the same version with faults disabled. It counts successful SHA-256 checks in `clean_retries_verified`. Clean reads and churn DELETE requests retry transient errors twice. Integrity mismatches fail immediately.
+
+`report.json` and `summary.md` separate load traffic from warmup and recovery. Counts and maxima are exact. Percentiles use a bounded sample.
+
+- Fault profiles other than `none` require a fault on a fault-target origin GET. HEAD errors alone cannot pass.
+- Every `soak` and every `smoke` with at least 2,000 offered arrivals requires small and paged churn GETs, DELETE requests and at least one fault-target GET per 100 offered arrivals. Worker Prometheus counters must increase during load for both L1 eviction and capacity reclamation (`talon_worker_page_gc_reclaimed_total{reason="capacity"}`).
+- `soak` also requires a verified multi-MiB read.
+
+**Recovery under pressure.** After load the harness disables faults and reads all fixed and active generation objects once, checking SHA-256 and allowing origin GETs to refill evicted data. Churn objects stay out of the manifest. The origin then blocks and counts known-good GETs while allowing HEAD. The gateway stops before the worker, which has 20 seconds to drain.
+
+Restart and resume both disable background eviction and use a `cache-only` gateway. Automatic incompatible-cache reset stays disabled. All full and ranged reads must match SHA-256 with zero known-good origin GETs, and deleted keys must return 404. The harness records final manifest health after the gateway, worker and coordinator stop.
+
+**State upgrades.** Manifest schema v2 records the full worker geometry in `cluster_config`. The v1 and v2 harnesses reject each other's manifests. Keep separate state for each workload profile.
+
+- For standalone CLI runs, use a new empty `--state-dir` with `--resume`. To reuse an existing path, archive it first, then replace `--resume` with `--reset-state` for one run. This deletes the directory contents. Restore `--resume` for subsequent runs.
+- For Jenkins, archive the build artifacts before running once with `RESET_STATE=true`, which deletes regression metadata and snapshots along with the cache. Allow roughly 512 MiB per full `soak` cache snapshot because generated payloads compress poorly. Coordinate the state migration and snapshot retention with the companion job in `vdc-jenkins`.
 
 ### Running Locally
 
@@ -218,9 +246,9 @@ Run `--mode native` on a host with `io_uring` and kTLS enabled.
 `.github/workflows/fuzz-l3-soak.yml` runs as a lightweight asynchronous dispatcher on `ubuntu-latest` and triggers the dedicated `jenkins-milvus-ci.milvus.io` L3 executor (`talon/l3-soak-fuzz`) without blocking on multi-hour soak durations:
 
 1. **Schedules & triggers** (scheduled and `v*` tag triggers are guarded by `vars.ENABLE_L3_SOAK_SCHEDULE == 'true'` so forks skip cleanly):
-   - Mon–Thu `02:15 Asia/Shanghai` (`15 18 * * 0-3` UTC): `RUN_PROFILE=nightly` (2h)
+   - Mon–Thu `02:15 Asia/Shanghai` (`15 18 * * 0-3` UTC): `RUN_PROFILE=nightly` (8h)
    - Fri `00:15 Asia/Shanghai` (`15 16 * * 4` UTC): `RUN_PROFILE=weekly` (72h)
-   - `workflow_dispatch`: supports `run_profile`, `mode`, `duration_seconds`, `target_rps`, `fault_profile`, `seed`, and `dry_run`.
+   - `workflow_dispatch`: supports `run_profile`, `mode`, `duration_seconds`, `target_rps`, `fault_profile`, `seed`, and `dry_run`. For `adhoc`, a duration override can switch the automatic workload profile and make existing state incompatible. Coordinate duration overrides and state isolation with the companion `vdc-jenkins` job before reusing that state.
 2. **Repository secrets & variables**:
    - `secrets.TALON_JENKINS_URL`: optional Jenkins base URL (defaults to `https://jenkins-milvus-ci.milvus.io`).
    - `secrets.TALON_JENKINS_USER` and `secrets.TALON_JENKINS_API_TOKEN`: Jenkins API credentials for `POST /job/talon/job/l3-soak-fuzz/buildWithParameters`.
