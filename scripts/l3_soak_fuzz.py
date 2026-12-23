@@ -2083,7 +2083,7 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             f"- Origin GETs `{stats['get_requests']}`, small / paged churn "
             f"`{stats.get('small_churn_gets', 0)}` / `{stats.get('paged_churn_gets', 0)}`, "
             f"fault-target GETs / faults `{stats.get('fault_target_gets', 0)}` / "
-            f"`{stats.get('fault_target_get_faults', 0)}`, DELETEs `{stats['delete_requests']}`",
+            f"`{stats.get('fault_target_get_faults', 0)}`, DELETE requests `{stats['delete_requests']}`",
             *[f"- `{name}` = `{value}`" for name, value in report["lifecycle"].items()],
         ])
     if report.get("resources"):
