@@ -638,18 +638,21 @@ public final class TalonClient implements AutoCloseable {
             if (keys.contains(entry.getKey())) return false;
             entry.getValue().close(); return true;
         });
-        // LOAD tracks placement identity across an exchange. A zone hint alone
-        // leaves placement unchanged while affinity is off.
+        // LOAD tracks placement identity, but the topology token spans all zones.
+        Placement.Table placement = membership == null ? null : membership.placement;
         if (discovery == null || discovery.topology() != view.topology()
                 || membership.zoneOptions().affinity() != effectiveZone.affinity()
                 || (effectiveZone.affinity() && !Objects.equals(membership.zoneOptions().zone(), effectiveZone.zone()))) {
-            List<NodeInfo> selected = new ArrayList<>();
+            List<String> selected = new ArrayList<>();
             for (Messages.DiscoveredWorker worker : view.workers()) {
                 if (!effectiveZone.affinity() || (effectiveZone.zone() != null && effectiveZone.zone().equals(worker.zone()))) {
-                    selected.add(new NodeInfo(worker.id(), "", true));
+                    selected.add(worker.id());
                 }
             }
-            membership = new CachedMembership(new Placement.Table(selected), effectiveZone);
+            placement = Placement.Table.forWorkerIds(selected, placement);
+        }
+        if (membership == null || membership.placement != placement || !membership.zoneOptions.equals(effectiveZone)) {
+            membership = new CachedMembership(placement, effectiveZone);
         }
         discovery = view;
     }

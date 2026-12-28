@@ -56,6 +56,14 @@ public final class Placement {
         private final int[] slots;
         private final int mask;
 
+        static Table forWorkerIds(List<String> ids, Table previous) {
+            List<String> sorted = ids.stream().sorted().distinct().toList();
+            if (previous != null && previous.workers.stream().map(NodeInfo::id).toList().equals(sorted)) {
+                return previous;
+            }
+            return new Table(sorted.stream().map(id -> new NodeInfo(id, "", true)).toList());
+        }
+
         public Table(List<NodeInfo> nodes) {
             List<NodeInfo> sorted = new ArrayList<>();
             for (NodeInfo node : nodes) {
