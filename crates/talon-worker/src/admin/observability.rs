@@ -59,6 +59,17 @@ impl WorkerReadiness {
         self.dependencies_changed.notify_waiters();
     }
 
+    async fn wait_until_locally_ready(&self) {
+        loop {
+            // Subscribe before checking so a concurrent bind cannot be missed.
+            let changed = self.dependencies_changed.notified();
+            if self.is_ready_assuming_control() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Mark coordinator registration and heartbeat state.
     pub fn set_control_registered(&self, ready: bool) {
         if ready {
@@ -319,15 +330,11 @@ impl WorkerObservability {
     /// Wait for a locally ready proposal without depending on a control grant.
     pub async fn initial_heartbeat(&self) -> NodeStatus {
         loop {
-            // Subscribe before checking so a concurrent bind cannot be missed.
-            let changed = self.readiness.dependencies_changed.notified();
-            if self.readiness.is_ready_assuming_control() {
-                let status = self.status_for_heartbeat();
-                if status.ready {
-                    return status;
-                }
+            self.readiness.wait_until_locally_ready().await;
+            let status = self.status_for_heartbeat();
+            if status.ready {
+                return status;
             }
-            changed.await;
         }
     }
 

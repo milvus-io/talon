@@ -31,6 +31,8 @@ pub use etcd::{EtcdConfig, EtcdConfigError, EtcdStateStore, EtcdTlsConfig, DEFAU
 pub use kubernetes::{
     KubernetesConfig, KubernetesConfigError, KubernetesStateStore, DEFAULT_LEASE_LABEL_PREFIX,
 };
+#[cfg(test)]
+pub(crate) use memory::tests::memory_harness;
 pub use memory::{MemoryStateStore, TimeSource};
 
 /// Result alias for cluster-state operations.
@@ -215,16 +217,17 @@ pub trait ClusterStateStore: Send + Sync {
 
     /// Compare and swap the complete resource using an opaque backend revision.
     /// `None` requires absence. First registration requires the matching lease
-    /// to be the sole serving candidate for its worker and zone. Only revision
-    /// mismatches may retry with the same report. Memory and etcd check both
-    /// atomically. Kubernetes rechecks the Leases just before writing the ConfigMap.
+    /// to be the sole serving candidate for its worker and zone. Contention
+    /// returns false for retry with fresh checks. Ineligibility is an error.
+    /// Memory and etcd check atomically. Kubernetes rechecks the Leases just
+    /// before writing the ConfigMap.
     async fn compare_member_registry(
         &self,
         _cluster: &str,
         _expected: Option<&StoreRevision>,
         _value: &talon_core::worker_membership::MemberRegistry,
         _registration: Option<&NodeStatus>,
-    ) -> StateStoreResult<registry::RegistryWrite> {
+    ) -> StateStoreResult<bool> {
         Err(registry::invalid(
             self.backend(),
             "member registry unsupported",

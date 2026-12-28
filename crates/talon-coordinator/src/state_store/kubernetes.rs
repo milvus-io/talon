@@ -38,7 +38,7 @@ use serde::Deserialize;
 use talon_core::{NodeId, NodeStatus};
 use tokio::time::timeout;
 
-use super::registry::{permits_registration, RegistryWrite};
+use super::registry::{invalid_registration, permits_registration};
 use super::{
     BackendHealth, ClusterSnapshot, ClusterStateStore, ClusterStateWatch, NodeEvent, NodeEventKind,
     StateBackend, StateStoreError, StateStoreResult, StoreRevision, WriteDisposition, WriteResult,
@@ -309,7 +309,7 @@ impl ClusterStateStore for KubernetesStateStore {
         expected: Option<&StoreRevision>,
         value: &talon_core::worker_membership::MemberRegistry,
         registration: Option<&NodeStatus>,
-    ) -> StateStoreResult<RegistryWrite> {
+    ) -> StateStoreResult<bool> {
         if cluster != self.cluster_id {
             return Err(super::registry::invalid(
                 BACKEND,
@@ -356,7 +356,7 @@ impl ClusterStateStore for KubernetesStateStore {
                 .with_timeout(self.api.list(&ListParams::default().labels(&selector)))
                 .await?;
             if !leases_permit_registration(cluster, &leases.items, status, now_unix_ms())? {
-                return Ok(RegistryWrite::PreconditionFailed);
+                return Err(invalid_registration(self.backend()));
             }
         }
         let result = tokio::time::timeout(self.request_timeout, async {
@@ -373,8 +373,8 @@ impl ClusterStateStore for KubernetesStateStore {
         .await
         .map_err(|_| StateStoreError::Timeout { backend: BACKEND })?;
         match result {
-            Ok(_) => Ok(RegistryWrite::Applied),
-            Err(kube::Error::Api(e)) if e.code == 409 => Ok(RegistryWrite::RevisionMismatch),
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
             Err(e) => Err(map_kube_error(e)),
         }
     }

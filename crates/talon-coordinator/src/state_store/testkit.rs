@@ -9,8 +9,32 @@ use talon_core::{
     NodeHealth, NodeId, NodeInfo, NodeMetricsSnapshot, NodeRole, NodeStatus,
     NODE_STATUS_SCHEMA_VERSION,
 };
+#[cfg(any(test, feature = "etcd"))]
+use tokio::sync::oneshot;
 
 use super::{ClusterStateStore, NodeEventKind, StoreRevision, WriteDisposition};
+
+#[cfg(any(test, feature = "etcd"))]
+#[derive(Default)]
+pub(super) struct Pause(std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+#[cfg(any(test, feature = "etcd"))]
+impl Pause {
+    pub(super) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (captured, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((captured, paused));
+        (wait, resume)
+    }
+
+    pub(super) async fn wait(&self) {
+        let pause = self.0.lock().unwrap().take();
+        if let Some((captured, resume)) = pause {
+            captured.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+}
 
 #[async_trait]
 pub trait StoreContractHarness {
@@ -153,83 +177,9 @@ pub async fn assert_store_contract<H: StoreContractHarness>(harness: &H) {
     assert!(empty.is_err());
 }
 
-/// Simulate a crash after the first ready lease but before the registry write.
-pub async fn assert_orphaned_lease_delays_registration(harness: &impl StoreContractHarness) {
-    use super::registry::RegistryWrite;
-    use crate::{CoordinatorObservability, Membership};
-    use talon_core::worker_membership::{InstanceState, MemberRegistry};
-
-    let store = harness.store();
-    let obs = CoordinatorObservability::new(
-        "contract".into(),
-        NodeInfo {
-            id: NodeId::new("coordinator"),
-            address: "coordinator:7000".into(),
-            role: NodeRole::Coordinator,
-        },
-        "coordinator:8000".into(),
-        Duration::from_secs(5),
-        store.clone(),
-    )
-    .unwrap();
-    obs.check_ready().await.unwrap();
-    let membership = Membership::new();
-    let ttl = Duration::from_secs(30);
-    let first = worker_status("w", "inc-1", 1);
-    store
-        .upsert_instance(first.clone(), harness.lease_ttl())
-        .await
-        .unwrap();
-    let mut next = worker_status("w", "inc-2", 1);
-    assert_eq!(
-        obs.receive_instance(next.clone(), ttl, &membership)
-            .await
-            .unwrap(),
-        (false, true)
-    );
-    assert!(obs.worker_registry().await.unwrap().revision.is_none());
-    assert!(obs.worker_discovery().await.unwrap().workers.is_empty());
-    assert!(!store.snapshot("contract").await.unwrap().nodes[0].ready);
-
-    // Even a caller with an earlier, conflict-free snapshot cannot commit.
-    let mut proposed = MemberRegistry::default();
-    proposed.register("w", None).unwrap();
-    assert_eq!(
-        store
-            .compare_member_registry("contract", None, &proposed, Some(&next))
-            .await
-            .unwrap(),
-        RegistryWrite::PreconditionFailed
-    );
-    harness.elapse(harness.lease_ttl()).await;
-    next.heartbeat_seq += 1;
-    assert_eq!(
-        obs.receive_instance(next.clone(), ttl, &membership)
-            .await
-            .unwrap(),
-        (true, true)
-    );
-    let view = obs.worker_discovery().await.unwrap();
-    assert_eq!(view.workers.len(), 1);
-    assert_eq!(
-        view.workers[0].state,
-        InstanceState::Serving {
-            instance_id: next.incarnation_id,
-            address: next.node.address,
-        }
-    );
-
-    // After registration, conflicting incarnations remain visible to clients.
-    assert!(!obs.report_instance(first, ttl).await.unwrap());
-    assert_eq!(
-        obs.worker_discovery().await.unwrap().workers[0].state,
-        InstanceState::Conflict
-    );
-}
-
 /// Shared persistent-membership contract, usable by real backend harnesses.
 pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &str) {
-    use super::registry::{change, MemberChange, RegistryWrite};
+    use super::registry::{change, MemberChange};
     use talon_core::worker_membership::{MemberRegistry, WorkerMember};
     let initial = store.member_registry(cluster).await.unwrap();
     assert!(initial.revision.is_none());
@@ -252,14 +202,12 @@ pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &s
         .unwrap()
         .revision
         .is_none());
-    let registered = change(store, cluster, registration.clone()).await.unwrap();
-    assert_eq!(
-        store
-            .compare_member_registry(cluster, None, &registered, Some(&status))
-            .await
-            .unwrap(),
-        RegistryWrite::RevisionMismatch
-    );
+    let (registered, applied) = change(store, cluster, registration.clone()).await.unwrap();
+    assert!(applied);
+    assert!(!store
+        .compare_member_registry(cluster, None, &registered, Some(&status))
+        .await
+        .unwrap());
     let old = store.member_registry(cluster).await.unwrap();
     change(
         store,
@@ -272,18 +220,15 @@ pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &s
     )
     .await
     .unwrap();
-    assert_eq!(
-        store
-            .compare_member_registry(
-                cluster,
-                old.revision.as_ref(),
-                &MemberRegistry::default(),
-                None
-            )
-            .await
-            .unwrap(),
-        RegistryWrite::RevisionMismatch
-    );
+    assert!(!store
+        .compare_member_registry(
+            cluster,
+            old.revision.as_ref(),
+            &MemberRegistry::default(),
+            None
+        )
+        .await
+        .unwrap());
     change(
         store,
         cluster,

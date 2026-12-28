@@ -35,11 +35,8 @@ pub(crate) fn decode(bytes: &[u8], backend: StateBackend) -> StateStoreResult<Me
     Ok(value)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegistryWrite {
-    Applied,
-    RevisionMismatch,
-    PreconditionFailed,
+pub(super) fn invalid_registration(backend: StateBackend) -> StateStoreError {
+    invalid(backend, "registration lease changed, expired or conflicted")
 }
 
 pub(crate) fn same_admission(previous: &NodeStatus, next: &NodeStatus) -> bool {
@@ -85,11 +82,12 @@ pub enum MemberChange<'a> {
     SetMember(WorkerMember),
 }
 
+/// Returns the current registry and whether this call wrote it.
 pub async fn change(
     store: &dyn ClusterStateStore,
     cluster: &str,
     change: MemberChange<'_>,
-) -> StateStoreResult<MemberRegistry> {
+) -> StateStoreResult<(MemberRegistry, bool)> {
     for _ in 0..32 {
         let snapshot = store.member_registry(cluster).await?;
         let mut value = snapshot.value;
@@ -100,7 +98,7 @@ pub async fn change(
                     .register(&status.node.id.0, zone.map(String::as_str))
                     .map_err(|detail| invalid(store.backend(), detail))?;
                 if !inserted {
-                    return Ok(value);
+                    return Ok((value, false));
                 }
                 (Some(*status), &status.node.id.0, zone, false)
             }
@@ -116,28 +114,19 @@ pub async fn change(
         };
         value.sort_members();
         encode(&value, store.backend())?;
-        match store
+        if store
             .compare_member_registry(cluster, snapshot.revision.as_ref(), &value, registration)
             .await?
         {
-            RegistryWrite::RevisionMismatch => continue,
-            RegistryWrite::PreconditionFailed => {
-                return Err(invalid(
-                    store.backend(),
-                    "registration lease changed, expired or conflicted",
-                ));
-            }
-            RegistryWrite::Applied => {
-                tracing::info!(
-                    cluster,
-                    worker_id,
-                    ?zone,
-                    retired,
-                    topology_token = value.topology_token(),
-                    "persistent membership changed"
-                );
-                return Ok(value);
-            }
+            tracing::info!(
+                cluster,
+                worker_id,
+                ?zone,
+                retired,
+                topology_token = value.topology_token(),
+                "persistent membership changed"
+            );
+            return Ok((value, true));
         }
     }
     Err(StateStoreError::Unavailable {
@@ -246,7 +235,7 @@ mod tests {
             .await
             .unwrap();
         let unchanged = change(&store, "c", registration.clone()).await.unwrap();
-        assert_eq!(unchanged, registered.value);
+        assert_eq!(unchanged, (registered.value, false));
         assert_eq!(
             store.member_registry("c").await.unwrap().revision,
             registered.revision
@@ -331,9 +320,10 @@ mod tests {
             .upsert_instance(status.clone(), Duration::from_secs(30))
             .await
             .unwrap();
-        let registry = change(&store, "contract", MemberChange::Register(&status))
+        let (registry, applied) = change(&store, "contract", MemberChange::Register(&status))
             .await
             .unwrap();
+        assert!(applied);
         let token = registry.topology_token();
         let view = WorkerDiscovery::retained(
             &registry,

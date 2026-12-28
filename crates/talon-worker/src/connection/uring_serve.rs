@@ -718,6 +718,11 @@ mod tests {
             assert_eq!(remaining.load(Ordering::Relaxed), 1);
             assert!(bind_ring(&addr, &remaining, &stop, &handler).is_err());
             assert_eq!(handler.listening.load(Ordering::Relaxed), 0);
+
+            stop.store(true, Ordering::Release);
+            let _last = bind_ring("127.0.0.1:0", &remaining, &stop, &handler).unwrap();
+            assert_eq!(remaining.load(Ordering::Relaxed), 0);
+            assert_eq!(handler.listening.load(Ordering::Relaxed), 0);
         });
     }
 
