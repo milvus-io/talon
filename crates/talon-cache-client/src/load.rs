@@ -1529,23 +1529,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_membership_change_invalidates_load_completion() {
-        let a = worker("a", Duration::from_millis(10), true).await;
-        let reader = reader("127.0.0.1:0".into(), std::slice::from_ref(&a.node));
+    async fn in_flight_loads_only_fail_when_zone_membership_changes() {
+        use talon_core::worker_membership::{InstanceState, MemberRegistry, WorkerDiscovery};
+
         let file = FileView {
             object: &object(),
             version: &Version::new("v1"),
             size: 8,
             block_size: 8,
         };
-        let (result, ()) = tokio::join!(
-            reader.load(&file, 100, &talon_core::NamespaceId::Unattributed),
-            async {
-                wait_for_requests(&a, 1).await;
-                install_membership(&reader, &[], std::time::Instant::now());
+        let namespace = talon_core::NamespaceId::Unattributed;
+        for (before, after, zone) in [(0, 8, "b"), (8, 9, "b"), (0, 1, "a")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let reader = reader("127.0.0.1:0".into(), &[]);
+            let pool = crate::ConnectionPool::new();
+            let install = |count| {
+                let mut registry = MemberRegistry::default();
+                registry.register("local", Some("a")).unwrap();
+                for i in 0..count {
+                    registry
+                        .register(&format!("worker-{i}"), Some(zone))
+                        .unwrap();
+                }
+                let mut view = WorkerDiscovery::retained(&registry, &[]);
+                view.zone_affinity = true;
+                view.client_zone = Some("a".into());
+                view.workers[0].state = InstanceState::Serving {
+                    instance_id: "local-instance".into(),
+                    address: listener.local_addr().unwrap().to_string(),
+                };
+                reader
+                    .membership
+                    .replace(view, std::time::Instant::now(), &pool)
+            };
+            let initial = install(before);
+            let respond = async {
+                // Hold both acknowledgements until the new view has been published.
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (id, request) = receive(&mut stream).await.unwrap();
+                    let reply = match request {
+                        ControlMessage::LoadBlock { .. } => ControlMessage::Ack {
+                            ok: true,
+                            detail: None,
+                        },
+                        ControlMessage::BatchLoad { .. } => {
+                            ControlMessage::BatchLoadResult { failures: vec![] }
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    replies.push((stream, codec::encode(id, &reply).unwrap()));
+                }
+                assert_ne!(initial.epoch, install(after).epoch);
+                for (mut stream, reply) in replies {
+                    stream.write_all(&reply).await.unwrap();
+                }
+            };
+            let (single, batch, ()) = tokio::join!(
+                reader.load(&file, 100, &namespace),
+                reader.batch_load(std::slice::from_ref(&file), 100, &namespace),
+                async {
+                    tokio::time::timeout(Duration::from_secs(5), respond)
+                        .await
+                        .unwrap()
+                }
+            );
+            if zone == "a" {
+                assert!(matches!(single, Err(LoadError::MembershipChanged)));
+                assert!(matches!(batch, Err(LoadError::Batch { source, .. })
+                    if matches!(*source, LoadError::MembershipChanged)));
+            } else {
+                let expected = LoadResult { size: 8, blocks: 1 };
+                assert_eq!(single.unwrap(), expected);
+                assert_eq!(batch.unwrap(), [expected]);
             }
-        );
-        assert!(matches!(result, Err(LoadError::MembershipChanged)));
+        }
     }
 
     #[tokio::test]

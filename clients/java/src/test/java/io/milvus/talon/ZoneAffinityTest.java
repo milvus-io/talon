@@ -4,7 +4,6 @@ import java.io.*;
 import java.net.*;
 import java.util.Arrays;
 import java.util.List;
-import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 
@@ -59,7 +58,64 @@ public final class ZoneAffinityTest {
             if (cluster.remoteHits.get() != 0) throw new AssertionError("recovery escaped local zone");
         }
         coordinatorPolicyRefresh();
+        placementReuse();
+        scalingDuringLoads();
         System.out.println("zone affinity: same-topology hints, in-flight LOAD, fail-closed routing and overrides passed");
+    }
+
+    private static void placementReuse() {
+        Placement.Table table = Placement.Table.forWorkerIds(List.of("a", "b"), null);
+        if (Placement.Table.forWorkerIds(List.of("b", "a", "b"), table) != table) {
+            throw new AssertionError("reordered or repeated worker IDs changed placement");
+        }
+        if (Placement.Table.forWorkerIds(List.of("a", "c"), table) == table) {
+            throw new AssertionError("worker replacement retained placement");
+        }
+    }
+
+    private static void scalingDuringLoads() throws Exception {
+        try (Cluster cluster = new Cluster(2, null)) {
+            cluster.topology = new Topology(0, false);
+            try (TalonClient client = cluster.client("a")) {
+                LoadRequest request = new LoadRequest("s3://bucket/key", "v", 8);
+                for (Topology next : List.of(new Topology(8, false), new Topology(9, false), new Topology(9, true))) {
+                    LoadGate gate = new LoadGate(new CountDownLatch(2), new CountDownLatch(1));
+                    cluster.loadGate = gate;
+                    var single = cluster.tasks.submit(() -> client.load(request, RequestOptions.INHERIT));
+                    var batch = cluster.tasks.submit(() -> client.batchLoad(List.of(request), RequestOptions.INHERIT));
+                    try {
+                        if (!gate.received().await(5, TimeUnit.SECONDS)) throw new AssertionError("loads did not reach Worker");
+                        cluster.topology = next;
+                        cluster.awaitRefresh();
+                    } finally {
+                        gate.acknowledge().countDown();
+                    }
+                    if (next.extraLocal()) {
+                        expectMembershipChange(single, false);
+                        expectMembershipChange(batch, true);
+                    } else {
+                        LoadResult expected = new LoadResult(8, 1);
+                        if (!expected.equals(single.get(5, TimeUnit.SECONDS))
+                                || !List.of(expected).equals(batch.get(5, TimeUnit.SECONDS))) {
+                            throw new AssertionError("remote scaling changed load results");
+                        }
+                    }
+                }
+                if (cluster.remoteHits.get() != 0) throw new AssertionError("LOAD escaped local zone");
+            }
+        }
+    }
+
+    private static void expectMembershipChange(Future<?> result, boolean batch) throws Exception {
+        try {
+            result.get(5, TimeUnit.SECONDS);
+            throw new AssertionError("local scaling did not invalidate load");
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            if (batch && cause instanceof BatchLoadException incomplete) cause = incomplete.getCause();
+            if (!(cause instanceof TalonException error) || error.code() != TalonException.Code.UNAVAILABLE
+                    || !error.getMessage().contains("membership changed during load")) throw failure;
+        }
     }
 
     private static void coordinatorPolicyRefresh() throws Exception {
@@ -120,6 +176,7 @@ public final class ZoneAffinityTest {
     }
 
     record Routing(boolean affinity, String zone) {}
+    record Topology(int remoteCount, boolean extraLocal) {}
     record LoadGate(CountDownLatch received, CountDownLatch acknowledge) {}
 
     static final class Cluster implements AutoCloseable {
@@ -133,6 +190,7 @@ public final class ZoneAffinityTest {
         final AtomicInteger discoveryRequests = new AtomicInteger();
         final AtomicReference<Routing> routing = new AtomicReference<>(new Routing(false, null));
         final TalonException.Code localError;
+        volatile Topology topology = new Topology(1, false);
         volatile LoadGate loadGate;
         Cluster(int state, TalonException.Code error) throws IOException {
             localState = new AtomicInteger(state); localError = error;
@@ -143,6 +201,9 @@ public final class ZoneAffinityTest {
         }
         void setRouting(Routing policy) throws InterruptedException {
             routing.set(policy);
+            awaitRefresh();
+        }
+        void awaitRefresh() throws InterruptedException {
             // A subsequent query starts only after the preceding reply has been installed.
             int target = discoveryRequests.get() + 2;
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -180,15 +241,20 @@ public final class ZoneAffinityTest {
                         }
                         discoveryRequests.incrementAndGet();
                         Routing policy = routing.get();
+                        Topology members = topology;
+                        int count = 1 + members.remoteCount() + (members.extraLocal() ? 1 : 0);
                         Bincode.Writer b = new Bincode.Writer().u16(7).variant(Messages.TAG_MEMBERSHIP_LIST)
-                                .u64(1).u64(2).u64(100).u8(policy.affinity() ? 1 : 0).u8(policy.zone() == null ? 0 : 1);
+                                .u64(count).u64(2).u64(100).u8(policy.affinity() ? 1 : 0).u8(policy.zone() == null ? 0 : 1);
                         if (policy.zone() != null) b.string(policy.zone());
-                        b.u64(2);
+                        b.u64(count);
                         int state = localState.get();
                         b.string("local").u8(1).string("a").u8(0).variant(state);
                         if (state == 2) b.string("local-instance").string(address(local));
-                        b.string("remote").u8(1).string("b").u8(0).variant(2)
-                                .string("remote-instance").string(address(remote));
+                        if (members.extraLocal()) b.string("local-2").u8(1).string("a").u8(0).variant(0);
+                        for (int i = 0; i < members.remoteCount(); i++) {
+                            b.string("remote-" + i).u8(1).string("b").u8(0).variant(2)
+                                    .string("remote-instance-" + i).string(address(remote));
+                        }
                         response = b.toBytes();
                     } else {
                         (kind == 1 ? localHits : remoteHits).incrementAndGet();

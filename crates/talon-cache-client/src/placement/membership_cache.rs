@@ -125,8 +125,8 @@ impl MembershipCache {
         // Discovery has a single background publisher.
         let previous = self.last_published();
         let old = previous.as_ref().map(|entry| &entry.snapshot);
-        // A zone hint only changes ownership when affinity is active. LOAD
-        // uses placement identity to detect a topology change during an ACK.
+        // LOAD tracks placement identity. The cluster token also covers workers
+        // outside the effective zone, so a changed token alone cannot invalidate it.
         let placement = match previous.as_ref() {
             Some(entry)
                 if entry.snapshot.epoch == view.topology_token
@@ -137,7 +137,7 @@ impl MembershipCache {
                 entry.snapshot.placement.clone()
             }
             _ => {
-                let nodes: Vec<_> = view
+                let mut ids: Vec<_> = view
                     .workers
                     .iter()
                     .filter(|worker| {
@@ -147,13 +147,30 @@ impl MembershipCache {
                                 .as_ref()
                                 .is_some_and(|zone| Some(zone) == worker.member.zone.as_ref())
                     })
-                    .map(|worker| NodeInfo {
-                        id: talon_core::NodeId::new(worker.member.worker_id.clone()),
-                        address: String::new(),
-                        role: talon_core::NodeRole::Worker,
-                    })
+                    .map(|worker| worker.member.worker_id.as_str())
                     .collect();
-                Arc::new(CachePlacementTable::new(&nodes))
+                ids.sort_unstable();
+                ids.dedup();
+                if let Some(snapshot) = old.filter(|snapshot| {
+                    snapshot
+                        .placement
+                        .workers()
+                        .iter()
+                        .map(|node| node.id.0.as_str())
+                        .eq(ids.iter().copied())
+                }) {
+                    snapshot.placement.clone()
+                } else {
+                    let nodes: Vec<_> = ids
+                        .into_iter()
+                        .map(|id| NodeInfo {
+                            id: talon_core::NodeId::new(id),
+                            address: String::new(),
+                            role: talon_core::NodeRole::Worker,
+                        })
+                        .collect();
+                    Arc::new(CachePlacementTable::new(&nodes))
+                }
             }
         };
         let mut instances = HashMap::new();
@@ -380,6 +397,80 @@ mod tests {
             assert_eq!(
                 snapshot.placement.workers().len(),
                 if enabled { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn remote_changes_publish_fresh_discovery_without_replacing_local_placement() {
+        let cache = MembershipCache::new(500);
+        let pool = crate::ConnectionPool::new();
+        let now = Instant::now();
+        let mut local = view(&[Some("a"), Some("a")]);
+        let first = cache.replace(local.clone(), now, &pool);
+        local.zone_affinity = true;
+        local.client_zone = Some("a".into());
+        let scoped = cache.replace(local.clone(), now, &pool);
+        assert!(Arc::ptr_eq(&first.placement, &scoped.placement));
+        assert_eq!(
+            cache.last_published().unwrap().effective_zone,
+            EffectiveZone {
+                zone: Some("a".into()),
+                affinity: true,
+            }
+        );
+
+        let mut expanded = view(&[Some("a"), Some("a"), Some("b")]);
+        expanded.zone_affinity = true;
+        expanded.client_zone = Some("a".into());
+        expanded.workers.reverse();
+        let epoch = expanded.topology_token;
+        let later = now + Duration::from_secs(1);
+        let added = cache.replace(expanded, later, &pool);
+        assert_ne!(added.epoch, scoped.epoch);
+        assert_eq!(added.epoch, epoch);
+        assert!(Arc::ptr_eq(&scoped.placement, &added.placement));
+        assert_eq!(added.instances["w2"].0, "w2-instance");
+        assert_eq!(added.zones_by_address["w2:7001"], "b");
+        assert_eq!(added.valid_until, later + Duration::from_millis(500));
+
+        let removed = cache.replace(local, later, &pool);
+        assert!(Arc::ptr_eq(&added.placement, &removed.placement));
+        assert_eq!(removed.epoch, scoped.epoch);
+        assert!(!removed.instances.contains_key("w2"));
+        assert!(!removed.zones_by_address.contains_key("w2:7001"));
+    }
+
+    #[test]
+    fn placement_tracks_additions_removals_and_retirements_in_scope() {
+        let pool = crate::ConnectionPool::new();
+        for (affinity, zone, changes) in [(true, "a", true), (true, "b", false), (false, "b", true)]
+        {
+            let cache = MembershipCache::new(500).with_zone_affinity(Some("a".into()), affinity);
+            let install = |registry: &MemberRegistry| {
+                cache.replace(
+                    WorkerDiscovery::retained(registry, &[]),
+                    Instant::now(),
+                    &pool,
+                )
+            };
+            let mut registry = MemberRegistry::default();
+            registry.register("first", Some("a")).unwrap();
+            let initial = install(&registry);
+            registry.register("second", Some(zone)).unwrap();
+            let added = install(&registry);
+            assert_eq!(!Arc::ptr_eq(&initial.placement, &added.placement), changes);
+            registry.members[1].retired = true;
+            let retired = install(&registry);
+            assert_ne!(added.epoch, retired.epoch);
+            assert_eq!(!Arc::ptr_eq(&added.placement, &retired.placement), changes);
+            registry.members[1].retired = false;
+            let restored = install(&registry);
+            registry.members.pop();
+            let removed = install(&registry);
+            assert_eq!(
+                !Arc::ptr_eq(&restored.placement, &removed.placement),
+                changes
             );
         }
     }
