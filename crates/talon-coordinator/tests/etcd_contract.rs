@@ -56,24 +56,40 @@ fn unique_prefix() -> String {
     format!("/talon-test/{}-{nanos}-{seq}", process::id())
 }
 
-#[tokio::test]
-async fn etcd_backend_passes_store_contract() {
+async fn etcd_harness() -> Option<EtcdHarness> {
     let Ok(endpoint) = std::env::var("TALON_ETCD_TEST_ENDPOINT") else {
         eprintln!("skipping etcd contract test: TALON_ETCD_TEST_ENDPOINT is not set");
-        return;
+        return None;
     };
-
     let client = Client::connect([endpoint], None)
         .await
         .expect("connect to ephemeral etcd");
-    let prefix = unique_prefix();
-    let store = EtcdStateStore::from_client(client, prefix, Duration::from_secs(5))
+    let store = EtcdStateStore::from_client(client, unique_prefix(), Duration::from_secs(5))
         .expect("construct etcd store");
-
-    talon_coordinator::state_store::testkit::assert_registry_contract(&store, "contract").await;
-    let harness = EtcdHarness {
+    Some(EtcdHarness {
         store: Arc::new(store),
+    })
+}
+
+#[tokio::test]
+async fn orphaned_lease_delays_registration() {
+    let Some(harness) = etcd_harness().await else {
+        return;
     };
+    talon_coordinator::state_store::testkit::assert_orphaned_lease_delays_registration(&harness)
+        .await;
+}
+
+#[tokio::test]
+async fn etcd_backend_passes_store_contract() {
+    let Some(harness) = etcd_harness().await else {
+        return;
+    };
+    talon_coordinator::state_store::testkit::assert_registry_contract(
+        harness.store.as_ref(),
+        "contract",
+    )
+    .await;
     assert_store_contract(&harness).await;
     assert!(
         harness

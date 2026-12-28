@@ -119,6 +119,7 @@ pub fn resolve_ring_count(configured: usize) -> usize {
 pub trait RingHandler: Clone + 'static {
     /// Stop new requests and wake idle connections before joining ring threads.
     fn begin_shutdown(&self) {}
+    /// Called on the last ring to bind, once all listeners are available.
     fn listening(&self) {}
     /// Serve one accepted connection to completion.
     fn handle(
@@ -170,6 +171,22 @@ async fn accept_until_stopped(
             Err(_) => {}
         }
     }
+}
+
+fn bind_ring(
+    addr: &str,
+    remaining: &std::sync::atomic::AtomicUsize,
+    stop: &std::sync::atomic::AtomicBool,
+    handler: &impl RingHandler,
+) -> std::io::Result<monoio::net::TcpListener> {
+    use std::sync::atomic::Ordering;
+    // ListenerConfig enables SO_REUSEPORT so every ring can bind the same address.
+    let listener =
+        monoio::net::TcpListener::bind_with_config(addr, &monoio::net::ListenerConfig::default())?;
+    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 && !stop.load(Ordering::Acquire) {
+        handler.listening();
+    }
+    Ok(listener)
 }
 
 /// Run the data plane on `rings` io_uring rings bound to `addr`.
@@ -232,7 +249,9 @@ pub fn serve_with_shutdown<H>(
 where
     H: RingHandler + Send,
 {
-    let ready = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let remaining = Arc::new(AtomicUsize::new(rings));
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let mut threads = Vec::with_capacity(rings);
 
     // Resolved once: every ring pins into this set. Fewer allowed CPUs than
@@ -253,7 +272,8 @@ where
         let addr = addr.clone();
         let admission = admission.clone();
         let handler = handler.clone();
-        let ready = Arc::clone(&ready);
+        let remaining = Arc::clone(&remaining);
+        let errors = Arc::clone(&errors);
         let tokio_handle = tokio_handle.clone();
         let allowed = Arc::clone(&allowed);
         let stop = Arc::clone(&stop);
@@ -310,26 +330,21 @@ where
                     Ok(rt) => rt,
                     Err(e) => {
                         stop.store(true, std::sync::atomic::Ordering::Release);
-                        ready.lock().unwrap().push(format!("ring {ring_id}: {e}"));
+                        errors.lock().unwrap().push(format!("ring {ring_id}: {e}"));
                         return;
                     }
                 };
 
                 rt.block_on(async move {
                     let local_tasks = talon_uring::LocalRing::enter_with_id(ring_id);
-                    // SO_REUSEPORT is default-true in ListenerConfig: every ring
-                    // binds the same address and the kernel spreads accepts.
-                    let cfg = monoio::net::ListenerConfig::default();
-                    let listener =
-                        match monoio::net::TcpListener::bind_with_config(addr.as_str(), &cfg) {
-                            Ok(l) => l,
-                            Err(e) => {
-                                stop.store(true, std::sync::atomic::Ordering::Release);
-                                ready.lock().unwrap().push(format!("ring {ring_id}: {e}"));
-                                return;
-                            }
-                        };
-                    handler.listening();
+                    let listener = match bind_ring(&addr, &remaining, &stop, &handler) {
+                        Ok(listener) => listener,
+                        Err(e) => {
+                            stop.store(true, Ordering::Release);
+                            errors.lock().unwrap().push(format!("ring {ring_id}: {e}"));
+                            return;
+                        }
+                    };
                     tracing::info!(ring = ring_id, %addr, "data-plane ring listening");
 
                     let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -399,7 +414,7 @@ where
     if panicked {
         anyhow::bail!("data-plane ring panicked");
     }
-    let errors = ready.lock().unwrap();
+    let errors = errors.lock().unwrap();
     if !errors.is_empty() {
         anyhow::bail!("data-plane ring startup failed: {}", errors.join("; "));
     }
@@ -635,13 +650,18 @@ mod tests {
 
     /// Echo handler that records which OS thread served each connection and
     /// counts connections through shared state.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct EchoHandler {
+        listening: Arc<AtomicUsize>,
         served: Arc<AtomicUsize>,
         threads: Arc<Mutex<HashSet<std::thread::ThreadId>>>,
     }
 
     impl RingHandler for EchoHandler {
+        fn listening(&self) {
+            self.listening.fetch_add(1, Ordering::Relaxed);
+        }
+
         async fn handle(&self, mut stream: monoio::net::TcpStream) -> anyhow::Result<()> {
             self.threads
                 .lock()
@@ -683,6 +703,40 @@ mod tests {
         out
     }
 
+    #[test]
+    fn partial_ring_bind_failure_does_not_publish_readiness() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        let handler = EchoHandler::default();
+        let remaining = AtomicUsize::new(2);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut rt = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _first = bind_ring("127.0.0.1:0", &remaining, &stop, &handler).unwrap();
+            assert_eq!(remaining.load(Ordering::Relaxed), 1);
+            assert!(bind_ring(&addr, &remaining, &stop, &handler).is_err());
+            assert_eq!(handler.listening.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn failed_ring_startup_does_not_publish_readiness() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler = EchoHandler::default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = serve(
+            occupied.local_addr().unwrap().to_string(),
+            2,
+            admission(2),
+            handler.clone(),
+            rt.handle().clone(),
+        );
+        assert!(result.is_err());
+        assert_eq!(handler.listening.load(Ordering::Relaxed), 0);
+    }
+
     /// Several rings bind the same port via SO_REUSEPORT, serve real traffic,
     /// and share state through an Arc — the shape the data plane relies on.
     #[test]
@@ -692,12 +746,8 @@ mod tests {
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
 
-        let served = Arc::new(AtomicUsize::new(0));
-        let threads = Arc::new(Mutex::new(HashSet::new()));
-        let handler = EchoHandler {
-            served: Arc::clone(&served),
-            threads: Arc::clone(&threads),
-        };
+        let handler = EchoHandler::default();
+        let counters = handler.clone();
 
         let serve_addr = addr.clone();
         std::thread::spawn(move || {
@@ -705,26 +755,19 @@ mod tests {
             let _ = serve(serve_addr, 4, admission(128), handler, rt.handle().clone());
         });
 
-        // Wait for at least one ring to bind.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if std::net::TcpStream::connect(&addr).is_ok() {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "rings never bound");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        await_count(&counters.listening, 1);
 
         for _ in 0..40 {
             assert_eq!(client_roundtrip(&addr, b"ping"), b"ping");
         }
 
-        await_count(&served, 40);
+        await_count(&counters.served, 40);
+        assert_eq!(counters.listening.load(Ordering::Relaxed), 1);
         // The kernel hashes by 4-tuple, so distribution is not guaranteed to be
         // even — but with 40 distinct ephemeral ports across 4 rings it must
         // land on more than one thread. This is what proves the accepts really
         // are being spread rather than all handled by one ring.
-        let distinct = threads.lock().unwrap().len();
+        let distinct = counters.threads.lock().unwrap().len();
         assert!(
             distinct > 1,
             "expected multiple rings to serve, got {distinct}"
@@ -742,7 +785,7 @@ mod tests {
         let served = Arc::new(AtomicUsize::new(0));
         let handler = EchoHandler {
             served: Arc::clone(&served),
-            threads: Arc::new(Mutex::new(HashSet::new())),
+            ..Default::default()
         };
         let serve_addr = addr.clone();
         std::thread::spawn(move || {

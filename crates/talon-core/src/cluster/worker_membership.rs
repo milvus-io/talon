@@ -178,24 +178,30 @@ pub struct WorkerDiscovery {
     pub workers: Vec<DiscoveredWorker>,
 }
 impl WorkerDiscovery {
+    /// Local eligibility, before checking membership, zone and conflicting leases.
+    pub fn is_serving_candidate(instance: &crate::NodeStatus) -> bool {
+        instance.node.role == crate::NodeRole::Worker
+            && instance.ready
+            && instance.health == crate::NodeHealth::Healthy
+    }
+
     pub fn retained(registry: &MemberRegistry, instances: &[crate::NodeStatus]) -> Self {
         // Scan leases once. None records a conflict permanently for this
         // observation, so a third candidate cannot accidentally restore service.
-        let mut candidates = std::collections::HashMap::<&str, Option<&crate::NodeStatus>>::new();
-        for instance in instances.iter().filter(|instance| {
-            instance.node.role == crate::NodeRole::Worker
-                && instance.ready
-                && instance.health == crate::NodeHealth::Healthy
-        }) {
+        // A zone change can race lease publication. Only leases matching the
+        // observed registry may serve or conflict with a current instance.
+        let mut candidates = std::collections::HashMap::new();
+        for instance in instances.iter().filter(|s| Self::is_serving_candidate(s)) {
+            let zone = instance.labels.get(crate::NODE_ZONE_LABEL);
             candidates
-                .entry(instance.node.id.0.as_str())
+                .entry((&instance.node.id.0, zone))
                 .and_modify(|candidate| *candidate = None)
                 .or_insert(Some(instance));
         }
         let mut workers: Vec<_> = registry
             .active_members()
             .map(|member| {
-                let state = match candidates.get(member.worker_id.as_str()) {
+                let state = match candidates.get(&(&member.worker_id, member.zone.as_ref())) {
                     None => InstanceState::Offline,
                     Some(Some(instance)) => InstanceState::Serving {
                         instance_id: instance.incarnation_id.clone(),
@@ -294,6 +300,12 @@ mod tests {
         unhealthy.health = crate::NodeHealth::Unhealthy;
         let mut coordinator = status("serving", "coordinator");
         coordinator.node.role = crate::NodeRole::Coordinator;
+        let mut wrong_zone = status("serving", "old-zone");
+        wrong_zone
+            .labels
+            .insert(crate::NODE_ZONE_LABEL.into(), "old".into());
+        let mut moved = wrong_zone.clone();
+        moved.node.id = crate::NodeId::new("offline");
         let mut instances = vec![
             status("conflict", "one"),
             status("conflict", "two"),
@@ -304,6 +316,8 @@ mod tests {
             not_ready,
             unhealthy,
             coordinator,
+            wrong_zone,
+            moved,
         ];
         let view = WorkerDiscovery::retained(&registry, &instances);
         assert_eq!(view.valid_for_ms, 30_000);

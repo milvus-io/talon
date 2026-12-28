@@ -17,12 +17,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use etcd_client::{
     Certificate, Client, Compare, CompareOp, ConnectOptions, EventType, GetOptions, Identity,
-    PutOptions, TlsOptions, Txn, TxnOp, WatchOptions, WatchStream,
+    PutOptions, TlsOptions, Txn, TxnOp, TxnOpResponse, WatchOptions, WatchStream,
 };
 use serde::Deserialize;
 use talon_core::{NodeId, NodeRole, NodeStatus};
 use tokio::time::timeout;
 
+use super::registry::{permits_registration, RegistryWrite};
 use super::{
     BackendHealth, ClusterSnapshot, ClusterStateStore, ClusterStateWatch, NodeEvent, NodeEventKind,
     StateBackend, StateStoreError, StateStoreResult, StoreRevision, WriteDisposition, WriteResult,
@@ -257,6 +258,49 @@ impl EtcdStateStore {
         )
     }
 
+    async fn registration_conditions(
+        &self,
+        cluster: &str,
+        status: &NodeStatus,
+    ) -> StateStoreResult<Option<[Compare; 2]>> {
+        let key = self.instance_store().node_key(status);
+        // instance_key length-prefixes the worker ID, so this range contains
+        // exactly its incarnations, even when worker IDs share a prefix.
+        let prefix = key
+            .strip_suffix(&status.incarnation_id)
+            .expect("instance key suffix");
+        let mut client = self.client.clone();
+        let response = self
+            .with_timeout(client.get(prefix, Some(GetOptions::new().with_prefix())))
+            .await?;
+        let mut own_revision = None;
+        let mut live = Vec::with_capacity(response.kvs().len());
+        for kv in response.kvs() {
+            let stored = decode_status(kv.value())?;
+            if kv.key() == key.as_bytes()
+                && kv.lease() != 0
+                && super::registry::matches_heartbeat(&stored, status)
+            {
+                own_revision = Some(kv.mod_revision());
+            }
+            live.push(stored);
+        }
+        let Some(own_revision) = own_revision else {
+            return Ok(None);
+        };
+        if !permits_registration(cluster, &live, status) {
+            return Ok(None);
+        }
+        let revision = response.header().map(|h| h.revision()).unwrap_or_default();
+        // The point comparison also catches expiry. The range comparison
+        // fences new or updated siblings after this linearizable read.
+        Ok(Some([
+            Compare::mod_revision(key.as_bytes(), CompareOp::Equal, own_revision),
+            Compare::mod_revision(prefix, CompareOp::Less, revision.saturating_add(1))
+                .with_prefix(),
+        ]))
+    }
+
     async fn with_timeout<T, F>(&self, future: F) -> StateStoreResult<T>
     where
         F: std::future::Future<Output = Result<T, etcd_client::Error>>,
@@ -311,7 +355,8 @@ impl ClusterStateStore for EtcdStateStore {
         cluster: &str,
         expected: Option<&StoreRevision>,
         value: &talon_core::worker_membership::MemberRegistry,
-    ) -> StateStoreResult<bool> {
+        registration: Option<&NodeStatus>,
+    ) -> StateStoreResult<RegistryWrite> {
         let bytes = super::registry::encode(value, self.backend())?;
         let key = format!("{}/member-registry/{}", self.prefix, hex_component(cluster));
         let compare = match expected {
@@ -320,16 +365,39 @@ impl ClusterStateStore for EtcdStateStore {
         };
         let mut client = self.client.clone();
         // Intentionally no lease: process expiration cannot delete membership.
-        let response = self
-            .with_timeout(
-                client.txn(
-                    Txn::new()
-                        .when(vec![compare])
-                        .and_then(vec![TxnOp::put(key, bytes, None)]),
-                ),
-            )
-            .await?;
-        Ok(response.succeeded())
+        let write = Txn::new()
+            .when(vec![compare])
+            .and_then(vec![TxnOp::put(key, bytes, None)]);
+        let applied = if let Some(status) = registration {
+            let Some(conditions) = self.registration_conditions(cluster, status).await? else {
+                return Ok(RegistryWrite::PreconditionFailed);
+            };
+            // Keep the registry CAS nested so the same atomic response tells
+            // us whether the lease precondition or only the registry changed.
+            let guarded = Txn::new()
+                .when(conditions)
+                .and_then(vec![TxnOp::txn(write)]);
+            let response = self.with_timeout(client.txn(guarded)).await?;
+            if !response.succeeded() {
+                return Ok(RegistryWrite::PreconditionFailed);
+            }
+            match response.op_responses().first() {
+                Some(TxnOpResponse::Txn(result)) => result.succeeded(),
+                _ => {
+                    return Err(StateStoreError::Unavailable {
+                        backend: REVISION_BACKEND,
+                        detail: "missing member registry transaction result".into(),
+                    })
+                }
+            }
+        } else {
+            self.with_timeout(client.txn(write)).await?.succeeded()
+        };
+        Ok(if applied {
+            RegistryWrite::Applied
+        } else {
+            RegistryWrite::RevisionMismatch
+        })
     }
 
     async fn upsert_node(
@@ -823,6 +891,61 @@ fn hex_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registration_range_fences_concurrent_incarnations() {
+        use crate::state_store::testkit::worker_status;
+        let Ok(endpoint) = std::env::var("TALON_ETCD_TEST_ENDPOINT") else {
+            eprintln!("skipping etcd registration race: TALON_ETCD_TEST_ENDPOINT is not set");
+            return;
+        };
+        let mut client = Client::connect([endpoint], None).await.unwrap();
+        let prefix = format!(
+            "/talon-test/registration-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let store =
+            EtcdStateStore::from_client(client.clone(), prefix, Duration::from_secs(5)).unwrap();
+        let ttl = Duration::from_secs(30);
+        let status = worker_status("w", "inc-1", 1);
+        store.upsert_instance(status.clone(), ttl).await.unwrap();
+        let conditions = store
+            .registration_conditions("contract", &status)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .upsert_instance(worker_status("w2", "inc-1", 1), ttl)
+            .await
+            .unwrap();
+        assert!(client
+            .txn(Txn::new().when(conditions.clone()))
+            .await
+            .unwrap()
+            .succeeded());
+        let mut other = worker_status("w", "inc-2", 1);
+        other.ready = false;
+        store.upsert_instance(other.clone(), ttl).await.unwrap();
+        assert!(!client
+            .txn(Txn::new().when(conditions))
+            .await
+            .unwrap()
+            .succeeded());
+        let conditions = store
+            .registration_conditions("contract", &status)
+            .await
+            .unwrap()
+            .unwrap();
+        other.ready = true;
+        other.heartbeat_seq += 1;
+        store.upsert_instance(other, ttl).await.unwrap();
+        assert!(!client
+            .txn(Txn::new().when(conditions))
+            .await
+            .unwrap()
+            .succeeded());
+    }
 
     #[test]
     fn lease_ttl_rounds_up_to_whole_seconds() {

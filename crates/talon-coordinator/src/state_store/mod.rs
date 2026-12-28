@@ -214,13 +214,17 @@ pub trait ClusterStateStore: Send + Sync {
     }
 
     /// Compare and swap the complete resource using an opaque backend revision.
-    /// `None` requires absence. False means another writer won; never overwrite it.
+    /// `None` requires absence. First registration requires the matching lease
+    /// to be the sole serving candidate for its worker and zone. Only revision
+    /// mismatches may retry with the same report. Memory and etcd check both
+    /// atomically. Kubernetes rechecks the Leases just before writing the ConfigMap.
     async fn compare_member_registry(
         &self,
         _cluster: &str,
         _expected: Option<&StoreRevision>,
         _value: &talon_core::worker_membership::MemberRegistry,
-    ) -> StateStoreResult<bool> {
+        _registration: Option<&NodeStatus>,
+    ) -> StateStoreResult<registry::RegistryWrite> {
         Err(registry::invalid(
             self.backend(),
             "member registry unsupported",

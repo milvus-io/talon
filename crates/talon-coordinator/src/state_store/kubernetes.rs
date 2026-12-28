@@ -38,6 +38,7 @@ use serde::Deserialize;
 use talon_core::{NodeId, NodeStatus};
 use tokio::time::timeout;
 
+use super::registry::{permits_registration, RegistryWrite};
 use super::{
     BackendHealth, ClusterSnapshot, ClusterStateStore, ClusterStateWatch, NodeEvent, NodeEventKind,
     StateBackend, StateStoreError, StateStoreResult, StoreRevision, WriteDisposition, WriteResult,
@@ -307,7 +308,8 @@ impl ClusterStateStore for KubernetesStateStore {
         cluster: &str,
         expected: Option<&StoreRevision>,
         value: &talon_core::worker_membership::MemberRegistry,
-    ) -> StateStoreResult<bool> {
+        registration: Option<&NodeStatus>,
+    ) -> StateStoreResult<RegistryWrite> {
         if cluster != self.cluster_id {
             return Err(super::registry::invalid(
                 BACKEND,
@@ -341,6 +343,22 @@ impl ClusterStateStore for KubernetesStateStore {
             )])),
             ..Default::default()
         };
+        // Kubernetes cannot transact across Leases and a ConfigMap. List
+        // immediately before the write, without snapshot cleanup in between.
+        if let Some(status) = registration {
+            let selector = format!(
+                "{},{}={}",
+                self.instance_store().selector(),
+                label_node(),
+                sanitize_label(&status.node.id.0)
+            );
+            let leases = self
+                .with_timeout(self.api.list(&ListParams::default().labels(&selector)))
+                .await?;
+            if !leases_permit_registration(cluster, &leases.items, status, now_unix_ms())? {
+                return Ok(RegistryWrite::PreconditionFailed);
+            }
+        }
         let result = tokio::time::timeout(self.request_timeout, async {
             if expected.is_some() {
                 self.registry_api
@@ -355,8 +373,8 @@ impl ClusterStateStore for KubernetesStateStore {
         .await
         .map_err(|_| StateStoreError::Timeout { backend: BACKEND })?;
         match result {
-            Ok(_) => Ok(true),
-            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
+            Ok(_) => Ok(RegistryWrite::Applied),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(RegistryWrite::RevisionMismatch),
             Err(e) => Err(map_kube_error(e)),
         }
     }
@@ -737,6 +755,26 @@ fn decode_status(lease: &Lease) -> StateStoreResult<Option<NodeStatus>> {
         })
 }
 
+fn leases_permit_registration(
+    cluster: &str,
+    leases: &[Lease],
+    expected: &NodeStatus,
+    now: u64,
+) -> StateStoreResult<bool> {
+    let name = lease_name(cluster, "worker-instance", &super::instance_key(expected));
+    let mut own = false;
+    let mut live = Vec::new();
+    for lease in leases.iter().filter(|lease| !lease_expired(lease, now)) {
+        if let Some(stored) = decode_status(lease)? {
+            if lease.metadata.name.as_ref() == Some(&name) {
+                own = super::registry::matches_heartbeat(&stored, expected);
+            }
+            live.push(stored);
+        }
+    }
+    Ok(own && permits_registration(cluster, &live, expected))
+}
+
 /// Whether a Lease is past `renewTime + leaseDurationSeconds + grace`.
 ///
 /// Kubernetes has no server-side Lease expiry, so each coordinator judges expiry
@@ -914,6 +952,40 @@ mod tests {
             lease_ttl_to_seconds(Duration::ZERO),
             Err(StateStoreError::InvalidLeaseTtl(_))
         ));
+    }
+
+    #[test]
+    fn registration_requires_own_live_lease_without_a_competitor() {
+        use crate::state_store::testkit::worker_status;
+        use k8s_openapi::chrono::TimeZone;
+        let lease = |status: &NodeStatus, seconds| Lease {
+            metadata: ObjectMeta {
+                name: Some(lease_name(
+                    "contract",
+                    "worker-instance",
+                    &super::super::instance_key(status),
+                )),
+                annotations: Some(BTreeMap::from([(
+                    annotation_status(),
+                    serde_json::to_string(status).unwrap(),
+                )])),
+                ..Default::default()
+            },
+            spec: Some(LeaseSpec {
+                renew_time: Some(MicroTime(Utc.timestamp_millis_opt(0).single().unwrap())),
+                lease_duration_seconds: Some(seconds),
+                ..Default::default()
+            }),
+        };
+        let status = worker_status("w", "inc-2", 1);
+        let mut leases = [
+            lease(&worker_status("w", "inc-1", 1), 1),
+            lease(&status, 10),
+        ];
+        assert!(!leases_permit_registration("contract", &leases, &status, 1_250).unwrap());
+        assert!(leases_permit_registration("contract", &leases, &status, 1_251).unwrap());
+        leases[1].metadata.name = Some("other".into());
+        assert!(!leases_permit_registration("contract", &leases, &status, 1_251).unwrap());
     }
 
     #[test]

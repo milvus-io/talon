@@ -640,6 +640,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unregistered_worker_is_visible_to_management_without_a_serving_grant() {
+        let state = state_with_workers(0).await;
+        let mut status = worker("w00", 1000, 100, 10);
+        status.health = NodeHealth::Degraded;
+        assert!(!state
+            .report_instance(status, Duration::from_secs(30))
+            .await
+            .unwrap());
+        assert!(state.worker_discovery().await.unwrap().workers.is_empty());
+        let (code, nodes) = get(state, "/api/v1/nodes?role=worker").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(nodes["total"], 1);
+        assert_eq!(nodes["nodes"][0]["node_id"], "w00");
+        assert_eq!(nodes["nodes"][0]["ready"], false);
+    }
+
+    #[tokio::test]
     async fn instance_heartbeats_keep_management_visible_past_initial_lease_expiry() {
         use crate::ClusterStateStore;
         use std::sync::atomic::{AtomicU64, Ordering};
