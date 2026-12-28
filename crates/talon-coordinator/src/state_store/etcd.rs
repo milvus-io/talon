@@ -23,6 +23,7 @@ use serde::Deserialize;
 use talon_core::{NodeId, NodeRole, NodeStatus};
 use tokio::time::timeout;
 
+use super::registry::{invalid_registration, permits_registration};
 use super::{
     BackendHealth, ClusterSnapshot, ClusterStateStore, ClusterStateWatch, NodeEvent, NodeEventKind,
     StateBackend, StateStoreError, StateStoreResult, StoreRevision, WriteDisposition, WriteResult,
@@ -165,6 +166,8 @@ impl EtcdConfig {
 pub struct EtcdStateStore {
     client: Client,
     instance_records: bool,
+    #[cfg(feature = "state-store-testkit")]
+    registration_pause: super::testkit::Pause,
     prefix: String,
     request_timeout: Duration,
 }
@@ -203,6 +206,8 @@ impl EtcdStateStore {
 
         Ok(Self {
             client,
+            #[cfg(feature = "state-store-testkit")]
+            registration_pause: Default::default(),
             instance_records: false,
             prefix: config.normalized_prefix(),
             request_timeout,
@@ -217,6 +222,8 @@ impl EtcdStateStore {
     ) -> StateStoreResult<Self> {
         Ok(Self {
             client,
+            #[cfg(feature = "state-store-testkit")]
+            registration_pause: Default::default(),
             instance_records: false,
             prefix: prefix.into().trim_end_matches('/').to_string(),
             request_timeout,
@@ -228,6 +235,8 @@ impl EtcdStateStore {
             client: self.client.clone(),
             prefix: format!("{}/instances", self.prefix),
             request_timeout: self.request_timeout,
+            #[cfg(feature = "state-store-testkit")]
+            registration_pause: Default::default(),
             instance_records: true,
         }
     }
@@ -255,6 +264,58 @@ impl EtcdStateStore {
             role_segment(role),
             node_id.0
         )
+    }
+
+    /// Pause after the next eligibility read, before the registry transaction.
+    #[cfg(feature = "state-store-testkit")]
+    #[doc(hidden)]
+    pub fn pause_next_registration(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.registration_pause.arm()
+    }
+
+    async fn registration_conditions(
+        &self,
+        cluster: &str,
+        status: &NodeStatus,
+    ) -> StateStoreResult<[Compare; 2]> {
+        let key = self.instance_store().node_key(status);
+        // instance_key length-prefixes the worker ID, so this range contains
+        // exactly its incarnations, even when worker IDs share a prefix.
+        let prefix = key
+            .strip_suffix(&status.incarnation_id)
+            .expect("instance key suffix");
+        let mut client = self.client.clone();
+        let response = self
+            .with_timeout(client.get(prefix, Some(GetOptions::new().with_prefix())))
+            .await?;
+        let mut own_revision = None;
+        let mut live = Vec::with_capacity(response.kvs().len());
+        for kv in response.kvs() {
+            let stored = decode_status(kv.value())?;
+            if kv.key() == key.as_bytes()
+                && kv.lease() != 0
+                && super::registry::matches_heartbeat(&stored, status)
+            {
+                own_revision = Some(kv.mod_revision());
+            }
+            live.push(stored);
+        }
+        let own_revision = own_revision
+            .filter(|_| permits_registration(cluster, &live, status))
+            .ok_or_else(|| invalid_registration(self.backend()))?;
+        let revision = response.header().map(|h| h.revision()).unwrap_or_default();
+        // The point comparison also catches expiry. The range comparison
+        // fences new or updated siblings after this linearizable read.
+        Ok([
+            Compare::mod_revision(key.as_bytes(), CompareOp::Equal, own_revision),
+            Compare::mod_revision(prefix, CompareOp::Less, revision.saturating_add(1))
+                .with_prefix(),
+        ])
     }
 
     async fn with_timeout<T, F>(&self, future: F) -> StateStoreResult<T>
@@ -311,6 +372,7 @@ impl ClusterStateStore for EtcdStateStore {
         cluster: &str,
         expected: Option<&StoreRevision>,
         value: &talon_core::worker_membership::MemberRegistry,
+        registration: Option<&NodeStatus>,
     ) -> StateStoreResult<bool> {
         let bytes = super::registry::encode(value, self.backend())?;
         let key = format!("{}/member-registry/{}", self.prefix, hex_component(cluster));
@@ -319,17 +381,23 @@ impl ClusterStateStore for EtcdStateStore {
             None => Compare::create_revision(key.clone(), CompareOp::Equal, 0),
         };
         let mut client = self.client.clone();
-        // Intentionally no lease: process expiration cannot delete membership.
-        let response = self
-            .with_timeout(
-                client.txn(
-                    Txn::new()
-                        .when(vec![compare])
-                        .and_then(vec![TxnOp::put(key, bytes, None)]),
-                ),
-            )
-            .await?;
-        Ok(response.succeeded())
+        let mut conditions = vec![compare];
+        if let Some(status) = registration {
+            conditions.extend(self.registration_conditions(cluster, status).await?);
+            #[cfg(feature = "state-store-testkit")]
+            self.registration_pause.wait().await;
+        }
+        let write = Txn::new()
+            .when(conditions)
+            .and_then(vec![TxnOp::put(key, bytes, None)]);
+        let applied = self.with_timeout(client.txn(write)).await?.succeeded();
+        if !applied {
+            // Distinguish lost eligibility from contention even on the last CAS.
+            if let Some(status) = registration {
+                self.registration_conditions(cluster, status).await?;
+            }
+        }
+        Ok(applied)
     }
 
     async fn upsert_node(
@@ -491,7 +559,10 @@ impl ClusterStateStore for EtcdStateStore {
             .unwrap_or_default();
         let mut nodes = Vec::with_capacity(response.kvs().len());
         for kv in response.kvs() {
-            nodes.push(decode_status(kv.value())?);
+            let status = decode_status(kv.value())?;
+            if status.cluster_id == cluster_id {
+                nodes.push(status);
+            }
         }
         nodes.sort_by(|a, b| a.node.id.0.cmp(&b.node.id.0));
         Ok(ClusterSnapshot {

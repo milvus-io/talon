@@ -1610,6 +1610,38 @@ async fn instance_ack_publishes_local_membership_without_a_reconcile_tick() {
         .labels
         .insert(talon_core::NODE_ZONE_LABEL.into(), "zone-a".into());
 
+    for (ready, health) in [(false, NodeHealth::Healthy), (true, NodeHealth::Unhealthy)] {
+        status.ready = ready;
+        status.health = health;
+        assert!(matches!(
+            coordinator
+                .dispatch(ControlMessage::NodeStatusHeartbeat {
+                    status: Box::new(status.clone()),
+                })
+                .await,
+            ControlMessage::NodeStatusAck {
+                accepted: true,
+                serving: false,
+                ..
+            }
+        ));
+        assert!(coordinator.service.membership().snapshot().is_empty());
+        assert!(coordinator
+            .observability
+            .worker_registry()
+            .await
+            .unwrap()
+            .value
+            .members
+            .is_empty());
+        assert!(matches!(
+            coordinator.dispatch(ControlMessage::MembershipQuery {}).await,
+            ControlMessage::MembershipList { view } if view.workers.is_empty()
+        ));
+        status.heartbeat_seq += 1;
+    }
+    status.ready = true;
+    status.health = NodeHealth::Healthy;
     assert!(matches!(
         coordinator
             .dispatch(ControlMessage::NodeStatusHeartbeat {
@@ -1631,7 +1663,8 @@ async fn instance_ack_publishes_local_membership_without_a_reconcile_tick() {
     );
     assert!(matches!(
         coordinator.dispatch(ControlMessage::MembershipQuery {}).await,
-        ControlMessage::MembershipList { view } if view.workers.len() == 1
+        ControlMessage::MembershipList { view } if view.workers.len() == 1 &&
+            matches!(view.workers[0].state, talon_core::worker_membership::InstanceState::Serving { .. })
     ));
 
     status.heartbeat_seq += 1;
@@ -1652,6 +1685,11 @@ async fn instance_ack_publishes_local_membership_without_a_reconcile_tick() {
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].id, NodeId::new("w"));
     assert!(members[0].address.is_empty());
+    assert!(matches!(
+        coordinator.dispatch(ControlMessage::MembershipQuery {}).await,
+        ControlMessage::MembershipList { view } if view.workers.len() == 1 &&
+            view.workers[0].state == talon_core::worker_membership::InstanceState::Offline
+    ));
 }
 
 #[tokio::test]

@@ -1178,6 +1178,10 @@ mod tests {
                     role: NodeRole::Worker,
                 });
                 status.incarnation_id = "i".repeat(talon_core::MAX_STATUS_FIELD_BYTES);
+                status.labels.insert(
+                    talon_core::NODE_ZONE_LABEL.into(),
+                    member.zone.clone().unwrap(),
+                );
                 status.validate().unwrap();
                 status
             })

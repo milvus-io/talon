@@ -24,6 +24,7 @@ use crate::{BlockIndex, InFlightLoads};
 pub struct WorkerReadiness {
     backend_ready: AtomicBool,
     store_ready: AtomicBool,
+    dependencies_changed: tokio::sync::Notify,
     control_registered: AtomicBool,
     // Zero while healthy; a detected failure installs a monotonic deadline.
     control_failure_deadline_ms: AtomicU64,
@@ -36,6 +37,7 @@ impl Default for WorkerReadiness {
         Self {
             backend_ready: AtomicBool::new(false),
             store_ready: AtomicBool::new(false),
+            dependencies_changed: tokio::sync::Notify::new(),
             control_registered: AtomicBool::new(false),
             control_failure_deadline_ms: AtomicU64::new(0),
             clock_started: Instant::now(),
@@ -48,11 +50,24 @@ impl WorkerReadiness {
     /// Mark origin backend initialization as ready or unavailable.
     pub fn set_backend_ready(&self, ready: bool) {
         self.backend_ready.store(ready, Ordering::Release);
+        self.dependencies_changed.notify_waiters();
     }
 
     /// Mark local cache-store initialization as ready or unavailable.
     pub fn set_store_ready(&self, ready: bool) {
         self.store_ready.store(ready, Ordering::Release);
+        self.dependencies_changed.notify_waiters();
+    }
+
+    async fn wait_until_locally_ready(&self) {
+        loop {
+            // Subscribe before checking so a concurrent bind cannot be missed.
+            let changed = self.dependencies_changed.notified();
+            if self.is_ready_assuming_control() {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Mark coordinator registration and heartbeat state.
@@ -95,16 +110,13 @@ impl WorkerReadiness {
 
     /// Whether the worker can safely receive normal data-plane traffic.
     pub fn is_ready(&self) -> bool {
-        self.backend_ready.load(Ordering::Acquire)
-            && self.store_ready.load(Ordering::Acquire)
-            && self.control_is_registered()
-            && !self.shutting_down.load(Ordering::Acquire)
+        self.is_ready_assuming_control() && self.control_is_registered()
     }
 
     fn is_ready_assuming_control(&self) -> bool {
         self.backend_ready.load(Ordering::Acquire)
             && self.store_ready.load(Ordering::Acquire)
-            && !self.shutting_down.load(Ordering::Acquire)
+            && self.is_live()
     }
 
     fn is_live(&self) -> bool {
@@ -114,10 +126,7 @@ impl WorkerReadiness {
     fn health(&self) -> NodeHealth {
         if self.is_ready() {
             NodeHealth::Healthy
-        } else if self.backend_ready.load(Ordering::Acquire)
-            && self.store_ready.load(Ordering::Acquire)
-            && self.is_live()
-        {
+        } else if self.is_ready_assuming_control() {
             NodeHealth::Degraded
         } else {
             NodeHealth::Unhealthy
@@ -316,6 +325,17 @@ impl WorkerObservability {
     /// heartbeat without serving traffic before the heartbeat is accepted.
     pub fn status_for_heartbeat(&self) -> NodeStatus {
         self.status_inner(true)
+    }
+
+    /// Wait for a locally ready proposal without depending on a control grant.
+    pub async fn initial_heartbeat(&self) -> NodeStatus {
+        loop {
+            self.readiness.wait_until_locally_ready().await;
+            let status = self.status_for_heartbeat();
+            if status.ready {
+                return status;
+            }
+        }
     }
 
     fn status_inner(&self, assume_control_ready: bool) -> NodeStatus {

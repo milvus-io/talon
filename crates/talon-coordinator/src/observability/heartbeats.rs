@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use talon_core::worker_membership::{InstanceState, MemberRegistry, WorkerDiscovery};
 use talon_core::NodeStatus;
 
+use crate::state_store::registry::same_admission;
+
 #[derive(Clone)]
 pub(super) struct Heartbeat {
     pub status: NodeStatus,
@@ -64,6 +66,14 @@ impl Heartbeats {
 
     pub fn admit(&mut self, status: NodeStatus, ttl: Duration, received: Instant, serving: bool) {
         let key = (status.node.id.0.clone(), status.incarnation_id.clone());
+        if self.entries.get(&key).is_some_and(|entry| {
+            entry.status.heartbeat_seq > status.heartbeat_seq
+                || (entry.status.heartbeat_seq == status.heartbeat_seq
+                    && !same_admission(&entry.status, &status))
+        }) {
+            return;
+        }
+        let serving = serving && WorkerDiscovery::is_serving_candidate(&status);
         let persisted_seq = status.heartbeat_seq;
         self.entries.insert(
             key,
@@ -185,24 +195,12 @@ impl Heartbeats {
             .map(|worker| (worker.member.worker_id.as_str(), &worker.state))
             .collect();
         for ((id, incarnation), entry) in &mut self.entries {
-            entry.serving = matches!(workers.get(id.as_str()),
+            entry.serving = WorkerDiscovery::is_serving_candidate(&entry.status)
+                && matches!(workers.get(id.as_str()),
                 Some(InstanceState::Serving { instance_id, address })
                     if instance_id == incarnation && address == &entry.status.node.address);
         }
     }
-}
-
-fn same_admission(previous: &NodeStatus, next: &NodeStatus) -> bool {
-    previous.schema_version == next.schema_version
-        && previous.cluster_id == next.cluster_id
-        && previous.node == next.node
-        && previous.incarnation_id == next.incarnation_id
-        && previous.admin_address == next.admin_address
-        && previous.build_version == next.build_version
-        && previous.started_at_unix_ms == next.started_at_unix_ms
-        && previous.health == next.health
-        && previous.ready == next.ready
-        && previous.labels == next.labels
 }
 
 #[cfg(test)]
@@ -314,6 +312,26 @@ mod tests {
         status.heartbeat_seq = 99;
         assert!(cache.is_stale(&status));
         assert!(cache.pending(&registry(&status)).is_empty());
+    }
+
+    #[test]
+    fn admission_preserves_newer_sequences_and_rejects_conflicting_duplicates() {
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        status.heartbeat_seq = 2;
+        let mut cache = Heartbeats::default();
+        cache.admit(status.clone(), ttl, Instant::now(), true);
+        for seq in [1, 2] {
+            let mut changed = status.clone();
+            changed.heartbeat_seq = seq;
+            changed.ready = false;
+            cache.admit(changed, ttl, Instant::now(), false);
+            assert_eq!(cache.receive(&status, ttl), Some(Ok(true)));
+        }
+        status.heartbeat_seq += 1;
+        status.ready = false;
+        cache.admit(status.clone(), ttl, Instant::now(), true);
+        assert_eq!(cache.receive(&status, ttl), Some(Ok(false)));
     }
 
     #[test]

@@ -8,7 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use talon_core::{NodeId, NodeStatus};
 use tokio::sync::broadcast;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
+use super::registry::{invalid_registration, permits_registration};
 use super::{
     BackendHealth, ClusterSnapshot, ClusterStateStore, ClusterStateWatch, NodeEvent, NodeEventKind,
     StateBackend, StateStoreError, StateStoreResult, StoreRevision, WriteDisposition, WriteResult,
@@ -57,6 +60,10 @@ struct Inner {
 /// Single-process backend with injected time, bounded watch history, and fault
 /// injection.
 pub struct MemoryStateStore {
+    #[cfg(test)]
+    snapshot_pause: super::testkit::Pause,
+    #[cfg(test)]
+    registry_pause: super::testkit::Pause,
     instances: std::sync::OnceLock<Box<MemoryStateStore>>,
     instance_records: bool,
     clock: Arc<dyn TimeSource>,
@@ -83,6 +90,10 @@ impl MemoryStateStore {
         let history_limit = history_limit.max(1);
         let (events, _) = broadcast::channel(history_limit);
         Self {
+            #[cfg(test)]
+            snapshot_pause: Default::default(),
+            #[cfg(test)]
+            registry_pause: Default::default(),
             instances: Default::default(),
             instance_records: false,
             clock,
@@ -97,6 +108,18 @@ impl MemoryStateStore {
     /// injection.
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_instance_snapshot(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.snapshot_pause.arm()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_registry_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.registry_pause.arm()
     }
 
     fn ensure_available(&self) -> StateStoreResult<()> {
@@ -196,7 +219,10 @@ impl ClusterStateStore for MemoryStateStore {
     }
     async fn instance_snapshot(&self, cluster: &str) -> StateStoreResult<ClusterSnapshot> {
         self.ensure_available()?;
-        self.instance_store().snapshot(cluster).await
+        let snapshot = self.instance_store().snapshot(cluster).await?;
+        #[cfg(test)]
+        self.snapshot_pause.wait().await;
+        Ok(snapshot)
     }
 
     async fn member_registry(
@@ -204,6 +230,8 @@ impl ClusterStateStore for MemoryStateStore {
         cluster: &str,
     ) -> StateStoreResult<super::registry::RegistrySnapshot> {
         self.ensure_available()?;
+        #[cfg(test)]
+        self.registry_pause.wait().await;
         let inner = self.inner.lock().unwrap();
         let (value, revision) = inner
             .registries
@@ -217,10 +245,22 @@ impl ClusterStateStore for MemoryStateStore {
         cluster: &str,
         expected: Option<&StoreRevision>,
         value: &talon_core::worker_membership::MemberRegistry,
+        registration: Option<&NodeStatus>,
     ) -> StateStoreResult<bool> {
         self.ensure_available()?;
         super::registry::encode(value, self.backend())?;
         let mut inner = self.inner.lock().unwrap();
+        // Always lock registry before instances and hold both through insertion.
+        let mut instances;
+        if let Some(status) = registration {
+            let store = self.instance_store();
+            instances = store.inner.lock().unwrap();
+            store.prune_expired_locked(&mut instances, self.clock.now_unix_ms());
+            let live = instances.records.values().map(|record| &record.status);
+            if !permits_registration(cluster, live, status) {
+                return Err(invalid_registration(self.backend()));
+            }
+        }
         if inner.registries.get(cluster).map(|(_, r)| r) != expected {
             return Ok(false);
         }
@@ -465,7 +505,7 @@ impl ClusterStateWatch for MemoryWatch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -489,8 +529,8 @@ mod tests {
         }
     }
 
-    struct MemoryHarness {
-        store: Arc<MemoryStateStore>,
+    pub(crate) struct MemoryHarness {
+        pub(crate) store: Arc<MemoryStateStore>,
         clock: Arc<ManualTime>,
     }
 
@@ -509,14 +549,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn reusable_store_contract_passes() {
+    pub(crate) fn memory_harness() -> MemoryHarness {
         let clock = Arc::new(ManualTime::default());
-        let harness = MemoryHarness {
+        MemoryHarness {
             store: Arc::new(MemoryStateStore::with_time_source(clock.clone(), 64)),
             clock,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn reusable_store_contract_passes() {
+        let harness = memory_harness();
         assert_store_contract(&harness).await;
+        super::super::testkit::assert_registry_contract(harness.store.as_ref(), "contract").await;
+    }
+
+    #[tokio::test]
+    async fn first_registration_rechecks_expiry_and_eligibility() {
+        use crate::state_store::registry::{change, MemberChange};
+        let clock = Arc::new(ManualTime::default());
+        let store = MemoryStateStore::with_time_source(clock.clone(), 2);
+        let ttl = Duration::from_secs(1);
+        let mut status = crate::state_store::testkit::worker_status("w1", "inc-1", 0);
+        store.upsert_instance(status.clone(), ttl).await.unwrap();
+        clock.advance(ttl);
+        assert!(change(&store, "contract", MemberChange::Register(&status))
+            .await
+            .is_err());
+        status.ready = false;
+        store.upsert_instance(status.clone(), ttl).await.unwrap();
+        assert!(change(&store, "contract", MemberChange::Register(&status))
+            .await
+            .is_err());
+        assert!(store
+            .member_registry("contract")
+            .await
+            .unwrap()
+            .revision
+            .is_none());
     }
 
     #[tokio::test]

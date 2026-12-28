@@ -993,7 +993,7 @@ async fn run_worker(
         }));
     }
 
-    let _control_plane = spawn_control_plane(
+    let control_plane = spawn_control_plane(
         cfg.coordinator.clone(),
         control_tls.clone(),
         Arc::clone(&observability),
@@ -1022,17 +1022,19 @@ async fn run_worker(
     stop.store(true, std::sync::atomic::Ordering::Release);
     // Join the producer before publishing not-ready: an older ready heartbeat
     // must never follow the final report from this process.
-    _control_plane.abort();
-    let _ = _control_plane.await;
+    let registration_started = control_plane.await.unwrap_or(true);
     let drain = async {
-        let report = ControlMessage::NodeStatusHeartbeat {
-            status: Box::new(observability.status_for_heartbeat()),
-        };
-        let _ = tokio::time::timeout(
-            CONTROL_OPERATION_TIMEOUT,
-            instance_report(&cfg.coordinator, control_tls.as_ref(), &report),
-        )
-        .await;
+        // A failed startup has no lease to withdraw.
+        if registration_started {
+            let report = ControlMessage::NodeStatusHeartbeat {
+                status: Box::new(observability.status_for_heartbeat()),
+            };
+            let _ = tokio::time::timeout(
+                CONTROL_OPERATION_TIMEOUT,
+                instance_report(&cfg.coordinator, control_tls.as_ref(), &report),
+            )
+            .await;
+        }
         let data_result = if !data_done { data.await } else { Ok(()) };
         // Even a failed accept/ring must drain disk mutations and checkpoint
         // within the same deadline before returning the original error.
@@ -1236,25 +1238,29 @@ fn retain_readiness_after_control_failure(
 }
 
 /// Publish instance status and serve only after sole-instance acceptance.
+/// Return whether shutdown needs to withdraw a possibly published lease.
 fn spawn_control_plane(
     coordinator: String,
     channel: Option<ControlTlsChannel>,
     observability: Arc<WorkerObservability>,
     heartbeat_interval: Duration,
     membership: Option<Arc<Worker>>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<bool> {
     tokio::spawn(async move {
+        let mut registration_started = false;
         let heartbeat = async {
+            let mut status = observability.initial_heartbeat().await;
+            registration_started = true;
             let mut ticker = tokio::time::interval(heartbeat_interval);
+            ticker.reset();
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_successful_heartbeat = None;
             let failure_grace = heartbeat_interval
                 .saturating_mul(CONTROL_FAILURE_GRACE_INTERVALS)
                 .min(MAX_CONTROL_FAILURE_GRACE);
             loop {
-                ticker.tick().await;
                 let proposed = ControlMessage::NodeStatusHeartbeat {
-                    status: Box::new(observability.status_for_heartbeat()),
+                    status: Box::new(status),
                 };
                 let report = tokio::time::timeout(
                     CONTROL_OPERATION_TIMEOUT,
@@ -1283,6 +1289,8 @@ fn spawn_control_plane(
                         tracing::warn!(?result, "worker instance heartbeat failed; retrying");
                     }
                 }
+                ticker.tick().await;
+                status = observability.status_for_heartbeat();
             }
         };
         let refresh = async {
@@ -1321,7 +1329,13 @@ fn spawn_control_plane(
         };
         // Independent loops in the existing control task: a stalled membership
         // request must not delay heartbeats or change their readiness result.
-        tokio::join!(heartbeat, refresh);
+        tokio::select! {
+            biased;
+            _ = observability.shutdown().stopped() => {}
+            _ = heartbeat => {}
+            _ = refresh, if membership.is_some() => {}
+        }
+        registration_started
     })
 }
 
@@ -2065,10 +2079,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_plane_waits_for_instance_acceptance() {
+    async fn control_plane_waits_for_listener_then_registers_immediately_and_waits_for_ack() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let coordinator = listener.local_addr().unwrap();
-        let (status_sent, status_received) = oneshot::channel();
+        let (status_sent, mut status_received) = oneshot::channel();
         let (allow_ack, wait_for_ack) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -2092,7 +2106,6 @@ mod tests {
         });
         let (_worker, observability, node, root) = test_worker();
         observability.readiness().set_backend_ready(true);
-        observability.readiness().set_store_ready(true);
         let control = spawn_control_plane(
             coordinator.to_string(),
             None,
@@ -2100,6 +2113,13 @@ mod tests {
             Duration::from_secs(60),
             None,
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut status_received)
+                .await
+                .is_err(),
+            "sent a heartbeat before the listener was ready"
+        );
+        observability.readiness().set_store_ready(true);
         let message = tokio::time::timeout(Duration::from_secs(2), status_received)
             .await
             .unwrap()
@@ -2109,6 +2129,7 @@ mod tests {
                 status.validate().unwrap();
                 assert_eq!(status.node, node);
                 assert!(status.ready);
+                assert_eq!(status.health, talon_core::NodeHealth::Healthy);
             }
             other => panic!("unexpected heartbeat: {other:?}"),
         }
@@ -2124,8 +2145,34 @@ mod tests {
         })
         .await
         .unwrap();
-        control.abort();
+        observability.begin_shutdown();
+        assert!(control.await.unwrap());
         server.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_registration_while_waiting_for_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_worker, obs, _, root) = test_worker();
+        obs.readiness().set_store_ready(true);
+        let control = spawn_control_plane(
+            listener.local_addr().unwrap().to_string(),
+            None,
+            obs.clone(),
+            Duration::from_secs(60),
+            None,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        obs.begin_shutdown();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), control)
+            .await
+            .unwrap()
+            .unwrap());
         std::fs::remove_dir_all(root).ok();
     }
 

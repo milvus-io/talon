@@ -39,9 +39,8 @@ impl StoreContractHarness for KubernetesHarness {
     }
 
     async fn elapse(&self, duration: Duration) {
-        // No injected clock against a real API server: actually wait out the TTL
-        // so the server-side lease expiry the contract asserts can occur.
-        tokio::time::sleep(duration).await;
+        // Kubernetes retains a lease for a quarter TTL beyond renew + TTL.
+        tokio::time::sleep(duration + self.lease_ttl() / 4 + Duration::from_millis(1)).await;
     }
 }
 
@@ -50,17 +49,42 @@ impl StoreContractHarness for KubernetesHarness {
 async fn kubernetes_store_contract() {
     // A unique cluster id per run isolates concurrent/repeat executions.
     let cluster_id = format!("contract-{}", std::process::id());
-    let config = KubernetesConfig {
-        namespace: std::env::var("TALON_TEST_NAMESPACE").unwrap_or_else(|_| "talon".into()),
-        cluster_id: cluster_id.clone(),
-        context: std::env::var("TALON_TEST_KUBE_CONTEXT").ok(),
-    };
-    let store = KubernetesStateStore::connect(&config, Duration::from_secs(5))
-        .await
-        .expect("connect to Kubernetes");
+    let store = connect(&cluster_id).await;
     talon_coordinator::state_store::testkit::assert_registry_contract(&store, &cluster_id).await;
     let harness = KubernetesHarness {
         store: Arc::new(store),
     };
     assert_store_contract(&harness).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Kubernetes API server; run explicitly with --ignored"]
+async fn orphaned_lease_delays_registration() {
+    let cluster_id = format!(
+        "orphaned-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let harness = KubernetesHarness {
+        store: Arc::new(connect(&cluster_id).await),
+    };
+    talon_coordinator::observability::assert_orphaned_lease_delays_registration(
+        &harness,
+        &cluster_id,
+    )
+    .await;
+}
+
+async fn connect(cluster_id: &str) -> KubernetesStateStore {
+    let config = KubernetesConfig {
+        namespace: std::env::var("TALON_TEST_NAMESPACE").unwrap_or_else(|_| "talon".into()),
+        cluster_id: cluster_id.into(),
+        context: std::env::var("TALON_TEST_KUBE_CONTEXT").ok(),
+    };
+    KubernetesStateStore::connect(&config, Duration::from_secs(5))
+        .await
+        .expect("connect to Kubernetes")
 }

@@ -17,6 +17,7 @@ use talon_metadata::{ClusterCapabilities, MetadataStore};
 
 use super::metrics::CoordinatorMetrics;
 use super::now_unix_ms;
+use crate::state_store::registry::matches_heartbeat;
 use crate::{ClusterSnapshot, ClusterStateStore, StateStoreError, StateStoreResult, WriteResult};
 
 #[cfg(test)]
@@ -289,7 +290,10 @@ impl CoordinatorObservability {
     ) -> StateStoreResult<WriteResult> {
         if status.node.role == NodeRole::Worker {
             return self
-                .publish_instance(status, lease_ttl)
+                .publish_instance(
+                    status,
+                    lease_deadline(tokio::time::Instant::now(), lease_ttl)?,
+                )
                 .await
                 .map(|(result, _)| result);
         }
@@ -432,7 +436,8 @@ impl CoordinatorObservability {
         ttl: Duration,
         membership: &crate::Membership,
     ) -> StateStoreResult<(bool, bool)> {
-        let received = Instant::now();
+        let received = tokio::time::Instant::now();
+        let deadline = lease_deadline(received, ttl)?;
         status.validate()?;
         if status.cluster_id != self.cluster_id || status.node.role != NodeRole::Worker {
             return Err(crate::state_store::registry::invalid(
@@ -452,25 +457,60 @@ impl CoordinatorObservability {
             if let Some(result) = self.buffer_instance(&status, ttl) {
                 return result.map(|serving| (serving, false));
             }
-            let remaining = ttl.saturating_sub(received.elapsed());
-            if remaining.is_zero() {
-                return Err(StateStoreError::InvalidLeaseTtl(remaining));
+            let (written, _) = self.publish_instance(status.clone(), deadline).await?;
+            let instances = self.reconcile_membership_inner(membership).await?;
+            // A peer may have replaced this report between publication and
+            // reconciliation, even without changing the serving address.
+            if !instances
+                .iter()
+                .any(|stored| matches_heartbeat(stored, &status))
+            {
+                return Ok((false, true));
             }
-            let (written, _) = self.publish_instance(status.clone(), remaining).await?;
-            self.reconcile_membership_inner(membership).await?;
-            let cached = self.last_discovery.read().unwrap_or_else(|e| e.into_inner());
-            let serving = cached.as_ref().is_some_and(|(view, _)| view.workers.iter().any(|worker|
-                worker.member.worker_id == status.node.id.0
-                    && matches!(&worker.state, talon_core::worker_membership::InstanceState::Serving { instance_id, .. }
-                        if instance_id == &status.incarnation_id)));
+            let cached = self
+                .last_discovery
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(worker) = cached.as_ref().and_then(|(view, _)| {
+                view.workers.iter().find(|worker| {
+                    worker.member.worker_id == status.node.id.0
+                        && worker.member.zone.as_ref()
+                            == status.labels.get(talon_core::NODE_ZONE_LABEL)
+                })
+            }) else {
+                // An unregistered instance is visible to management only.
+                // It cannot renew a lease through the admitted heartbeat cache.
+                return Ok((false, true));
+            };
+            let serving = talon_core::worker_membership::WorkerDiscovery::is_serving_candidate(
+                &status,
+            ) && matches!(
+                &worker.state,
+                talon_core::worker_membership::InstanceState::Serving { instance_id, address }
+                    if instance_id == &status.incarnation_id && address == &status.node.address
+            );
             if written.disposition == crate::WriteDisposition::Applied {
-                self.heartbeats.lock().unwrap_or_else(|e| e.into_inner())
-                    .admit(status, ttl, received, serving);
+                self.heartbeats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .admit(status, ttl, received.into_std(), serving);
             }
             Ok((serving, true))
-        }).await.unwrap_or_else(|_| Err(StateStoreError::Timeout { backend: self.store.backend() }));
-        if result.is_err() {
-            self.record_state_store_failure();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(StateStoreError::Timeout {
+                backend: self.store.backend(),
+            })
+        });
+        match &result {
+            Ok(_)
+            | Err(
+                StateStoreError::InvalidRecord(_)
+                | StateStoreError::InvalidRegistry { .. }
+                | StateStoreError::InvalidLeaseTtl(_),
+            ) => {}
+            Err(_) => self.record_state_store_failure(),
         }
         result
     }
@@ -606,7 +646,7 @@ impl CoordinatorObservability {
         status: NodeStatus,
         ttl: Duration,
     ) -> StateStoreResult<bool> {
-        self.publish_instance(status, ttl)
+        self.publish_instance(status, lease_deadline(tokio::time::Instant::now(), ttl)?)
             .await
             .map(|(_, serving)| serving)
     }
@@ -614,38 +654,104 @@ impl CoordinatorObservability {
     async fn publish_instance(
         &self,
         mut status: NodeStatus,
-        ttl: Duration,
+        deadline: tokio::time::Instant,
     ) -> StateStoreResult<(WriteResult, bool)> {
-        use crate::state_store::registry::{change, MemberChange};
-        use talon_core::worker_membership::InstanceState;
+        use crate::state_store::registry::{
+            change, encode, invalid, permits_registration, MemberChange,
+        };
+        use crate::WriteDisposition;
+        use talon_core::worker_membership::WorkerDiscovery;
         if status.cluster_id != self.cluster_id || status.node.role != NodeRole::Worker {
-            return Err(crate::state_store::registry::invalid(
+            return Err(invalid(
                 self.store.backend(),
                 "invalid worker instance cluster or role",
             ));
         }
         status.validate()?;
-        let worker_id = status.node.id.0.clone();
-        let incarnation = status.incarnation_id.clone();
-        tokio::time::timeout(self.request_timeout, async {
-            change(self.store.as_ref(), &self.cluster_id, MemberChange::Register {
-                worker_id: worker_id.clone(), zone: status.labels.get(talon_core::NODE_ZONE_LABEL).cloned(),
-            }).await?;
-            let result = self.store.upsert_instance(status.clone(), ttl).await?;
-            if !matches!(result.disposition, crate::WriteDisposition::Applied | crate::WriteDisposition::Duplicate) {
-                return Err(crate::state_store::registry::invalid(self.store.backend(), "stale instance heartbeat"));
+        let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let budget = remaining();
+        if budget.is_zero() {
+            return Err(StateStoreError::InvalidLeaseTtl(Duration::ZERO));
+        }
+        tokio::time::timeout(self.request_timeout.min(budget), async {
+            let worker_id = &status.node.id.0;
+            let zone = status.labels.get(talon_core::NODE_ZONE_LABEL);
+            let candidate = WorkerDiscovery::is_serving_candidate(&status);
+            // Validate against a private copy before touching a lease. Register
+            // rechecks retirement and zone on the current revision below.
+            let mut proposed = self.store.member_registry(&self.cluster_id).await?.value;
+            let new_member = proposed
+                .register(worker_id, zone.map(String::as_str))
+                .map_err(|detail| invalid(self.store.backend(), detail))?;
+            if new_member && candidate {
+                encode(&proposed, self.store.backend())?;
             }
-            let registry = self.store.member_registry(&self.cluster_id).await?.value;
+
+            let ttl = remaining();
+            if ttl.is_zero() {
+                return Err(StateStoreError::InvalidLeaseTtl(Duration::ZERO));
+            }
+            let result = self.store.upsert_instance(status.clone(), ttl).await?;
+            if !matches!(
+                result.disposition,
+                WriteDisposition::Applied | WriteDisposition::Duplicate
+            ) {
+                return Err(invalid(self.store.backend(), "stale instance heartbeat"));
+            }
             let instances = self.store.instance_snapshot(&self.cluster_id).await?;
-            let view = talon_core::worker_membership::WorkerDiscovery::retained(&registry, &instances.nodes);
-            let serving = view.workers.iter().any(|w| w.member.worker_id == worker_id && matches!(&w.state, InstanceState::Serving { instance_id, .. } if instance_id == &incarnation));
+            // Duplicate writes only compare sequence numbers. A retry cannot
+            // turn a persisted withdrawal into a ready first registration.
+            if !instances
+                .nodes
+                .iter()
+                .any(|stored| matches_heartbeat(stored, &status))
+            {
+                return Err(invalid(
+                    self.store.backend(),
+                    "instance heartbeat differs from current lease",
+                ));
+            }
+            // An orphaned lease must not create a conflicted owner. Existing
+            // members still expose conflicts and recheck retirement and zone.
+            let mut serving =
+                candidate && permits_registration(&self.cluster_id, &instances.nodes, &status);
+            if candidate && (!new_member || serving) {
+                if remaining().is_zero() {
+                    return Err(StateStoreError::InvalidLeaseTtl(Duration::ZERO));
+                }
+                let (_, inserted) = change(
+                    self.store.as_ref(),
+                    &self.cluster_id,
+                    MemberChange::Register(&status),
+                )
+                .await?;
+                // An existing member bypasses the guarded write. A peer may
+                // have withdrawn or replaced this lease since our snapshot.
+                if serving && !inserted {
+                    let current = self.store.instance_snapshot(&self.cluster_id).await?;
+                    serving = permits_registration(&self.cluster_id, &current.nodes, &status);
+                }
+            }
             // Keep the single-node management projection current too. Routing
             // uses the persistent registry and instance leases; management APIs
             // retain their consistent node snapshot and backend revision.
-            status.ready &= serving;
-            self.store.upsert_node(status, ttl).await?;
+            let ttl = remaining();
+            if !ttl.is_zero() {
+                status.ready &= serving;
+                self.store.upsert_node(status, ttl).await?;
+            }
             Ok((result, serving))
-        }).await.map_err(|_| StateStoreError::Timeout { backend: self.store.backend() })?
+        })
+        .await
+        .map_err(|_| {
+            if remaining().is_zero() {
+                StateStoreError::InvalidLeaseTtl(Duration::ZERO)
+            } else {
+                StateStoreError::Timeout {
+                    backend: self.store.backend(),
+                }
+            }
+        })?
     }
 
     pub async fn worker_registry(
@@ -677,7 +783,9 @@ impl CoordinatorObservability {
                 .validate_retirements(&instances.nodes)
                 .map_err(|detail| crate::state_store::registry::invalid(self.store.backend(), detail))?;
             value.sort_members();
-            let applied = self.store.compare_member_registry(&self.cluster_id, current.revision.as_ref(), &value).await?;
+            let applied = self.store
+                .compare_member_registry(&self.cluster_id, current.revision.as_ref(), &value, None)
+                .await?;
             if applied { tracing::info!(cluster = %self.cluster_id, ?value, "administrative membership update"); }
             Ok(applied)
         }).await.map_err(|_| StateStoreError::Timeout { backend: self.store.backend() })?
@@ -700,13 +808,15 @@ impl CoordinatorObservability {
         membership: &crate::Membership,
     ) -> StateStoreResult<()> {
         let _refresh = self.membership_refresh.lock().await;
-        self.reconcile_membership_inner(membership).await
+        self.reconcile_membership_inner(membership)
+            .await
+            .map(|_| ())
     }
 
     async fn reconcile_membership_inner(
         &self,
         membership: &crate::Membership,
-    ) -> StateStoreResult<()> {
+    ) -> StateStoreResult<Vec<NodeStatus>> {
         let result = async {
             // Refresh discovery independently of pending publication work.
             let registry = self.worker_registry().await?.value;
@@ -756,7 +866,7 @@ impl CoordinatorObservability {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some((cached, observed));
             self.record_membership_refresh();
-            Ok(())
+            Ok(instances.nodes)
         }
         .await;
         if result.is_err() {
@@ -853,6 +963,15 @@ impl CoordinatorObservability {
             labels: BTreeMap::new(),
         }
     }
+}
+
+fn lease_deadline(
+    received: tokio::time::Instant,
+    ttl: Duration,
+) -> StateStoreResult<tokio::time::Instant> {
+    received
+        .checked_add(ttl)
+        .ok_or(StateStoreError::InvalidLeaseTtl(ttl))
 }
 
 fn generate_incarnation_id() -> std::io::Result<String> {
@@ -1237,14 +1356,7 @@ mod tests {
             "a reconcile with no new report must not renew a lease"
         );
 
-        let peer = CoordinatorObservability::new(
-            "cluster-a".into(),
-            obs.node.clone(),
-            obs.admin_address.clone(),
-            Duration::from_secs(1),
-            store.clone(),
-        )
-        .unwrap();
+        let peer = peer(store.clone());
         peer.reconcile_membership(&crate::Membership::new())
             .await
             .unwrap();
@@ -1363,6 +1475,362 @@ mod tests {
         );
     }
 
+    fn peer(store: Arc<MemoryStateStore>) -> CoordinatorObservability {
+        CoordinatorObservability::new(
+            "cluster-a".into(),
+            NodeInfo {
+                id: NodeId::new("coordinator-2"),
+                address: "127.0.0.1:7002".into(),
+                role: NodeRole::Coordinator,
+            },
+            "127.0.0.1:8002".into(),
+            Duration::from_secs(1),
+            store,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn orphaned_lease_delays_registration() {
+        crate::observability::assert_orphaned_lease_delays_registration(
+            &crate::state_store::memory_harness(),
+            "contract",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_registry_read_cannot_recreate_an_expired_withdrawal() {
+        use crate::state_store::testkit::StoreContractHarness;
+        let harness = crate::state_store::memory_harness();
+        let store = &harness.store;
+        let a = peer(store.clone());
+        let b = peer(store.clone());
+        a.check_ready().await.unwrap();
+        let ttl = harness.lease_ttl();
+        let mut status = worker_status();
+        let membership = crate::Membership::new();
+        let (captured, resume) = store.pause_next_registry_read();
+        let receiving = a.receive_instance(status.clone(), ttl, &membership);
+        let withdraw = async {
+            captured.await.unwrap();
+            status.ready = false;
+            status.heartbeat_seq += 1;
+            assert!(!b.report_instance(status.clone(), ttl).await.unwrap());
+            assert_eq!(
+                store.instance_snapshot("cluster-a").await.unwrap().nodes,
+                [status]
+            );
+            harness.elapse(ttl).await;
+            tokio::time::advance(ttl).await;
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(receiving, withdraw);
+        assert!(matches!(
+            result,
+            Err(StateStoreError::InvalidLeaseTtl(Duration::ZERO))
+        ));
+        assert!(store
+            .instance_snapshot("cluster-a")
+            .await
+            .unwrap()
+            .nodes
+            .is_empty());
+        assert!(a.worker_registry().await.unwrap().value.members.is_empty());
+        assert!(a.is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instance_and_projection_expire_at_the_receipt_deadline() {
+        use crate::state_store::testkit::StoreContractHarness;
+        let harness = crate::state_store::memory_harness();
+        let store = &harness.store;
+        let obs = peer(store.clone());
+        let ttl = harness.lease_ttl();
+        let (reading, resume_read) = store.pause_next_registry_read();
+        let (snapshot, resume_snapshot) = store.pause_next_instance_snapshot();
+        let report = obs.report_instance(worker_status(), ttl);
+        let delay = async {
+            for (paused, resume) in [(reading, resume_read), (snapshot, resume_snapshot)] {
+                paused.await.unwrap();
+                harness.elapse(ttl / 4).await;
+                tokio::time::advance(ttl / 4).await;
+                resume.send(()).unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(report, delay);
+        assert!(result.unwrap());
+        assert_eq!(store.snapshot("cluster-a").await.unwrap().nodes.len(), 1);
+        harness.elapse(ttl / 2).await;
+        assert!(store
+            .instance_snapshot("cluster-a")
+            .await
+            .unwrap()
+            .nodes
+            .is_empty());
+        assert!(store.snapshot("cluster-a").await.unwrap().nodes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_snapshot_cannot_register_even_if_the_backend_lease_is_live() {
+        let harness = crate::state_store::memory_harness();
+        let store = &harness.store;
+        let obs = peer(store.clone());
+        let ttl = Duration::from_millis(50);
+        let (captured, resume) = store.pause_next_instance_snapshot();
+        let report = obs.report_instance(worker_status(), ttl);
+        let delay = async {
+            captured.await.unwrap();
+            tokio::time::advance(ttl).await;
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(report, delay);
+        assert!(matches!(
+            result,
+            Err(StateStoreError::InvalidLeaseTtl(Duration::ZERO))
+        ));
+        assert!(obs.worker_registry().await.unwrap().revision.is_none());
+        assert!(store.snapshot("cluster-a").await.unwrap().nodes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_rechecks_the_lease_when_a_peer_registered_a_replacement() {
+        let (a, store) = observability();
+        let b = peer(store.clone());
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        let (captured, resume) = store.pause_next_instance_snapshot();
+        let reporting = a.report_instance(status.clone(), ttl);
+        let replace = async {
+            captured.await.unwrap();
+            status.ready = false;
+            status.heartbeat_seq += 1;
+            assert!(!b.report_instance(status.clone(), ttl).await.unwrap());
+            let mut replacement = status.clone();
+            replacement.incarnation_id = "replacement".into();
+            replacement.started_at_unix_ms += 1;
+            replacement.reported_at_unix_ms += 1;
+            replacement.ready = true;
+            assert!(b.report_instance(replacement.clone(), ttl).await.unwrap());
+            resume.send(()).unwrap();
+            replacement
+        };
+        let (result, replacement) = tokio::join!(reporting, replace);
+        assert!(!result.unwrap());
+        assert_eq!(
+            store.snapshot("cluster-a").await.unwrap().nodes,
+            [replacement]
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawal_after_snapshot_aborts_first_registration() {
+        let (a, store) = observability();
+        a.check_ready().await.unwrap();
+        let b = peer(store.clone());
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        let (captured, resume) = store.pause_next_instance_snapshot();
+        let membership = crate::Membership::new();
+        let registering = a.receive_instance(status.clone(), ttl, &membership);
+        let withdraw = async {
+            captured.await.unwrap();
+            status.heartbeat_seq += 1;
+            status.ready = false;
+            assert_eq!(
+                b.receive_instance(status.clone(), ttl, &crate::Membership::new())
+                    .await
+                    .unwrap(),
+                (false, true)
+            );
+            assert!(b.membership_for_query().await.unwrap().workers.is_empty());
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(registering, withdraw);
+        assert!(
+            matches!(result, Err(StateStoreError::InvalidRegistry { detail, .. })
+            if detail == "registration lease changed, expired or conflicted")
+        );
+        assert!(a.is_ready());
+        let registry = a.worker_registry().await.unwrap();
+        assert!(registry.revision.is_none());
+        assert!(registry.value.members.is_empty());
+        assert_eq!(
+            store.instance_snapshot("cluster-a").await.unwrap().nodes,
+            [status]
+        );
+        assert!(a.worker_discovery().await.unwrap().workers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn superseded_heartbeat_cannot_take_a_newer_serving_grant() {
+        for ready in [false, true] {
+            let (a, store) = observability();
+            let b = peer(store.clone());
+            let membership = crate::Membership::new();
+            let ttl = Duration::from_secs(30);
+            let mut older = worker_status();
+            older.ready = ready;
+            let mut newer = older.clone();
+            newer.ready = true;
+            newer.heartbeat_seq += 1;
+            let (captured, resume) = store.pause_next_instance_snapshot();
+            let receiving = a.receive_instance(older.clone(), ttl, &membership);
+            let publish_newer = async {
+                captured.await.unwrap();
+                assert_eq!(
+                    b.receive_instance(newer.clone(), ttl, &crate::Membership::new())
+                        .await
+                        .unwrap(),
+                    (true, true)
+                );
+                resume.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(receiving, publish_newer);
+            assert_eq!(result.unwrap(), (false, true));
+            assert!(a.heartbeats.lock().unwrap().is_stale(&older));
+            assert_eq!(
+                a.receive_instance(newer.clone(), ttl, &membership)
+                    .await
+                    .unwrap(),
+                (true, false)
+            );
+            newer.heartbeat_seq += 1;
+            newer.ready = false;
+            assert_eq!(
+                a.receive_instance(newer, ttl, &membership).await.unwrap(),
+                (false, true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn administrative_retirement_requires_withdrawal_and_blocks_reentry() {
+        let (obs, store) = observability();
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        assert!(obs.report_instance(status.clone(), ttl).await.unwrap());
+        let mut registry = obs.worker_registry().await.unwrap();
+        let revision = registry.revision.as_ref().map(|r| r.as_str());
+        registry.value.members[0].retired = true;
+        assert!(obs
+            .update_worker_registry(revision, registry.value.clone())
+            .await
+            .is_err());
+        status.heartbeat_seq += 1;
+        status.ready = false;
+        assert!(!obs.report_instance(status.clone(), ttl).await.unwrap());
+        assert!(obs
+            .update_worker_registry(revision, registry.value)
+            .await
+            .unwrap());
+        let withdrawn = store.instance_snapshot("cluster-a").await.unwrap();
+        status.heartbeat_seq += 1;
+        status.ready = true;
+        assert!(obs.report_instance(status, ttl).await.is_err());
+        assert_eq!(
+            store.instance_snapshot("cluster-a").await.unwrap().revision,
+            withdrawn.revision
+        );
+        assert!(obs.worker_discovery().await.unwrap().workers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn registration_requires_a_matching_persisted_lease() {
+        use crate::WriteDisposition;
+        let (obs, store) = observability();
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        status.heartbeat_seq = 2;
+        status.ready = false;
+        assert_eq!(
+            obs.upsert_status(status.clone(), ttl)
+                .await
+                .unwrap()
+                .disposition,
+            WriteDisposition::Applied
+        );
+        assert_eq!(
+            store.instance_snapshot("cluster-a").await.unwrap().nodes,
+            [status.clone()]
+        );
+        assert!(obs
+            .worker_registry()
+            .await
+            .unwrap()
+            .value
+            .members
+            .is_empty());
+
+        // Neither an older ready report nor a changed same-sequence payload
+        // may add an owner when the store has kept the unready lease.
+        status.ready = true;
+        for seq in [1, 2] {
+            status.heartbeat_seq = seq;
+            assert!(obs.upsert_status(status.clone(), ttl).await.is_err());
+            assert!(obs
+                .worker_registry()
+                .await
+                .unwrap()
+                .value
+                .members
+                .is_empty());
+        }
+
+        // Simulate a retry after the lease committed but registration failed.
+        status.heartbeat_seq += 1;
+        store.upsert_instance(status.clone(), ttl).await.unwrap();
+        assert!(obs.worker_discovery().await.unwrap().workers.is_empty());
+        assert_eq!(
+            obs.upsert_status(status.clone(), ttl)
+                .await
+                .unwrap()
+                .disposition,
+            WriteDisposition::Duplicate
+        );
+        assert_eq!(obs.serving_workers().await.unwrap(), [status]);
+    }
+
+    #[tokio::test]
+    async fn registry_rejections_do_not_publish_leases_or_serve_old_zones() {
+        use crate::state_store::registry::{change, MemberChange};
+        use talon_core::worker_membership::{InstanceState, WorkerMember};
+        let (obs, store) = observability();
+        let ttl = Duration::from_secs(30);
+        let mut status = worker_status();
+        // The lease can win the first write while an admin wins the registry
+        // CAS. Discovery must exclude it even before its TTL expires.
+        store.upsert_instance(status.clone(), ttl).await.unwrap();
+        let original = store.instance_snapshot("cluster-a").await.unwrap();
+        for retired in [false, true] {
+            change(
+                store.as_ref(),
+                "cluster-a",
+                MemberChange::SetMember(WorkerMember {
+                    worker_id: status.node.id.0.clone(),
+                    zone: (!retired).then(|| "another-zone".into()),
+                    retired,
+                }),
+            )
+            .await
+            .unwrap();
+            status.heartbeat_seq += 1;
+            assert!(obs.report_instance(status.clone(), ttl).await.is_err());
+            assert_eq!(
+                store.instance_snapshot("cluster-a").await.unwrap().revision,
+                original.revision
+            );
+            assert!(store.snapshot("cluster-a").await.unwrap().nodes.is_empty());
+            let view = obs.worker_discovery().await.unwrap();
+            if retired {
+                assert!(view.workers.is_empty());
+            } else {
+                assert_eq!(view.workers[0].state, InstanceState::Offline);
+            }
+            assert!(obs.serving_workers().await.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn reconcile_retains_unavailable_owners_without_serving_addresses() {
         use crate::Membership;
@@ -1374,13 +1842,20 @@ mod tests {
         let mut unhealthy = worker_status();
         unhealthy.node.id = NodeId::new("worker-unhealthy");
         unhealthy.incarnation_id = "inc-unhealthy".into();
-        unhealthy.health = NodeHealth::Unhealthy;
         let mut not_ready = worker_status();
         not_ready.node.id = NodeId::new("worker-not-ready");
         not_ready.incarnation_id = "inc-not-ready".into();
-        not_ready.ready = false;
 
-        for status in [healthy, unhealthy, not_ready] {
+        for status in [healthy, unhealthy.clone(), not_ready.clone()] {
+            observability
+                .upsert_status(status, Duration::from_secs(30))
+                .await
+                .unwrap();
+        }
+        unhealthy.health = NodeHealth::Unhealthy;
+        not_ready.ready = false;
+        for mut status in [unhealthy, not_ready] {
+            status.heartbeat_seq += 1;
             observability
                 .upsert_status(status, Duration::from_secs(30))
                 .await
@@ -1443,8 +1918,9 @@ mod tests {
         let grace = Duration::from_millis(100);
         let (observability, store) = observability_with_state_failure_grace(grace);
         observability.check_ready().await.unwrap();
+        let mut worker = worker_status();
         observability
-            .upsert_status(worker_status(), Duration::from_secs(30))
+            .upsert_status(worker.clone(), Duration::from_secs(30))
             .await
             .unwrap();
         let membership = Membership::new();
@@ -1477,8 +1953,9 @@ mod tests {
             "a health probe cannot make stale local membership authoritative"
         );
         observability.snapshot_for_api().await.unwrap();
+        worker.heartbeat_seq += 1;
         observability
-            .upsert_status(worker_status(), Duration::from_secs(30))
+            .upsert_status(worker, Duration::from_secs(30))
             .await
             .unwrap();
         assert!(

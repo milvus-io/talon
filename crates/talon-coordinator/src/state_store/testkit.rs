@@ -9,8 +9,32 @@ use talon_core::{
     NodeHealth, NodeId, NodeInfo, NodeMetricsSnapshot, NodeRole, NodeStatus,
     NODE_STATUS_SCHEMA_VERSION,
 };
+#[cfg(any(test, feature = "etcd"))]
+use tokio::sync::oneshot;
 
 use super::{ClusterStateStore, NodeEventKind, StoreRevision, WriteDisposition};
+
+#[cfg(any(test, feature = "etcd"))]
+#[derive(Default)]
+pub(super) struct Pause(std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+#[cfg(any(test, feature = "etcd"))]
+impl Pause {
+    pub(super) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (captured, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((captured, paused));
+        (wait, resume)
+    }
+
+    pub(super) async fn wait(&self) {
+        let pause = self.0.lock().unwrap().take();
+        if let Some((captured, resume)) = pause {
+            captured.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+}
 
 #[async_trait]
 pub trait StoreContractHarness {
@@ -159,18 +183,29 @@ pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &s
     use talon_core::worker_membership::{MemberRegistry, WorkerMember};
     let initial = store.member_registry(cluster).await.unwrap();
     assert!(initial.revision.is_none());
-    change(
-        store,
-        cluster,
-        MemberChange::Register {
-            worker_id: "persistent".into(),
-            zone: None,
-        },
-    )
-    .await
-    .unwrap();
+    let mut status = worker_status("persistent", "inc-1", 1);
+    status.cluster_id = cluster.into();
+    let registration = MemberChange::Register(&status);
+    assert!(change(store, cluster, registration.clone()).await.is_err());
+    store
+        .upsert_instance(status.clone(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    let mut mismatch = status.clone();
+    mismatch.node.address = "other:7001".into();
+    assert!(change(store, cluster, MemberChange::Register(&mismatch))
+        .await
+        .is_err());
+    assert!(store
+        .member_registry(cluster)
+        .await
+        .unwrap()
+        .revision
+        .is_none());
+    let (registered, applied) = change(store, cluster, registration.clone()).await.unwrap();
+    assert!(applied);
     assert!(!store
-        .compare_member_registry(cluster, None, &MemberRegistry::default())
+        .compare_member_registry(cluster, None, &registered, Some(&status))
         .await
         .unwrap());
     let old = store.member_registry(cluster).await.unwrap();
@@ -186,7 +221,12 @@ pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &s
     .await
     .unwrap();
     assert!(!store
-        .compare_member_registry(cluster, old.revision.as_ref(), &MemberRegistry::default())
+        .compare_member_registry(
+            cluster,
+            old.revision.as_ref(),
+            &MemberRegistry::default(),
+            None
+        )
         .await
         .unwrap());
     change(
@@ -200,16 +240,7 @@ pub async fn assert_registry_contract(store: &dyn ClusterStateStore, cluster: &s
     )
     .await
     .unwrap();
-    assert!(change(
-        store,
-        cluster,
-        MemberChange::Register {
-            worker_id: "persistent".into(),
-            zone: None
-        }
-    )
-    .await
-    .is_err());
+    assert!(change(store, cluster, registration).await.is_err());
     let result = store.member_registry(cluster).await.unwrap();
     assert!(result.value.members[0].retired);
 }
