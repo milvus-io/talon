@@ -9,7 +9,7 @@
 
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use talon_coordinator::state_store::testkit::{
 };
 use talon_coordinator::{ClusterStateStore, EtcdStateStore, StateStoreError};
 use talon_core::worker_membership::{InstanceState, MemberRegistry, WorkerDiscovery};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Lease TTL used for the contract run. Kept comfortably longer than the whole
 /// suite's operation stream so records only disappear when we intend them to.
@@ -31,6 +32,7 @@ const EXPIRY_SLACK: Duration = Duration::from_secs(3);
 
 struct EtcdHarness {
     store: Arc<EtcdStateStore>,
+    _guard: OwnedMutexGuard<()>,
 }
 
 #[async_trait]
@@ -65,6 +67,13 @@ async fn etcd_harness() -> Option<EtcdHarness> {
         eprintln!("skipping etcd contract test: TALON_ETCD_TEST_ENDPOINT is not set");
         return None;
     };
+    // Unique prefixes isolate keys, but the contract compares server-wide revisions.
+    static LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    let guard = LOCK
+        .get_or_init(|| Arc::new(Mutex::new(())))
+        .clone()
+        .lock_owned()
+        .await;
     let client = Client::connect([endpoint], None)
         .await
         .expect("connect to ephemeral etcd");
@@ -72,6 +81,7 @@ async fn etcd_harness() -> Option<EtcdHarness> {
         .expect("construct etcd store");
     Some(EtcdHarness {
         store: Arc::new(store),
+        _guard: guard,
     })
 }
 
@@ -114,7 +124,7 @@ async fn overlapping_cluster_prefixes_isolate_nodes_and_instances() {
     let Some(harness) = etcd_harness().await else {
         return;
     };
-    let store = harness.store;
+    let store = &harness.store;
     let mut local = worker_status("w", "inc-1", 1);
     local.cluster_id = "a".into();
     local
@@ -157,7 +167,7 @@ async fn registration_range_fences_only_the_reporting_worker() {
     let Some(harness) = etcd_harness().await else {
         return;
     };
-    let store = harness.store;
+    let store = &harness.store;
     let status = worker_status("w", "inc-1", 1);
     store
         .upsert_instance(status.clone(), LEASE_TTL)
@@ -183,23 +193,29 @@ async fn registration_range_fences_only_the_reporting_worker() {
 
 #[tokio::test]
 async fn registration_rechecks_eligibility_after_range_contention() {
+    let Some(harness) = etcd_harness().await else {
+        return;
+    };
+    let store = &harness.store;
     let mut withdrawal = worker_status("w", "inc-1", 2);
     withdrawal.ready = false;
     let mut unready = worker_status("w", "inc-2", 1);
     unready.ready = false;
     let ready = worker_status("w", "inc-2", 1);
-    for (other, allowed) in [(withdrawal, false), (ready, false), (unready, true)] {
-        let Some(harness) = etcd_harness().await else {
-            return;
-        };
-        let store = harness.store;
-        let status = worker_status("w", "inc-1", 1);
+    for (cluster, mut other, allowed) in [
+        ("withdrawal", withdrawal, false),
+        ("ready", ready, false),
+        ("unready", unready, true),
+    ] {
+        let mut status = worker_status("w", "inc-1", 1);
+        status.cluster_id = cluster.into();
+        other.cluster_id = cluster.into();
         store
             .upsert_instance(status.clone(), LEASE_TTL)
             .await
             .unwrap();
         let (captured, resume) = store.pause_next_registration();
-        let registering = change(store.as_ref(), "contract", MemberChange::Register(&status));
+        let registering = change(store.as_ref(), cluster, MemberChange::Register(&status));
         let race = async {
             captured.await.unwrap();
             store.upsert_instance(other, LEASE_TTL).await.unwrap();
@@ -214,7 +230,7 @@ async fn registration_rechecks_eligibility_after_range_contention() {
                 Err(StateStoreError::InvalidRegistry { .. })
             ));
         }
-        let registry = store.member_registry("contract").await.unwrap();
+        let registry = store.member_registry(cluster).await.unwrap();
         assert_eq!(registry.revision.is_some(), allowed);
     }
 }
@@ -224,7 +240,7 @@ async fn withdrawal_on_last_registration_attempt_is_invalid_registry() {
     let Some(harness) = etcd_harness().await else {
         return;
     };
-    let store = harness.store;
+    let store = &harness.store;
     let status = worker_status("w", "inc-1", 1);
     store
         .upsert_instance(status.clone(), LEASE_TTL)
