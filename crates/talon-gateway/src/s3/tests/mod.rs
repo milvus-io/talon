@@ -9,7 +9,14 @@ mod bucket;
 mod mutations;
 mod reads;
 
-type ListRequest = (String, String, Option<String>, Option<String>, u32);
+type ListRequest = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    u32,
+    Option<bool>,
+);
 
 struct MockCache {
     response: Result<Vec<Bytes>, CacheReadError>,
@@ -144,15 +151,7 @@ impl S3Origin for StallingMutationOrigin {
         unreachable!("mutation test does not read")
     }
 
-    async fn list(
-        &self,
-        _bucket: &str,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-        _continuation_token: Option<&str>,
-        _max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, _request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         unreachable!("mutation test does not list")
     }
 
@@ -203,15 +202,7 @@ impl S3Origin for MutationOrigin {
         unreachable!("mutation tests do not read")
     }
 
-    async fn list(
-        &self,
-        _bucket: &str,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-        _continuation_token: Option<&str>,
-        _max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, _request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         unreachable!("mutation tests do not list")
     }
 
@@ -297,15 +288,7 @@ impl S3Origin for MultipartOrigin {
         unreachable!("multipart tests do not read objects")
     }
 
-    async fn list(
-        &self,
-        _bucket: &str,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-        _continuation_token: Option<&str>,
-        _max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, _request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         unreachable!("multipart tests do not list objects")
     }
 
@@ -411,21 +394,14 @@ impl S3Origin for MockOrigin {
         })
     }
 
-    async fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        delimiter: Option<&str>,
-        continuation_token: Option<&str>,
-        max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         self.lists.lock().unwrap().push((
-            bucket.into(),
-            prefix.into(),
-            delimiter.map(str::to_string),
-            continuation_token.map(str::to_string),
-            max_keys,
+            request.bucket.into(),
+            request.prefix.into(),
+            request.delimiter.map(str::to_string),
+            request.continuation_token.map(str::to_string),
+            request.max_keys,
+            request.fetch_owner,
         ));
         Ok(HttpResponse {
             status: 200,
@@ -456,15 +432,7 @@ impl S3Origin for UnavailableOrigin {
         unreachable!("HEAD failure must stop GET dispatch")
     }
 
-    async fn list(
-        &self,
-        _bucket: &str,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-        _continuation_token: Option<&str>,
-        _max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, _request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         unreachable!("test only dispatches object reads")
     }
 }

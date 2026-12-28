@@ -14,8 +14,8 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use talon_backend::{
-    HttpRequestBody, HttpResponse, HttpStreamResponse, Method, S3Backend, S3MultipartRequest,
-    S3PresignedQuery,
+    HttpRequestBody, HttpResponse, HttpStreamResponse, Method, S3Backend, S3ListRequest,
+    S3MultipartRequest, S3PresignedQuery,
 };
 use talon_cache_client::{BlockReader, CacheReadError, FileView, DEFAULT_TRANSFER_CHUNK_BYTES};
 use talon_core::{Backend, ObjectId, Version};
@@ -282,6 +282,7 @@ fn require_v1_list_shape(query: &S3Query) -> Result<(), S3RequestError> {
         || query.part_number_marker.is_some()
         || query.max_parts.is_some()
         || query.delete.is_some()
+        || query.fetch_owner.is_some()
         || query.unknown.is_some()
     {
         return Err(S3RequestError::invalid(
@@ -303,6 +304,7 @@ fn require_delete_objects_shape(query: &S3Query) -> Result<(), S3RequestError> {
         && query.continuation_token.is_none()
         && query.max_keys.is_none()
         && query.encoding_type.is_none()
+        && query.fetch_owner.is_none()
         && query.uploads.is_none()
         && query.upload_id.is_none()
         && query.part_number.is_none()
@@ -439,6 +441,7 @@ struct S3Query {
     continuation_token: Option<String>,
     max_keys: Option<String>,
     encoding_type: Option<String>,
+    fetch_owner: Option<bool>,
     uploads: Option<String>,
     upload_id: Option<String>,
     part_number: Option<String>,
@@ -465,6 +468,14 @@ impl S3Query {
                 "continuation-token" => parsed.continuation_token = Some(value.into_owned()),
                 "max-keys" => parsed.max_keys = Some(value.into_owned()),
                 "encoding-type" => parsed.encoding_type = Some(value.into_owned()),
+                "fetch-owner" => {
+                    parsed.fetch_owner = Some(value.parse().map_err(|_| {
+                        S3RequestError::invalid(
+                            "InvalidArgument",
+                            "fetch-owner must be true or false",
+                        )
+                    })?)
+                }
                 "uploads" => set_query_value(&mut parsed.uploads, value.into_owned(), "uploads")?,
                 "uploadId" => {
                     set_query_value(&mut parsed.upload_id, value.into_owned(), "uploadId")?

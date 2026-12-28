@@ -160,14 +160,15 @@ impl S3Adapter {
         let max_keys = query.max_keys()?;
         let response = self
             .origin
-            .list(
-                &bucket,
-                query.prefix.as_deref().unwrap_or(""),
-                query.delimiter.as_deref(),
-                query.continuation_token.as_deref(),
+            .list(S3ListRequest {
+                bucket: &bucket,
+                prefix: query.prefix.as_deref().unwrap_or(""),
+                delimiter: query.delimiter.as_deref(),
+                continuation_token: query.continuation_token.as_deref(),
                 max_keys,
-                query.encoding_type.as_deref(),
-            )
+                encoding_type: query.encoding_type.as_deref(),
+                fetch_owner: query.fetch_owner,
+            })
             .await
             .map_err(S3RequestError::origin_unavailable)?;
         Ok(raw_response(

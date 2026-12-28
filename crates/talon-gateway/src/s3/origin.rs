@@ -18,15 +18,7 @@ pub trait S3Origin: Send + Sync + 'static {
         conditions: &[(String, String)],
     ) -> Result<HttpStreamResponse, String>;
 
-    async fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        delimiter: Option<&str>,
-        continuation_token: Option<&str>,
-        max_keys: u32,
-        encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String>;
+    async fn list(&self, request: S3ListRequest<'_>) -> Result<HttpResponse, String>;
 
     async fn head_bucket(&self, _bucket: &str) -> Result<HttpResponse, String> {
         Err("S3 origin does not implement HeadBucket".into())
@@ -189,24 +181,8 @@ impl S3Origin for S3Backend {
         self.execute_get_stream_raw(object, range, conditions).await
     }
 
-    async fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        delimiter: Option<&str>,
-        continuation_token: Option<&str>,
-        max_keys: u32,
-        encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
-        self.execute_list_raw(
-            bucket,
-            prefix,
-            delimiter,
-            continuation_token,
-            max_keys,
-            encoding_type,
-        )
-        .await
+    async fn list(&self, request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
+        self.execute_list_raw(request).await
     }
 
     async fn head_bucket(&self, bucket: &str) -> Result<HttpResponse, String> {
