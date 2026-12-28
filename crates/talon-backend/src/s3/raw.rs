@@ -155,35 +155,33 @@ impl S3Backend {
     /// Execute one raw ListObjectsV2 page.
     pub async fn execute_list_raw(
         &self,
-        bucket: &str,
-        prefix: &str,
-        delimiter: Option<&str>,
-        continuation_token: Option<&str>,
-        max_keys: u32,
-        encoding_type: Option<&str>,
+        list: S3ListRequest<'_>,
     ) -> std::result::Result<HttpResponse, String> {
         let request = self
             .prepare_and_sign(PayloadHash::Buffered, || {
-                let mut query = format!("list-type=2&max-keys={}", max_keys.min(1000));
-                if !prefix.is_empty() {
+                let mut query = format!("list-type=2&max-keys={}", list.max_keys.min(1000));
+                if !list.prefix.is_empty() {
                     query.push_str("&prefix=");
-                    query.push_str(&encode_query_value(prefix));
+                    query.push_str(&encode_query_value(list.prefix));
                 }
-                if let Some(delimiter) = delimiter {
+                if let Some(delimiter) = list.delimiter {
                     query.push_str("&delimiter=");
                     query.push_str(&encode_query_value(delimiter));
                 }
-                if let Some(token) = continuation_token {
+                if let Some(token) = list.continuation_token {
                     query.push_str("&continuation-token=");
                     query.push_str(&encode_query_value(token));
                 }
-                if let Some(encoding_type) = encoding_type {
+                if let Some(encoding_type) = list.encoding_type {
                     query.push_str("&encoding-type=");
                     query.push_str(&encode_query_value(encoding_type));
                 }
+                if let Some(fetch_owner) = list.fetch_owner {
+                    query.push_str(&format!("&fetch-owner={fetch_owner}"));
+                }
                 HttpRequest::new(
                     Method::Get,
-                    format!("{}?{query}", self.bucket_url(bucket)),
+                    format!("{}?{query}", self.bucket_url(list.bucket)),
                     Vec::new(),
                 )
             })

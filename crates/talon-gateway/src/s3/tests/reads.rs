@@ -157,8 +157,39 @@ async fn forwards_bounded_list_v2_parameters() {
             Some("/".into()),
             Some("next".into()),
             7,
+            None,
         )]
     );
+}
+
+#[tokio::test]
+async fn forwards_the_requested_list_v2_owner_option() {
+    let origin = MockOrigin::new();
+    let adapter = adapter(
+        MockCache {
+            response: Ok(Vec::new()),
+        },
+        Arc::clone(&origin),
+    );
+    // The first query is what minio-go sends for a default listing.
+    for (query, fetch_owner) in [
+        (
+            "delimiter=&encoding-type=url&fetch-owner=true&list-type=2&prefix=a%2Fb",
+            Some(true),
+        ),
+        ("list-type=2&fetch-owner=false", Some(false)),
+        ("list-type=2", None),
+    ] {
+        let response = adapter
+            .handle(
+                request(axum::http::Method::GET, &format!("/bucket?{query}")),
+                context(),
+            )
+            .await;
+        assert_eq!(response.response.status(), StatusCode::OK, "{query}");
+        let list = origin.lists.lock().unwrap().pop().unwrap();
+        assert_eq!(list.5, fetch_owner, "{query}");
+    }
 }
 
 #[tokio::test]

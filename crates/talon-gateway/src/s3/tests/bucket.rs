@@ -45,15 +45,7 @@ impl S3Origin for BucketOrigin {
         unreachable!("bucket probe tests do not read objects")
     }
 
-    async fn list(
-        &self,
-        _bucket: &str,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-        _continuation_token: Option<&str>,
-        _max_keys: u32,
-        _encoding_type: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    async fn list(&self, _request: S3ListRequest<'_>) -> Result<HttpResponse, String> {
         unreachable!("bucket probe tests do not list")
     }
 
@@ -160,6 +152,8 @@ fn bucket_sub_resources_are_rejected_not_approximated() {
         ("/bucket?acl", "NotImplemented"),
         ("/bucket?delete=", "NotImplemented"),
         ("/bucket?list-type=3", "InvalidArgument"),
+        ("/bucket?fetch-owner=true", "NotImplemented"),
+        ("/bucket?list-type=2&fetch-owner=yes", "InvalidArgument"),
     ] {
         let error = adapter
             .classify_access(&request(axum::http::Method::GET, uri))

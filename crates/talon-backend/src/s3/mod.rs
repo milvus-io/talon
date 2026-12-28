@@ -51,6 +51,26 @@ pub struct S3MultipartRequest<'a> {
     pub headers: &'a [(String, String)],
 }
 
+/// One ListObjectsV2 page request.
+#[derive(Debug, Clone, Copy)]
+pub struct S3ListRequest<'a> {
+    /// Bucket to list.
+    pub bucket: &'a str,
+    /// Key prefix, empty for the whole bucket.
+    pub prefix: &'a str,
+    /// Grouping delimiter.
+    pub delimiter: Option<&'a str>,
+    /// Token from the previous page.
+    pub continuation_token: Option<&'a str>,
+    /// Page size, capped at 1000.
+    pub max_keys: u32,
+    /// Encoding of the keys in the response.
+    pub encoding_type: Option<&'a str>,
+    /// Whether the response names each object's owner. `None` leaves the
+    /// parameter out.
+    pub fetch_owner: Option<bool>,
+}
+
 /// Percent-encode a query value.
 ///
 /// The URL is signed after this, and SigV4 canonicalizes the query itself, so

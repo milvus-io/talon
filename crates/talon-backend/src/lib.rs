@@ -58,7 +58,7 @@ pub use routing::{
     BackendResolver, BackendRouter, DefaultBackendResolver, DynamicBackendDefaults,
     LegacyBackendFactory, RouteRequest,
 };
-pub use s3::{S3Backend, S3Config, S3MultipartRequest, S3PresignedQuery};
+pub use s3::{S3Backend, S3Config, S3ListRequest, S3MultipartRequest, S3PresignedQuery};
 pub use sigv4::{sign_request, AmzDate};
 pub use workload_identity::{
     resolve_azure_credentials, resolve_gcs_credentials, resolve_s3_credentials, CredentialMode,

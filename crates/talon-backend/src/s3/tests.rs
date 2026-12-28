@@ -442,14 +442,15 @@ async fn raw_list_v2_encodes_and_signs_gateway_parameters() {
     config.endpoint = "localhost:4566".into();
     let s3 = S3Backend::new(config, creds(), http.clone());
 
-    s3.execute_list_raw(
-        "my-bucket",
-        "a/b",
-        Some("/"),
-        Some("next token"),
-        7,
-        Some("url"),
-    )
+    s3.execute_list_raw(S3ListRequest {
+        bucket: "my-bucket",
+        prefix: "a/b",
+        delimiter: Some("/"),
+        continuation_token: Some("next token"),
+        max_keys: 7,
+        encoding_type: Some("url"),
+        fetch_owner: Some(true),
+    })
     .await
     .unwrap();
 
@@ -457,7 +458,7 @@ async fn raw_list_v2_encodes_and_signs_gateway_parameters() {
     assert_eq!(request.method, Method::Get);
     assert_eq!(
             request.url,
-            "http://localhost:4566/my-bucket?list-type=2&max-keys=7&prefix=a%2Fb&delimiter=%2F&continuation-token=next%20token&encoding-type=url"
+            "http://localhost:4566/my-bucket?list-type=2&max-keys=7&prefix=a%2Fb&delimiter=%2F&continuation-token=next%20token&encoding-type=url&fetch-owner=true"
         );
     assert!(request.header("authorization").is_some());
 }
