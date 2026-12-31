@@ -243,7 +243,7 @@ mod tests {
         };
         let file = Arc::new(super::super::SegmentFile {
             path: "unused".into(),
-            fd: tokio::sync::RwLock::default(),
+            fd: async_lock::RwLock::default(),
         });
         for n in 0..count {
             directory.insert(
@@ -790,7 +790,7 @@ mod tests {
         let mut directory = LiveCatalog::default().directory(0);
         let file = Arc::new(super::super::SegmentFile {
             path: "unused".into(),
-            fd: tokio::sync::RwLock::default(),
+            fd: async_lock::RwLock::default(),
         });
         let key = |n: u64| {
             SmallKey::new(&BlockId::new(
@@ -863,7 +863,7 @@ mod tests {
                     Location {
                         file: Arc::new(super::super::SegmentFile {
                             path: "unused".into(),
-                            fd: tokio::sync::RwLock::default(),
+                            fd: async_lock::RwLock::default(),
                         }),
                         segment: 1,
                         offset: 0,
