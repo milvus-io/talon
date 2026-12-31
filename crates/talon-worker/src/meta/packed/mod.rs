@@ -31,7 +31,7 @@ pub(crate) fn checksum_len(legacy_checksum: Option<u64>) -> u64 {
 /// a weak reference, so idle segments consume no fds regardless of their count.
 pub(crate) struct SegmentFile {
     pub(crate) path: PathBuf,
-    pub(crate) fd: tokio::sync::Mutex<Weak<OwnedFd>>,
+    pub(crate) fd: tokio::sync::RwLock<Weak<OwnedFd>>,
 }
 pub(crate) struct CopiedRecord {
     pub(crate) new_offset: u64,

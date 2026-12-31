@@ -687,6 +687,50 @@ async fn legacy_and_trailer_records_survive_the_same_checkpoint() {
 }
 
 #[tokio::test]
+async fn warm_segment_fd_is_shared_while_another_reader_holds_the_lock() {
+    let fd: Arc<OwnedFd> = Arc::new(tempfile::tempfile().unwrap().into());
+    let file = SegmentFile {
+        path: PathBuf::new(),
+        fd: tokio::sync::RwLock::new(Arc::downgrade(&fd)),
+    };
+    let _reader = file.fd.read().await;
+    let retained = futures::FutureExt::now_or_never(file.open())
+        .expect("a warm open must not wait for other readers")
+        .unwrap();
+    assert!(Arc::ptr_eq(&fd, &retained));
+}
+
+#[tokio::test]
+async fn cold_segment_fd_rechecks_after_concurrent_misses() {
+    let data = tempfile::NamedTempFile::new().unwrap();
+    let file = SegmentFile {
+        path: data.path().to_owned(),
+        fd: tokio::sync::RwLock::default(),
+    };
+    // Queue both reads before either can request the write lock. Tokio grants
+    // both read permits on release, so both readers observe the empty cache.
+    let held = file.fd.write().await;
+    let first = file.open();
+    let second = file.open();
+    tokio::pin!(first, second);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(held);
+
+    disk_io::BLOCKING_CALLS.with(|c| c.set(0));
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(first, second)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(disk_io::BLOCKING_CALLS.with(|c| c.get()), 1);
+    drop((a, b));
+    assert!(file.fd.read().await.upgrade().is_none());
+}
+
+#[tokio::test]
 async fn sparse_segments_do_not_exhaust_file_descriptors() {
     let dir = tempfile::tempdir().unwrap();
     let child = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -807,7 +851,7 @@ async fn pending_open_retains_old_inode_before_compaction_unlinks() {
         .get(&id("held") as &dyn SmallIdentity)
         .unwrap()
         .clone();
-    assert!(loc.file.fd.lock().await.upgrade().is_none());
+    assert!(loc.file.fd.read().await.upgrade().is_none());
     store.delete(&id("held")).await.unwrap();
     let collector = store.clone();
     let gc = tokio::spawn(async move { collector.maintain(false).await.unwrap() });
