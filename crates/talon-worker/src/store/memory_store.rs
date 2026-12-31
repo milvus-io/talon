@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, RwLock,
 };
 use talon_core::{BlockId, PageIndex};
 
@@ -62,19 +62,35 @@ impl Drop for BudgetGuard {
 struct Entry {
     _budget: Option<BudgetGuard>,
     value: Bytes,
-    last_used: u64,
+    last_used: AtomicU64,
+}
+
+impl Entry {
+    fn touch(&self, tick: u64) {
+        // A slower reader can finish after a newer hit on the same page.
+        self.last_used.fetch_max(tick, Ordering::Relaxed);
+    }
 }
 
 struct Inner {
     entries: HashMap<MemoryPageKey, Entry>,
     resident_bytes: u64,
-    clock: u64,
+    clock: AtomicU64,
+}
+
+impl Inner {
+    // One tick orders the entire access. The lock publishes all touches to eviction.
+    fn next_tick(&self) -> u64 {
+        self.clock
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_or(u64::MAX, |n| n + 1)
+    }
 }
 
 /// An in-memory, byte-capacity LRU over fixed-size block pages.
 pub struct MemoryStore {
     shared_budget: Option<Arc<L1Budget>>,
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
     capacity_bytes: u64,
     page_size_bytes: u64,
 }
@@ -94,10 +110,10 @@ impl MemoryStore {
     pub fn with_limits(capacity_bytes: u64, page_size_bytes: u64) -> Self {
         Self {
             shared_budget: None,
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 entries: HashMap::new(),
                 resident_bytes: 0,
-                clock: 0,
+                clock: AtomicU64::new(0),
             }),
             capacity_bytes,
             page_size_bytes,
@@ -131,7 +147,7 @@ impl MemoryStore {
 
     /// Return the number of resident L1 pages.
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().entries.len()
+        self.inner.read().unwrap().entries.len()
     }
 
     /// Return whether L1 contains no pages.
@@ -141,7 +157,7 @@ impl MemoryStore {
 
     /// Return resident L1 payload bytes.
     pub fn resident_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().resident_bytes
+        self.inner.read().unwrap().resident_bytes
     }
 
     /// Fetch one page and mark it most-recently-used.
@@ -153,7 +169,7 @@ impl MemoryStore {
     /// being populated. This is a pure lookup — it deliberately does not bump
     /// `last_used`, because the sendfile path records its own LRU touch.
     pub fn contains_page(&self, block: &BlockId, page: PageIndex) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner.entries.contains_key(&MemoryPageKey {
             block: block.clone(),
             page,
@@ -161,14 +177,13 @@ impl MemoryStore {
     }
 
     pub fn get_page(&self, block: &BlockId, page: PageIndex) -> Option<Bytes> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.clock = inner.clock.saturating_add(1);
-        let tick = inner.clock;
-        let entry = inner.entries.get_mut(&MemoryPageKey {
+        let inner = self.inner.read().unwrap();
+        let tick = inner.next_tick();
+        let entry = inner.entries.get(&MemoryPageKey {
             block: block.clone(),
             page,
         })?;
-        entry.last_used = tick;
+        entry.touch(tick);
         Some(entry.value.clone())
     }
 
@@ -188,7 +203,7 @@ impl MemoryStore {
         let first = offset / page_size;
         let last = (end - 1) / page_size;
 
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         for page in first..=last {
             let page = PageIndex(u32::try_from(page).ok()?);
             let entry = inner.entries.get(&MemoryPageKey {
@@ -202,15 +217,14 @@ impl MemoryStore {
             }
         }
 
-        inner.clock = inner.clock.saturating_add(1);
-        let tick = inner.clock;
+        let tick = inner.next_tick();
         if first == last {
             let page = PageIndex(u32::try_from(first).ok()?);
-            let entry = inner.entries.get_mut(&MemoryPageKey {
+            let entry = inner.entries.get(&MemoryPageKey {
                 block: block.clone(),
                 page,
             })?;
-            entry.last_used = tick;
+            entry.touch(tick);
             let start = usize::try_from(offset % page_size).ok()?;
             return Some(entry.value.slice(start..start + usize::try_from(len).ok()?));
         }
@@ -218,11 +232,11 @@ impl MemoryStore {
         let mut out = BytesMut::with_capacity(usize::try_from(len).ok()?);
         for page_number in first..=last {
             let page = PageIndex(u32::try_from(page_number).ok()?);
-            let entry = inner.entries.get_mut(&MemoryPageKey {
+            let entry = inner.entries.get(&MemoryPageKey {
                 block: block.clone(),
                 page,
             })?;
-            entry.last_used = tick;
+            entry.touch(tick);
             let page_start = page_number * page_size;
             let start = usize::try_from(offset.saturating_sub(page_start)).ok()?;
             let take_end = end.min(page_start + page_size) - page_start;
@@ -248,9 +262,8 @@ impl MemoryStore {
         }
 
         let key = MemoryPageKey { block, page };
-        let mut inner = self.inner.lock().unwrap();
-        inner.clock = inner.clock.saturating_add(1);
-        let tick = inner.clock;
+        let mut inner = self.inner.write().unwrap();
+        let tick = inner.next_tick();
         if let Some(previous) = inner.entries.remove(&key) {
             inner.resident_bytes = inner
                 .resident_bytes
@@ -277,7 +290,7 @@ impl MemoryStore {
                 let victim = inner
                     .entries
                     .iter()
-                    .min_by_key(|(_, entry)| entry.last_used)
+                    .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
                     .map(|(key, _)| key.clone());
                 let Some(victim) = victim else {
                     return MemoryInsert::TooLarge;
@@ -296,7 +309,7 @@ impl MemoryStore {
             Entry {
                 _budget: budget,
                 value,
-                last_used: tick,
+                last_used: AtomicU64::new(tick),
             },
         );
 
@@ -304,7 +317,7 @@ impl MemoryStore {
             let victim = inner
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
                 .map(|(key, _)| key.clone());
             let Some(victim) = victim else {
                 break;
@@ -321,7 +334,7 @@ impl MemoryStore {
 
     /// Remove one page. Returns whether it was resident.
     pub fn remove_page(&self, block: &BlockId, page: PageIndex) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let key = MemoryPageKey {
             block: block.clone(),
             page,
@@ -339,7 +352,7 @@ impl MemoryStore {
 
     /// Remove every page belonging to one block.
     pub fn remove_block(&self, block: &BlockId) -> Vec<MemoryPageKey> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let victims: Vec<_> = inner
             .entries
             .keys()
@@ -358,7 +371,7 @@ impl MemoryStore {
 
     /// Remove all pages for old versions of the same logical block as `keep`.
     pub fn remove_superseded(&self, keep: &BlockId) -> Vec<MemoryPageKey> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let victims: Vec<_> = inner
             .entries
             .keys()
@@ -427,8 +440,82 @@ mod tests {
         drop(b);
         assert_eq!(budget.residency(), (0, 0));
         // Reading aggregate counters never needs either namespace's cache lock.
-        let _locked = a.inner.lock().unwrap();
+        let _locked = a.inner.write().unwrap();
         assert_eq!(budget.residency(), (0, 0));
+    }
+
+    #[test]
+    fn overlapping_hits_keep_the_newest_range_tick_for_eviction() {
+        let budget = Arc::new(L1Budget::default());
+        let store = MemoryStore::with_shared_budget(12, 4, budget.clone());
+        let id = block("readers", "v1");
+        let key = |page| MemoryPageKey {
+            block: id.clone(),
+            page: PageIndex(page),
+        };
+        for page in 0..3 {
+            store.insert_page(id.clone(), PageIndex(page), Bytes::from_static(b"abcd"));
+        }
+
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Pause a reader between reserving its tick and touching page 0.
+            let inner = store.inner.read().unwrap();
+            let earlier = inner.next_tick();
+            scope.spawn(|| {
+                assert!(store.get_page(&id, PageIndex(1)).is_some());
+                assert_eq!(store.get_range(&id, 3, 2).unwrap(), &b"da"[..]);
+                done.send(()).unwrap();
+            });
+            completed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            inner.entries[&key(0)].touch(earlier);
+            for page in 0..2 {
+                assert_eq!(
+                    inner.entries[&key(page)].last_used.load(Ordering::Relaxed),
+                    earlier + 2
+                );
+            }
+        });
+        assert_eq!(
+            store.insert_page(id.clone(), PageIndex(3), Bytes::from_static(b"abcd")),
+            MemoryInsert::Inserted {
+                evicted: vec![key(2)]
+            }
+        );
+        assert_eq!(budget.residency(), (3, 12));
+    }
+
+    #[test]
+    fn range_miss_leaves_recency_untouched_and_ticks_saturate() {
+        let store = MemoryStore::with_limits(8, 4);
+        let id = block("clock", "v1");
+        store.insert_page(id.clone(), PageIndex(0), Bytes::from_static(b"abcd"));
+        store.insert_page(id.clone(), PageIndex(1), Bytes::from_static(b"e"));
+        assert!(store.contains_page(&id, PageIndex(0)));
+        assert_eq!(store.get_range(&id, 3, 3), None);
+        {
+            let inner = store.inner.read().unwrap();
+            assert_eq!(inner.clock.load(Ordering::Relaxed), 2);
+            for (key, entry) in &inner.entries {
+                let inserted = u64::from(key.page.0) + 1;
+                assert_eq!(entry.last_used.load(Ordering::Relaxed), inserted);
+            }
+            inner.clock.store(u64::MAX - 1, Ordering::Relaxed);
+        }
+        assert!(store.get_page(&id, PageIndex(2)).is_none());
+        assert_eq!(
+            store.inner.read().unwrap().clock.load(Ordering::Relaxed),
+            u64::MAX
+        );
+        assert_eq!(store.get_range(&id, 3, 2).unwrap(), &b"de"[..]);
+        let inner = store.inner.read().unwrap();
+        assert_eq!(inner.clock.load(Ordering::Relaxed), u64::MAX);
+        assert!(inner
+            .entries
+            .values()
+            .all(|entry| entry.last_used.load(Ordering::Relaxed) == u64::MAX));
     }
 
     #[test]
