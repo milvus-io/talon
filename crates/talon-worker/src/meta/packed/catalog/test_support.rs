@@ -159,7 +159,7 @@ impl FuzzPackedCatalog {
             .or_insert_with(|| {
                 std::sync::Arc::new(super::super::SegmentFile {
                     path: std::path::PathBuf::from(format!("fuzz-seg-{segment}.data")),
-                    fd: tokio::sync::RwLock::default(),
+                    fd: async_lock::RwLock::default(),
                 })
             })
             .clone()
@@ -441,7 +441,7 @@ impl FuzzPackedCatalog {
                 let meta = &model.segments[&id];
                 let file = std::sync::Arc::new(super::super::SegmentFile {
                     path: std::path::PathBuf::from(format!("fuzz-seg-{id}.data")),
-                    fd: tokio::sync::RwLock::default(),
+                    fd: async_lock::RwLock::default(),
                 });
                 files.insert(id, file.clone());
                 recovery.restore_segment(id, meta, file, self.compact)?;

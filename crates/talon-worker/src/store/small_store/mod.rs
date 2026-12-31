@@ -317,7 +317,7 @@ struct SegmentStore {
     entries: Arc<RwLock<directory::Directory>>,
     // Async opens run outside the directory lock, but must finish before GC
     // unlinks their source paths.
-    readers: Arc<tokio::sync::RwLock<()>>,
+    readers: Arc<async_lock::RwLock<()>>,
     tasks: Arc<crate::page_gc::Mutations>,
     cached_stats: Mutex<PhysicalStats>,
     // Keep the exclusive cache-root lease through detached blocking work.
@@ -1245,7 +1245,7 @@ impl SegmentStore {
         Ok(Segment {
             file: Arc::new(SegmentFile {
                 path: self.path(id, "data"),
-                fd: tokio::sync::RwLock::new(Arc::downgrade(&data)),
+                fd: async_lock::RwLock::new(Arc::downgrade(&data)),
             }),
             writer: Some(data),
             bytes: 0,
@@ -1410,7 +1410,7 @@ impl SegmentStore {
         drop(file);
         let file = Arc::new(SegmentFile {
             path: self.path(id, "data"),
-            fd: tokio::sync::RwLock::new(Weak::new()),
+            fd: async_lock::RwLock::new(Weak::new()),
         });
         // finish_recovery truncates any unsealed tail to this validated
         // length before the recovered streams become visible.

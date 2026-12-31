@@ -691,7 +691,7 @@ async fn warm_segment_fd_is_shared_while_another_reader_holds_the_lock() {
     let fd: Arc<OwnedFd> = Arc::new(tempfile::tempfile().unwrap().into());
     let file = SegmentFile {
         path: PathBuf::new(),
-        fd: tokio::sync::RwLock::new(Arc::downgrade(&fd)),
+        fd: async_lock::RwLock::new(Arc::downgrade(&fd)),
     };
     let _reader = file.fd.read().await;
     let retained = futures::FutureExt::now_or_never(file.open())
@@ -705,11 +705,11 @@ async fn cold_segment_fd_rechecks_after_concurrent_misses() {
     let data = tempfile::NamedTempFile::new().unwrap();
     let file = SegmentFile {
         path: data.path().to_owned(),
-        fd: tokio::sync::RwLock::default(),
+        fd: async_lock::RwLock::default(),
     };
-    // Queue both reads before either can request the write lock. Tokio grants
-    // both read permits on release, so both readers observe the empty cache.
-    let held = file.fd.write().await;
+    // An upgradable reader allows both cache probes but holds off both
+    // writers until they have each observed the empty cache.
+    let held = file.fd.upgradable_read().await;
     let first = file.open();
     let second = file.open();
     tokio::pin!(first, second);

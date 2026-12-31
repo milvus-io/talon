@@ -1784,7 +1784,7 @@ async fn million_item_sparse_access_probe() {
     );
     let file = Arc::new(SegmentFile {
         path: dir.path().join("probe.data"),
-        fd: tokio::sync::RwLock::new(Arc::downgrade(&fd)),
+        fd: async_lock::RwLock::new(Arc::downgrade(&fd)),
     });
     let stream = store.streams().remove(0);
     for n in 0..count {

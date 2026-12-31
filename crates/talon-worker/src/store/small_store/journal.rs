@@ -137,7 +137,7 @@ pub(super) struct Journal {
     root: PathBuf,
     handle: Handle<JournalMachine>,
     catalog: LiveCatalog,
-    pub(super) readers: Arc<tokio::sync::RwLock<()>>,
+    pub(super) readers: Arc<async_lock::RwLock<()>>,
     access: Persistence,
     access_generation: RwLock<()>,
     pub(super) next: Arc<AtomicU64>,

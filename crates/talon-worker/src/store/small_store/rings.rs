@@ -1386,24 +1386,31 @@ mod recovery_tests {
                 async move { reader_store.read_location(&id(0), Ok::<_, io::Error>).await },
             );
         tokio::time::timeout(Duration::from_secs(5), async {
-            while stream.readers.try_write().is_ok() {
+            while stream.readers.try_write().is_some() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert!(other.readers.try_write().is_err());
+        let drain = other.readers.write();
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert!(stream.readers.try_read().is_none());
         assert!(!task.is_finished());
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-        assert!(stream.readers.try_write().is_ok());
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .unwrap(),
+        );
         drop(held);
         let (retained, _) = store
             .read_location(&id(0), Ok::<_, io::Error>)
             .await
             .unwrap()
             .unwrap();
-        assert!(stream.readers.try_write().is_ok());
+        assert!(stream.readers.try_write().is_some());
         store.delete(&id(0)).await.unwrap();
         store.maintain(true).await.unwrap();
         assert!(!store.contains(&id(0)));
@@ -1451,14 +1458,14 @@ mod recovery_tests {
                 let store = store.clone();
                 async move { store.read(&id(1)).await }
             });
-            while stream.readers.try_write().is_ok() {
+            while stream.readers.try_write().is_some() {
                 tokio::task::yield_now().await;
             }
             pause.resume.notify_one();
             while store.lookup_entry(&id(1)).unwrap().unwrap().segment == old.segment {
                 tokio::task::yield_now().await;
             }
-            while stream.readers.try_read().is_ok() {
+            while stream.readers.try_read().is_some() {
                 tokio::task::yield_now().await;
             }
             assert!(old.file.path.is_file());
