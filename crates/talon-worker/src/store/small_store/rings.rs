@@ -1379,7 +1379,7 @@ mod recovery_tests {
             .unwrap();
         let other = store.writer(2).await.unwrap();
         let location = store.lookup_entry(&id(0)).unwrap().unwrap();
-        let held = location.file.fd.lock().await;
+        let held = location.file.fd.write().await;
         let reader_store = store.clone();
         let task =
             tokio::spawn(
@@ -1446,7 +1446,7 @@ mod recovery_tests {
             compaction.abort();
             assert!(compaction.await.unwrap_err().is_cancelled());
             store.delete(&id(3)).await.unwrap();
-            let held = old.file.fd.lock().await;
+            let held = old.file.fd.write().await;
             let reader = tokio::spawn({
                 let store = store.clone();
                 async move { store.read(&id(1)).await }

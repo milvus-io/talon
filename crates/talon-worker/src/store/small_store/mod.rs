@@ -122,7 +122,11 @@ impl ReadLocation {
 
 impl SegmentFile {
     async fn open(&self) -> io::Result<Arc<OwnedFd>> {
-        let mut cached = self.fd.lock().await;
+        if let Some(fd) = self.fd.read().await.upgrade() {
+            return Ok(fd);
+        }
+        // Another reader may have reopened the segment while we waited to write.
+        let mut cached = self.fd.write().await;
         if let Some(fd) = cached.upgrade() {
             return Ok(fd);
         }
@@ -1005,7 +1009,7 @@ impl SegmentStore {
             Self::pause_compaction(&self.unlink_pause).await;
         }
         source.close_writers();
-        let readers = source.file.fd.lock().await.clone();
+        let readers = source.file.fd.read().await.clone();
         self.unlink_compacted_segment(old, budget).await?;
         {
             let mut cached = self.cached_stats.lock().unwrap();
@@ -1241,7 +1245,7 @@ impl SegmentStore {
         Ok(Segment {
             file: Arc::new(SegmentFile {
                 path: self.path(id, "data"),
-                fd: tokio::sync::Mutex::new(Arc::downgrade(&data)),
+                fd: tokio::sync::RwLock::new(Arc::downgrade(&data)),
             }),
             writer: Some(data),
             bytes: 0,
@@ -1406,7 +1410,7 @@ impl SegmentStore {
         drop(file);
         let file = Arc::new(SegmentFile {
             path: self.path(id, "data"),
-            fd: tokio::sync::Mutex::new(Weak::new()),
+            fd: tokio::sync::RwLock::new(Weak::new()),
         });
         // finish_recovery truncates any unsealed tail to this validated
         // length before the recovered streams become visible.
